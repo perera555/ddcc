@@ -563,6 +563,38 @@ async function smokeTestPayments(win: BrowserWindow): Promise<string[]> {
   expect((await prisma.payment.findUniqueOrThrow({ where: { id: third.data?.id } })).status === 'REJECTED', 'payment not rejected')
   expect(before.accessExpiresAt?.getTime() === after.accessExpiresAt?.getTime() && after.accessType === 'PAID', 'reject changed the user')
 
+  // Access lengths: 1 week, 1 / 3 / 6 months, 1 year (last day inclusive, month ends never overshot).
+  const dates: Array<[string, string, string]> = [
+    ['2027-01-04', 'WEEKLY', '2027-01-10'],
+    ['2027-01-31', 'MONTHLY', '2027-02-28'],
+    ['2027-03-15', 'MONTHLY', '2027-04-14'],
+    ['2027-01-01', 'QUARTERLY', '2027-03-31'],
+    ['2027-01-15', 'HALF_YEARLY', '2027-07-14'],
+    ['2027-01-01', 'YEARLY', '2027-12-31']
+  ]
+  for (const [start, period, want] of dates) {
+    expect(periodEndFor(start, period) === want, `${period} from ${start} should end ${want}, got ${periodEndFor(start, period)}`)
+  }
+  const planOf = (name: string, billingPeriod: string): Promise<any> =>
+    call('plans:save', {
+      name, tier: 'STARTER', description: '', price: '1500', currency: 'LKR', billingPeriod,
+      modules: ['projects'], limits: { maxProjects: null, maxStorageMb: null, maxDevices: null, maxBuildsPerMonth: null }, isActive: true
+    })
+  const weekly = await planOf('Weekly', 'WEEKLY')
+  const halfYear = await planOf('Half year', 'HALF_YEARLY')
+  expect(weekly.data?.ok === true && halfYear.data?.ok === true, `weekly / 6-month plan not saved: ${JSON.stringify([weekly, halfYear])}`)
+  // A 1-week payment continues from the current expiry.
+  const nextDay = new Date(`${end}T00:00:00`)
+  nextDay.setDate(nextDay.getDate() + 1)
+  const wStart = localDay(nextDay)
+  const wEnd = periodEndFor(wStart, 'WEEKLY')
+  const week = await call('payments:record', {
+    ...base, planId: weekly.data?.id, amount: '1500', reference: 'BANK-WEEK', periodStart: wStart, periodEnd: wEnd, evidence: null
+  })
+  await call('payments:review', { paymentId: week.data?.id, decision: 'APPROVE', note: '' })
+  u = await prisma.user.findUniqueOrThrow({ where: { id: expiringId } })
+  expect(localDay(u.accessExpiresAt!) === wEnd && u.planId === weekly.data?.id, `1-week payment did not extend access to ${wEnd}: ${u.accessExpiresAt}`)
+
   // Refunds.
   const tooMuch = await call('payments:refund', { paymentId: pay1, amount: '6000', note: '' })
   expect(tooMuch.data?.ok === false, 'refund larger than the payment accepted')

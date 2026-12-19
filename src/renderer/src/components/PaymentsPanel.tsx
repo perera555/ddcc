@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useState, type FormEvent, type ReactNode } from 'react'
 import type { UserRow } from '../../../shared/ipc'
 import {
+  ACCESS_DURATIONS,
   EVIDENCE_MAX_BYTES,
+  type AccessDuration,
   PAYMENT_METHODS,
   localDay,
   periodEndFor,
@@ -186,6 +188,8 @@ function RecordDialog(props: { onClose: () => void; onSaved: () => void }) {
     periodEnd: periodEndFor(today, 'MONTHLY'),
     evidence: null
   })
+  /** How long the payment buys. 'CUSTOM' = the administrator typed the end date. */
+  const [duration, setDuration] = useState<AccessDuration | 'CUSTOM'>('MONTHLY')
   const [fileName, setFileName] = useState('')
   const [errors, setErrors] = useState<PaymentErrors>({})
   const [formError, setFormError] = useState<string | null>(null)
@@ -206,6 +210,9 @@ function RecordDialog(props: { onClose: () => void; onSaved: () => void }) {
       next.setDate(next.getDate() + 1)
       start = localDay(next)
     }
+    const planDuration = ACCESS_DURATIONS.find((x) => x.key === plan?.billingPeriod)?.key
+    const next = plan ? (planDuration ?? 'CUSTOM') : duration
+    setDuration(next)
     setP({
       ...p,
       userId,
@@ -213,8 +220,18 @@ function RecordDialog(props: { onClose: () => void; onSaved: () => void }) {
       amount: plan ? plan.price : p.amount,
       currency: plan ? plan.currency : p.currency,
       periodStart: start,
-      periodEnd: periodEndFor(start, plan?.billingPeriod ?? 'MONTHLY')
+      periodEnd:
+        next !== 'CUSTOM' ? periodEndFor(start, next) : plan ? periodEndFor(start, plan.billingPeriod) : p.periodEnd
     })
+  }
+
+  function chooseDuration(value: AccessDuration | 'CUSTOM'): void {
+    setDuration(value)
+    if (value !== 'CUSTOM') setP({ ...p, periodEnd: periodEndFor(p.periodStart, value) })
+  }
+
+  function changeStart(start: string): void {
+    setP({ ...p, periodStart: start, periodEnd: duration !== 'CUSTOM' && start ? periodEndFor(start, duration) : p.periodEnd })
   }
 
   async function pickFile(file: File | undefined): Promise<void> {
@@ -287,13 +304,38 @@ function RecordDialog(props: { onClose: () => void; onSaved: () => void }) {
             </select>
           </div>
           <Field label="Bank reference" type="text" autoComplete="off" value={p.reference} error={errors.reference} onChange={(v) => setP({ ...p, reference: v })} />
+        </div>
+        <div className="mb-3">
+          <label className="mb-1 block text-sm text-slate-300">Access for</label>
+          <div className="flex flex-wrap gap-2" data-testid="access-duration">
+            {[...ACCESS_DURATIONS, { key: 'CUSTOM' as const, label: 'Custom dates' }].map((d) => (
+              <button
+                key={d.key}
+                type="button"
+                onClick={() => chooseDuration(d.key)}
+                className={`rounded-md border px-3 py-1.5 text-sm ${duration === d.key ? 'border-sky-400 bg-sky-500/20 text-sky-200' : 'border-slate-600 text-slate-300 hover:bg-slate-700'}`}
+              >
+                {d.label}
+              </button>
+            ))}
+          </div>
+        </div>
+        <div className="grid grid-cols-2 gap-x-4">
           <div className="mb-3">
-            <label className="mb-1 block text-sm text-slate-300">Paid period from</label>
-            <input type="date" className={input} value={p.periodStart} onChange={(e) => setP({ ...p, periodStart: e.target.value })} />
+            <label className="mb-1 block text-sm text-slate-300">Access from</label>
+            <input type="date" className={input} value={p.periodStart} onChange={(e) => changeStart(e.target.value)} />
           </div>
           <div className="mb-3">
-            <label className="mb-1 block text-sm text-slate-300">to</label>
-            <input type="date" className={input} value={p.periodEnd} onChange={(e) => setP({ ...p, periodEnd: e.target.value })} />
+            <label className="mb-1 block text-sm text-slate-300">until (last day, inclusive)</label>
+            <input
+              type="date"
+              className={input}
+              value={p.periodEnd}
+              onChange={(e) => {
+                setDuration('CUSTOM')
+                setP({ ...p, periodEnd: e.target.value })
+              }}
+            />
           </div>
         </div>
         {errors.period && <p className="mb-2 text-xs text-red-400">{errors.period}</p>}

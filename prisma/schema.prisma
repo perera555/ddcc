@@ -112,8 +112,10 @@ enum PlanTier {
 
 enum BillingPeriod {
   NONE
+  WEEKLY
   MONTHLY
   QUARTERLY
+  HALF_YEARLY
   YEARLY
   LIFETIME
 }

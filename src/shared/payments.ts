@@ -68,14 +68,30 @@ export function validatePayment(p: RecordPaymentInput): PaymentErrors {
   return e
 }
 
-/** Adds one billing period to a yyyy-mm-dd date and returns the last day covered. */
+/** Access lengths an administrator can grant after a payment. */
+export const ACCESS_DURATIONS = [
+  { key: 'WEEKLY', label: '1 week' },
+  { key: 'MONTHLY', label: '1 month' },
+  { key: 'QUARTERLY', label: '3 months' },
+  { key: 'HALF_YEARLY', label: '6 months' },
+  { key: 'YEARLY', label: '1 year' }
+] as const
+export type AccessDuration = (typeof ACCESS_DURATIONS)[number]['key']
+
+const MONTHS: Record<string, number> = { MONTHLY: 1, QUARTERLY: 3, HALF_YEARLY: 6, YEARLY: 12, LIFETIME: 1200 }
+
+/**
+ * Adds one billing period to a yyyy-mm-dd date and returns the last day covered.
+ * 1 week from Monday ends on Sunday; 1 month from 15 Jan ends on 14 Feb.
+ * If the target month is too short (1 month from 31 Jan), access runs to that month's last day (28/29 Feb).
+ */
 export function periodEndFor(start: string, period: string): string {
-  const d = new Date(`${start}T00:00:00`)
-  const months = { MONTHLY: 1, QUARTERLY: 3, YEARLY: 12 }[period] ?? 1
-  if (period === 'LIFETIME') d.setFullYear(d.getFullYear() + 100)
-  else d.setMonth(d.getMonth() + months)
-  d.setDate(d.getDate() - 1)
-  return localDay(d)
+  const [y, m, d] = start.split('-').map(Number) as [number, number, number]
+  if (period === 'WEEKLY') return localDay(new Date(y, m - 1, d + 6))
+  const months = MONTHS[period] ?? 1
+  const lastDayOfTarget = new Date(y, m - 1 + months + 1, 0).getDate()
+  if (d > lastDayOfTarget) return localDay(new Date(y, m - 1 + months, lastDayOfTarget))
+  return localDay(new Date(y, m - 1 + months, d - 1))
 }
 
 export function localDay(d: Date): string {

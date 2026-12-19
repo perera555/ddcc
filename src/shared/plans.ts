@@ -3,8 +3,18 @@
 export const PLAN_TIERS = ['FREE', 'STARTER', 'PROFESSIONAL', 'BUSINESS', 'ENTERPRISE', 'CUSTOM'] as const
 export type PlanTier = (typeof PLAN_TIERS)[number]
 
-export const BILLING_PERIODS = ['NONE', 'MONTHLY', 'QUARTERLY', 'YEARLY', 'LIFETIME'] as const
+export const BILLING_PERIODS = ['NONE', 'WEEKLY', 'MONTHLY', 'QUARTERLY', 'HALF_YEARLY', 'YEARLY', 'LIFETIME'] as const
 export type BillingPeriod = (typeof BILLING_PERIODS)[number]
+
+export const BILLING_LABELS: Record<BillingPeriod, string> = {
+  NONE: 'None (free)',
+  WEEKLY: 'Weekly',
+  MONTHLY: 'Monthly',
+  QUARTERLY: 'Every 3 months',
+  HALF_YEARLY: 'Every 6 months',
+  YEARLY: 'Yearly',
+  LIFETIME: 'Lifetime'
+}
 
 /** DDCC modules a plan can unlock. Enforcement in the backend arrives with each module. */
 export const MODULES = [

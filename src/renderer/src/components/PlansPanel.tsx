@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react'
 import {
+  BILLING_LABELS,
   BILLING_PERIODS,
   LIMIT_FIELDS,
   MODULES,
@@ -95,7 +96,7 @@ export default function PlansPanel() {
                 </td>
                 <td className="px-3 py-2">
                   {Number(p.price) === 0 ? 'Free' : `${p.currency} ${Number(p.price).toLocaleString(undefined, { minimumFractionDigits: 2 })}`}
-                  {p.billingPeriod !== 'NONE' && <span className="text-xs text-slate-400"> / {label(p.billingPeriod)}</span>}
+                  {p.billingPeriod !== 'NONE' && <span className="text-xs text-slate-400"> / {BILLING_LABELS[p.billingPeriod]}</span>}
                 </td>
                 <td className="px-3 py-2 text-xs">{p.modules.length ? p.modules.map((m) => MODULES.find((x) => x.key === m)?.label).join(', ') : '—'}</td>
                 <td className="px-3 py-2 text-xs">
@@ -195,7 +196,7 @@ function PlanEditor(props: { plan: PlanInput; onClose: () => void; onSaved: () =
             <select className={select} value={p.billingPeriod} onChange={(e) => setP({ ...p, billingPeriod: e.target.value as PlanInput['billingPeriod'] })}>
               {BILLING_PERIODS.map((b) => (
                 <option key={b} value={b}>
-                  {b === 'NONE' ? 'None (free)' : label(b)}
+                  {BILLING_LABELS[b]}
                 </option>
               ))}
             </select>
