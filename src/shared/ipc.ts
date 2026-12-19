@@ -5,6 +5,7 @@ import type { Entitlements, FreeAccessPolicy, SetPermissionsRequest } from './ac
 import type { ModuleKey, PlanErrors, PlanInput, PlanRow } from './plans'
 import type { UserDetailResult } from './user-detail'
 import type { AdminOverview, UserOverview } from './overview'
+import type { RuntimeReport } from './runtimes'
 import type { AccountInput, FieldErrors, ProfileInput } from './validation'
 
 export interface AppInfo {
@@ -192,6 +193,7 @@ export interface IpcContract {
   'overview:markRead': { request: void; response: ActionResult }
   'me:overview': { request: void; response: UserOverview }
   'me:markRead': { request: void; response: ActionResult }
+  'system:runtimes': { request: void; response: RuntimeReport }
 }
 
 /** Channels still allowed while a user must change their password. */
@@ -241,7 +243,8 @@ export const IPC_ACCESS: Readonly<Record<IpcChannel, Access>> = {
   'overview:admin': 'admin',
   'overview:markRead': 'admin',
   'me:overview': 'signedIn',
-  'me:markRead': 'signedIn'
+  'me:markRead': 'signedIn',
+  'system:runtimes': 'admin'
 }
 
 export const IPC_CHANNELS = Object.keys(IPC_ACCESS) as IpcChannel[]

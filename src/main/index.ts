@@ -19,6 +19,7 @@ import { listPayments, openEvidence, recordPayment, refundPayment, reviewPayment
 import { getEntitlements, getFreePolicy, myProjects, saveFreePolicy, setPermissions } from './users/entitlements'
 import { getUserDetail } from './users/user-detail'
 import { adminOverview, markNotificationsRead, userOverview } from './users/overview'
+import { detectRuntimes } from './system/runtimes'
 
 let mainWindow: BrowserWindow | null = null
 
@@ -843,7 +844,9 @@ async function screenshot(win: BrowserWindow, name: string): Promise<void> {
   const dir = process.env['DDCC_SCREENSHOT_DIR']
   if (!dir) return
   const { writeFileSync } = await import('node:fs')
-  await new Promise((r) => setTimeout(r, 500))
+  // A covered window is not repainted, so a capture could show an old frame: force a fresh paint.
+  win.webContents.invalidate()
+  await new Promise((r) => setTimeout(r, 800))
   // Capturing can hang while the window is covered or minimised: give up after 5 s, never block the test.
   const image = await Promise.race([
     win.webContents.capturePage().catch(() => null),
@@ -962,6 +965,65 @@ async function smokeTestOverview(win: BrowserWindow): Promise<string[]> {
   return failures
 }
 
+/** Phase 3 step 1: read-only runtime detection through the command allowlist. */
+async function smokeTestRuntimes(win: BrowserWindow): Promise<string[]> {
+  const failures: string[] = []
+  const call = (channel: string, req?: unknown): Promise<any> =>
+    win.webContents.executeJavaScript(`window.ddcc.invoke(${JSON.stringify(channel)}, ${JSON.stringify(req ?? null)})`)
+  const expect = (cond: boolean, msg: string): void => {
+    if (!cond) failures.push(msg)
+  }
+  const { runAllowed } = await import('./core/safe-exec')
+  const { parseVersion } = await import('./system/runtimes')
+
+  // The allowlist refuses anything not on it, and parses versions as expected.
+  const refused = await runAllowed('cmd /c del *' as never)
+  expect(!refused.ok && refused.error === 'Command not allowed.' && refused.path === null, 'command outside the allowlist was run')
+  expect(parseVersion('git version 2.47.1.windows.1') === '2.47.1', 'git version not parsed')
+  expect(parseVersion('openjdk version "21.0.2" 2024-01-16') === '21.0.2', 'java version not parsed')
+  expect(parseVersion('Python 3.12') === '3.12', 'short version not parsed')
+  const { explain } = await import('./system/runtimes')
+  expect(/runtime is installed, not the SDK/.test(explain('The command could not be loaded, possibly because:\n * You intended to execute a .NET application:') ?? ''),
+    '.NET runtime-only not explained')
+
+  expect(!(await call('system:runtimes')).ok, 'system:runtimes allowed while signed out')
+  await call('auth:login', { mode: 'user', login: 'expiring', password: 'Us3r-Passw0rd!' })
+  expect(!(await call('system:runtimes')).ok, 'normal user ran the runtime check')
+  await call('auth:logout')
+
+  await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+  const started = Date.now()
+  const res = await call('system:runtimes')
+  const seconds = (Date.now() - started) / 1000
+  const rt = res.data
+  expect(res.ok && rt.runtimes.length === 10, `runtime report wrong: ${JSON.stringify(res).slice(0, 200)}`)
+  expect(seconds < 30, `runtime check too slow: ${seconds.toFixed(1)} s`)
+  const byKey = (k: string): any => rt?.runtimes.find((r: any) => r.key === k)
+  // The test itself is started by Node.js with npm and Git available on this PC.
+  for (const k of ['node', 'npm', 'git']) {
+    expect(byKey(k)?.found === true && /^\d+\.\d+(\.\d+)?$/.test(byKey(k)?.version ?? ''), `${k} not detected: ${JSON.stringify(byKey(k))}`)
+  }
+  expect(rt?.runtimes.every((r: any) => r.found || !!r.note), 'a missing runtime has no explanation')
+  expect(rt?.bundled[0]?.version === process.versions.node && rt?.bundled[1]?.version === '18.7', 'bundled runtimes wrong')
+
+  await win.webContents.reload()
+  let shown = false
+  for (let i = 0; i < 120 && !shown; i++) {
+    await new Promise((r) => setTimeout(r, 250))
+    shown = await win.webContents.executeJavaScript(`(() => {
+      const tab = [...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'System');
+      if (tab && !document.querySelector('[data-testid=system-panel]')) tab.click();
+      return (document.querySelector('[data-testid="runtime-node"]')?.textContent ?? '').includes('Installed');
+    })()`)
+  }
+  expect(shown, 'System tab does not show Node.js as installed')
+  await screenshot(win, 'system-runtimes')
+  await call('auth:logout')
+
+  console.log(`SMOKE_RUNTIMES ${failures.length ? 'issues' : 'ok'} (${seconds.toFixed(1)} s)`)
+  return failures
+}
+
 /** Database checks for the smoke test. Returns a list of failures (empty = pass). */
 async function smokeTestDatabase(win: BrowserWindow): Promise<string[]> {
   const failures: string[] = []
@@ -1017,6 +1079,7 @@ async function smokeTestDatabase(win: BrowserWindow): Promise<string[]> {
   if (restarted.state === 'running') failures.push(...(await smokeTestAccess(win)))
   if (restarted.state === 'running') failures.push(...(await smokeTestUserDetail(win)))
   if (restarted.state === 'running') failures.push(...(await smokeTestOverview(win)))
+  if (restarted.state === 'running') failures.push(...(await smokeTestRuntimes(win)))
 
   const stoppedAgain = await stopDatabase()
   if (stoppedAgain.state !== 'stopped') failures.push('database did not stop after restart')
@@ -1121,6 +1184,7 @@ function registerHandlers(): void {
   handle('overview:markRead', (_req, { actor }) => markNotificationsRead(actor!, true))
   handle('me:overview', (_req, { actor }) => userOverview(actor!))
   handle('me:markRead', (_req, { actor }) => markNotificationsRead(actor!, false))
+  handle('system:runtimes', () => detectRuntimes())
 }
 
 // Stop PostgreSQL cleanly before DDCC exits.

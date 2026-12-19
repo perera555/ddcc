@@ -8,7 +8,17 @@ _Last updated: 2026-12-19_
 | 1 – Architecture and foundation | ✅ Complete (2026-12-19) |
 | 2 – Self-contained Windows installation | ⏸ Paused: `electron-builder` download keeps failing on the slow connection (ECONNRESET ×2). Config, icon and licence notices are ready. |
 | 8 – Administrator and FREE/PAID user management | ✅ All 6 steps done (2026-12-19). Left for later phases: device-limit check at sign-in (with computer sync), storage/build counters (with those features) |
-| 3–7, 9–17 | ⬜ Not started |
+| 3 – Local runtime and database management | 🟡 Started: step 1 of 5 done |
+| 4–7, 9–17 | ⬜ Not started |
+
+### Phase 3 steps (small pieces)
+| # | Step | Status |
+|---|---|---|
+| 1 | Runtime detection (read-only): Node.js, npm, pnpm, Yarn, Git, Python, PHP, Java, .NET SDK, Docker, via the command allowlist | ✅ Done – smoke test pass |
+| 2 | Database centre: databases on the bundled PostgreSQL, size, connections, health | ⬜ |
+| 3 | Per-project databases with their own login (stored encrypted) | ⬜ |
+| 4 | External PostgreSQL: connection test, credentials encrypted | ⬜ |
+| 5 | Runtime health and guided install / repair (always asks first) | ⬜ |
 
 ### Phase 8 steps (small pieces)
 | # | Step | Status |
@@ -76,6 +86,8 @@ _Last updated: 2026-12-19_
 - Devices: each sign-in records the computer (name = computer name; identity = a one-way hash of computer name, Windows account, platform and architecture, never shown). Signing in again from the same computer updates "last seen". The device limit is not checked at sign-in yet: that comes with three-computer sync (Phase 7), when more than one computer is involved.
 - **Admin overview** (first tab, requested by the user): tiles (customers, active, waiting approval, suspended/disabled, payments to review, approved this month per currency); **user coverage** bar (FREE vs PAID share); access ending in the next 7 days; **Problems** list, errors first, each with a fix button where one exists: *Approve* (waiting registration, with confirmation), *Open user* (access ended), *Assign plan* (PAID without a plan), *Review payments*, *Set FREE access* (FREE policy never chosen); also reported: repeated failed sign-ins, missing bank slip files, low disk space (< 5 GB). **Data coverage**: database size, bank slip files and size, payments with a bank slip, free disk space and a used-space bar, record counts, data folder. Recent activity and administrator notifications (mark all read). Fix buttons only use the normal permission-checked actions; nothing is changed without a click and confirmation.
 - **User overview** (the user's dashboard): access, plan, end date, days left; warnings when access ends within 7 days or a payment is waiting; modules and limits; own payments (no administrator notes); messages (mark all read).
+- **Command allowlist** (`src/main/core/safe-exec.ts`): the only way DDCC runs other programs. Commands are chosen by id from a fixed list in code; callers cannot pass a program or arguments; no shell (cmd.exe only for npm/yarn/pnpm launchers, with fixed arguments); 8 s time limit; hidden window; output capped at 64 KB.
+- **System tab → Runtimes on this computer** (administrators): installed version, location and purpose of Node.js, npm, pnpm, Yarn, Git, Python, PHP, Java, .NET SDK and Docker, plus the runtimes inside DDCC (Node.js, PostgreSQL). Explains problems in plain words (e.g. Microsoft Store Python shortcut, .NET runtime without SDK). Read-only. On this PC: Node.js 24.18.1, npm 11.16.0, Git 2.49.0, Python 3.13.3, Java 23.0.2 found; pnpm, Yarn, PHP, Docker not found; .NET runtime only (no SDK).
 - Project code errors with fix buttons: not built. Needs project import (Phase 4) first; fixes will show the exact change and ask before writing any file.
 - Limits: `limitDenied()` checks a limit before something is created (tested with projects). The features that create projects, devices, builds and stored files arrive in later phases; each will call it, so limits apply as those features appear. Storage and build counters do not exist yet.
 
@@ -125,8 +137,9 @@ _Last updated: 2026-12-19_
   - Access: module channels refused when signed out; FREE default is "no modules"; negative limit refused; Owner has every module without limits; FREE user refused Projects by the backend; a normal user cannot change the FREE policy or give themselves a module; after the administrator allows Projects (max 1) the user can use it and an unknown module is dropped; first project allowed, second refused by the limit; invalid exception value refused; exceptions cannot be set on the Owner or an administrator; deny Projects + allow Builds applied; project usage counted; PAID user gets the plan's access; switching PAID→FREE switches to FREE access with an explanation; audit-logged; Plans tab shows the FREE access card; the user's dashboard lists the allowed modules. Pass (2026-12-19).
   - Details: refused when signed out and for normal users; no fingerprint, hashes or audit details sent; summary, the user's 4 payments only, activity (sign-in, payments, FREE/PAID, plan), failed sign-in not attributed to the user, approval attributed to the Owner; two sign-ins from this computer = one device named after it; sign-ins listed and ended after sign-out; unknown user refused; Details dialog shows the activity in the UI; a non-Owner administrator can view normal users and themselves but not the Owner. Pass (2026-12-19).
   - Overview: refused when signed out; normal user cannot open the admin overview; user dashboard shows access, plan, days left, own 4 payments without admin notes, unread messages, mark read works; admin counts match the database (FREE + PAID = customers); approved-this-month total matches; waiting registration listed with an Approve fix, and gone after approving; ended access listed as an error whose fix opens that user only; PAID without plan, pending payments and repeated failed sign-ins listed; saved FREE policy not reported missing; errors sorted first; database size, disk space, bank slip coverage and record counts correct; a moved bank slip file is reported missing; admin notifications listed and marked read; Overview tab shows coverage and data sections. Pass (2026-12-19). Full suite takes about 1.5 minutes; overall limit raised to 6 minutes.
+  - Runtimes: a command outside the allowlist is refused without running anything; versions parsed (Git, Java, Python formats); .NET runtime-only explained; refused when signed out and for normal users; 10 runtimes reported in under 30 s (about 3 s here); Node.js, npm (a .cmd launcher) and Git detected with versions; every missing runtime has an explanation; bundled Node.js and PostgreSQL versions correct; System tab shows Node.js as installed. Pass (2026-12-19).
 - Seen during testing: the real DDCC (opened by the user) and the test ran at the same time without conflict; the real one moved to port 54330 automatically.
 - Fixed: two garbled characters in the setup wizard ("·" and "…"), caused by a PowerShell edit. Source files must be edited with UTF-8-safe tools only.
 
 ## Next step
-Phase 3 (local runtime and database management), in small steps, or resume Phase 2 when the internet connection is stable: `npm install -D --save-exact electron-builder@26.18.0` with the retry flags.
+Phase 3 step 2 (database centre: list databases on the bundled PostgreSQL with size, connections and health), or resume Phase 2 when the internet connection is stable: `npm install -D --save-exact electron-builder@26.18.0` with the retry flags.
