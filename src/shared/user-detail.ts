@@ -1,0 +1,61 @@
+// One user's full picture for administrators: account, access, activity, payments, devices, sign-ins.
+import type { Entitlements } from './access'
+import type { UserRow } from './ipc'
+import type { PaymentRow } from './payments'
+
+export interface ActivityRow {
+  id: string
+  at: string
+  action: string
+  /** Who did it: the user themselves, an administrator, or null for the system. */
+  by: string | null
+}
+
+export interface DeviceRow {
+  id: string
+  name: string
+  firstSeenAt: string
+  lastSeenAt: string
+  revoked: boolean
+}
+
+export interface SignInRow {
+  id: string
+  at: string
+  expiresAt: string
+  endedAt: string | null
+  active: boolean
+}
+
+export interface UserDetail {
+  user: UserRow
+  entitlements: Entitlements | null
+  activity: ActivityRow[]
+  payments: PaymentRow[]
+  devices: DeviceRow[]
+  signIns: SignInRow[]
+}
+
+export type UserDetailResult = { ok: true; detail: UserDetail } | { ok: false; error: string }
+
+/** Plain-language names for audit actions. Unknown actions are shown as they are. */
+export const ACTION_LABELS: Record<string, string> = {
+  'setup.ownerCreated': 'Owner account created',
+  'auth.login': 'Signed in',
+  'auth.loginFailed': 'Failed sign-in attempt',
+  'auth.registered': 'Registered',
+  'auth.passwordChanged': 'Changed password',
+  'user.approved': 'Account approved',
+  'user.statusChanged': 'Account status changed',
+  'user.setPaid': 'Set as PAID',
+  'user.setFree': 'Set as FREE',
+  'user.edited': 'Account details edited',
+  'user.passwordReset': 'Password reset by an administrator',
+  'user.deleted': 'Account deleted',
+  'user.planAssigned': 'Plan assigned',
+  'user.permissionsChanged': 'Module exceptions changed',
+  'payment.recorded': 'Payment recorded',
+  'payment.approved': 'Payment approved',
+  'payment.rejected': 'Payment rejected',
+  'payment.refunded': 'Payment refunded'
+}

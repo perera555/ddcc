@@ -26,10 +26,10 @@ import { whyNotAllowed } from './user-admin'
 const day = (d: Date | null): string | null =>
   d ? `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}` : null
 
-export async function listPayments(raw: { status: PaymentStatus | 'ALL' }): Promise<PaymentRow[]> {
+export async function listPayments(raw: { status: PaymentStatus | 'ALL' }, userId?: string): Promise<PaymentRow[]> {
   const status = ['PENDING', 'APPROVED', 'REJECTED', 'REFUNDED'].includes(raw?.status) ? (raw.status as PaymentStatus) : undefined
   const rows = await getPrisma().payment.findMany({
-    where: status ? { status } : {},
+    where: { ...(status ? { status } : {}), ...(userId ? { userId } : {}) },
     orderBy: { createdAt: 'desc' },
     take: 500,
     include: {

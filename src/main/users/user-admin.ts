@@ -37,7 +37,27 @@ export async function listUsers(actor: Actor): Promise<UserRow[]> {
     orderBy: [{ status: 'asc' }, { createdAt: 'desc' }],
     include: { plan: { select: { name: true } } }
   })
-  return users.map((u) => ({
+  return users.map((u) => toUserRow(actor, u))
+}
+
+type UserRecord = {
+  id: string
+  fullName: string
+  email: string
+  username: string
+  role: UserRow['role']
+  accessType: UserRow['accessType']
+  status: UserRow['status']
+  planId: string | null
+  plan: { name: string } | null
+  accessStartsAt: Date | null
+  createdAt: Date
+  lastLoginAt: Date | null
+  accessExpiresAt: Date | null
+}
+
+export function toUserRow(actor: Actor, u: UserRecord): UserRow {
+  return {
     id: u.id,
     fullName: u.fullName,
     email: u.email,
@@ -52,7 +72,7 @@ export async function listUsers(actor: Actor): Promise<UserRow[]> {
     lastLoginAt: u.lastLoginAt?.toISOString() ?? null,
     accessExpiresAt: u.accessExpiresAt?.toISOString() ?? null,
     canManage: whyNotAllowed(actor, u) === null
-  }))
+  }
 }
 
 const STATUSES = ['ACTIVE', 'SUSPENDED', 'DISABLED'] as const

@@ -5,6 +5,7 @@ import { LIMIT_FIELDS, MODULES, type ModuleKey, type PlanRow } from '../../../sh
 import { validateProfile, type FieldErrors } from '../../../shared/validation'
 import { callBackend } from '../lib/backend'
 import Field from './Field'
+import UserDetailDialog from './UserDetailDialog'
 
 type Filter = 'ALL' | AccountStatus
 type PendingAction =
@@ -33,6 +34,7 @@ export default function UsersPanel() {
   const [tempPassword, setTempPassword] = useState<{ user: UserRow; password: string } | null>(null)
   const [assigning, setAssigning] = useState<UserRow | null>(null)
   const [accessFor, setAccessFor] = useState<UserRow | null>(null)
+  const [detailFor, setDetailFor] = useState<UserRow | null>(null)
 
   const load = useCallback(async () => {
     const res = await callBackend('users:list')
@@ -157,6 +159,7 @@ export default function UsersPanel() {
                 <td className="px-3 py-2">
                   {u.canManage ? (
                     <div className="flex flex-wrap justify-end gap-1">
+                      <ActionButton onClick={() => setDetailFor(u)}>Details</ActionButton>
                       {u.status !== 'ACTIVE' && (
                         <ActionButton onClick={() => setPending({ kind: 'status', user: u, status: 'ACTIVE' })}>
                           {u.status === 'PENDING' ? 'Approve' : 'Activate'}
@@ -190,7 +193,9 @@ export default function UsersPanel() {
                       </ActionButton>
                     </div>
                   ) : (
-                    <p className="text-right text-xs text-slate-500">—</p>
+                    <div className="flex justify-end">
+                      <ActionButton onClick={() => setDetailFor(u)}>Details</ActionButton>
+                    </div>
                   )}
                 </td>
               </tr>
@@ -255,6 +260,7 @@ export default function UsersPanel() {
       )}
 
       {accessFor && <AccessDialog user={accessFor} onClose={() => setAccessFor(null)} />}
+      {detailFor && <UserDetailDialog user={detailFor} onClose={() => setDetailFor(null)} />}
 
       {deleting && (
         <DeleteDialog

@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto'
 import type { ChangePasswordRequest, CurrentUser, FormResult, LoginRequest, LoginResult, SetupResult } from '../../shared/ipc'
 import { normaliseAccount, validateAccount, validatePassword, type AccountInput } from '../../shared/validation'
+import { thisDevice } from '../core/device'
 import { getPrisma } from '../database/client'
 import { getDbStatus } from '../database/postgres-manager'
 import { hashPassword, verifyPassword } from './password'
@@ -159,8 +160,15 @@ export async function login(windowId: number, raw: LoginRequest): Promise<LoginR
       expiresAt: new Date(Date.now() + SESSION_HOURS * 3600000)
     }
   })
-  await prisma.user.update({ where: { id: user.id }, data: { lastLoginAt: new Date() } })
-  await prisma.auditLog.create({ data: { actorId: user.id, action: 'auth.login', details: { mode } } })
+  const now = new Date()
+  const device = thisDevice()
+  await prisma.user.update({ where: { id: user.id }, data: { lastLoginAt: now } })
+  await prisma.userDevice.upsert({
+    where: { userId_fingerprint: { userId: user.id, fingerprint: device.fingerprint } },
+    create: { userId: user.id, name: device.name, fingerprint: device.fingerprint },
+    update: { name: device.name, lastSeenAt: now }
+  })
+  await prisma.auditLog.create({ data: { actorId: user.id, action: 'auth.login', details: { mode, device: device.name } } })
   sessionsByWindow.set(windowId, session.id)
   return { ok: true, user: toCurrentUser(user) }
 }

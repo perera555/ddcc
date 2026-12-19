@@ -17,6 +17,7 @@ import {
 import { assignPlan, deletePlan, listPlans, savePlan } from './users/plans'
 import { listPayments, openEvidence, recordPayment, refundPayment, reviewPayment } from './users/payments'
 import { getEntitlements, getFreePolicy, myProjects, saveFreePolicy, setPermissions } from './users/entitlements'
+import { getUserDetail } from './users/user-detail'
 
 let mainWindow: BrowserWindow | null = null
 
@@ -759,6 +760,79 @@ async function smokeTestAccess(win: BrowserWindow): Promise<string[]> {
   return failures
 }
 
+/** Phase 8 step 6: administrator view of one user's activity, payments, devices and sign-ins. */
+async function smokeTestUserDetail(win: BrowserWindow): Promise<string[]> {
+  const failures: string[] = []
+  const call = (channel: string, req?: unknown): Promise<any> =>
+    win.webContents.executeJavaScript(`window.ddcc.invoke(${JSON.stringify(channel)}, ${JSON.stringify(req ?? null)})`)
+  const expect = (cond: boolean, msg: string): void => {
+    if (!cond) failures.push(msg)
+  }
+  const { getPrisma } = await import('./database/client')
+  const { hostname } = await import('node:os')
+  const prisma = getPrisma()
+  const id = async (username: string): Promise<string> =>
+    (await prisma.user.findUniqueOrThrow({ where: { username } })).id
+  const userId = await id('expiring')
+
+  expect(!(await call('users:detail', { userId })).ok, 'users:detail allowed while signed out')
+  // A failed attempt and two real sign-ins from this computer.
+  await call('auth:login', { mode: 'user', login: 'expiring', password: 'wrong-password' })
+  for (let i = 0; i < 2; i++) {
+    await call('auth:login', { mode: 'user', login: 'expiring', password: 'Us3r-Passw0rd!' })
+    expect(!(await call('users:detail', { userId })).ok, 'normal user opened user details')
+    await call('auth:logout')
+  }
+
+  await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+  const res = await call('users:detail', { userId })
+  const d = res.data?.detail
+  expect(res.data?.ok === true && !!d, `users:detail failed: ${JSON.stringify(res).slice(0, 300)}`)
+  if (d) {
+    const raw = JSON.stringify(d)
+    expect(!/fingerprint|passwordHash|tokenHash|"details"/.test(raw), 'user details leak a fingerprint, hash or audit details')
+    expect(d.user.username === 'expiring' && d.entitlements?.source === 'plan', 'detail summary wrong')
+    expect(d.payments.length === 4 && d.payments.every((p: any) => p.userId === userId), `expected this user's 4 payments, got ${d.payments.length}`)
+    const actions: string[] = d.activity.map((a: any) => a.action)
+    for (const a of ['auth.login', 'payment.recorded', 'payment.approved', 'payment.rejected', 'user.setFree', 'user.planAssigned']) {
+      expect(actions.includes(a), `activity missing ${a}`)
+    }
+    expect(d.activity.find((a: any) => a.action === 'auth.loginFailed')?.by === null, 'failed sign-in attributed to the user')
+    expect(d.activity.find((a: any) => a.action === 'payment.approved')?.by === 'owner', 'approval not attributed to the Owner')
+    expect(d.devices.length === 1 && d.devices[0].name === hostname(), `expected one device named ${hostname()}: ${JSON.stringify(d.devices)}`)
+    expect(d.signIns.length >= 2 && d.signIns.every((s: any) => !s.active), 'sign-ins not listed or still active after sign-out')
+  }
+  const unknown = await call('users:detail', { userId: 'nope' })
+  expect(unknown.data?.ok === false, 'details for an unknown user')
+
+  // UI: Details button opens the overview.
+  await win.webContents.reload()
+  let shown = false
+  for (let i = 0; i < 60 && !shown; i++) {
+    await new Promise((r) => setTimeout(r, 250))
+    shown = await win.webContents.executeJavaScript(`(() => {
+      const tab = [...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'Users');
+      if (tab && !document.querySelector('[data-testid="user-row-expiring"]')) tab.click();
+      const btn = [...document.querySelectorAll('[data-testid="user-row-expiring"] button')].find(b => b.textContent === 'Details');
+      if (btn && !document.querySelector('[data-testid="user-detail"]')) btn.click();
+      return (document.querySelector('[data-testid="detail-activity"]')?.textContent ?? '').includes('Payment approved');
+    })()`)
+  }
+  expect(shown, 'Details dialog does not show the activity')
+  await call('auth:logout')
+
+  // A non-Owner administrator may view normal users and themselves, not the Owner.
+  await call('auth:login', { mode: 'admin', login: 'helper1', password: 'N3w-Adm1n-Pass!' })
+  const ownerView = await call('users:detail', { userId: await id('owner') })
+  expect(ownerView.data?.ok === false, 'administrator opened the Owner details')
+  expect((await call('users:detail', { userId })).data?.ok === true, 'administrator could not view a normal user')
+  expect((await call('users:detail', { userId: await id('helper1') })).data?.ok === true, 'administrator could not view themselves')
+  await call('auth:logout')
+
+  console.log(`SMOKE_DETAIL ${failures.length ? 'issues' : 'ok'}`)
+  return failures
+}
+
 /** Database checks for the smoke test. Returns a list of failures (empty = pass). */
 async function smokeTestDatabase(win: BrowserWindow): Promise<string[]> {
   const failures: string[] = []
@@ -812,6 +886,7 @@ async function smokeTestDatabase(win: BrowserWindow): Promise<string[]> {
   if (restarted.state === 'running') failures.push(...(await smokeTestPlans(win)))
   if (restarted.state === 'running') failures.push(...(await smokeTestPayments(win)))
   if (restarted.state === 'running') failures.push(...(await smokeTestAccess(win)))
+  if (restarted.state === 'running') failures.push(...(await smokeTestUserDetail(win)))
 
   const stoppedAgain = await stopDatabase()
   if (stoppedAgain.state !== 'stopped') failures.push('database did not stop after restart')
@@ -911,6 +986,7 @@ function registerHandlers(): void {
   handle('users:setPermissions', (req, { actor }) => setPermissions(actor!, req, whyNotAllowed))
   handle('me:entitlements', (_req, { actor }) => getEntitlements(actor!.id))
   handle('projects:mine', (_req, { actor }) => myProjects(actor!))
+  handle('users:detail', (req, { actor }) => getUserDetail(actor!, req))
 }
 
 // Stop PostgreSQL cleanly before DDCC exits.
