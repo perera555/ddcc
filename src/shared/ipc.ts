@@ -7,6 +7,7 @@ import type { UserDetailResult } from './user-detail'
 import type { AdminOverview, UserOverview } from './overview'
 import type { RuntimeReport } from './runtimes'
 import type { DatabaseCentreResult } from './databases'
+import type { CreateDatabaseInput, CreateDatabaseResult, ProjectDatabaseRow, TestDatabaseResult } from './project-databases'
 import type { AccountInput, FieldErrors, ProfileInput } from './validation'
 
 export interface AppInfo {
@@ -196,6 +197,10 @@ export interface IpcContract {
   'me:markRead': { request: void; response: ActionResult }
   'system:runtimes': { request: void; response: RuntimeReport }
   'db:centre': { request: void; response: DatabaseCentreResult }
+  'dbs:list': { request: void; response: ProjectDatabaseRow[] }
+  'dbs:create': { request: CreateDatabaseInput; response: CreateDatabaseResult }
+  'dbs:test': { request: { id: string }; response: TestDatabaseResult }
+  'projects:brief': { request: void; response: Array<{ id: string; name: string }> }
 }
 
 /** Channels still allowed while a user must change their password. */
@@ -247,7 +252,11 @@ export const IPC_ACCESS: Readonly<Record<IpcChannel, Access>> = {
   'me:overview': 'signedIn',
   'me:markRead': 'signedIn',
   'system:runtimes': 'admin',
-  'db:centre': 'admin'
+  'db:centre': 'admin',
+  'dbs:list': 'admin',
+  'dbs:create': 'admin',
+  'dbs:test': 'admin',
+  'projects:brief': 'admin'
 }
 
 export const IPC_CHANNELS = Object.keys(IPC_ACCESS) as IpcChannel[]

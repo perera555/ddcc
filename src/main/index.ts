@@ -21,6 +21,7 @@ import { getUserDetail } from './users/user-detail'
 import { adminOverview, markNotificationsRead, userOverview } from './users/overview'
 import { detectRuntimes } from './system/runtimes'
 import { inspectDatabases } from './database/inspector'
+import { createLocalDatabase, listProjectDatabases, listProjectsBrief, testProjectDatabase } from './database/project-databases'
 
 let mainWindow: BrowserWindow | null = null
 
@@ -1082,6 +1083,116 @@ async function smokeTestDatabaseCentre(win: BrowserWindow): Promise<string[]> {
   return failures
 }
 
+/** Phase 3 step 3: per-project databases with their own login, isolated from DDCC's data. */
+async function smokeTestProjectDatabases(win: BrowserWindow): Promise<string[]> {
+  const failures: string[] = []
+  const call = (channel: string, req?: unknown): Promise<any> =>
+    win.webContents.executeJavaScript(`window.ddcc.invoke(${JSON.stringify(channel)}, ${JSON.stringify(req ?? null)})`)
+  const expect = (cond: boolean, msg: string): void => {
+    if (!cond) failures.push(msg)
+  }
+  const { getPrisma } = await import('./database/client')
+  const { connectionConfig, getDbStatus } = await import('./database/postgres-manager')
+  const { safeStorage } = await import('electron')
+  const pg = (await import('pg')).default
+  const prisma = getPrisma()
+  const superuser = async <T,>(sql: string, params: unknown[] = []): Promise<T[]> => {
+    const c = new pg.Client(connectionConfig('postgres'))
+    await c.connect()
+    try {
+      return (await c.query(sql, params)).rows as T[]
+    } finally {
+      await c.end()
+    }
+  }
+  const canConnect = async (user: string, password: string, database: string): Promise<boolean> => {
+    const c = new pg.Client({ host: '127.0.0.1', port: getDbStatus().port!, user, password, database, connectionTimeoutMillis: 5000 })
+    try {
+      await c.connect()
+      await c.end()
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  expect(!(await call('dbs:list')).ok, 'dbs:list allowed while signed out')
+  await call('auth:login', { mode: 'user', login: 'expiring', password: 'Us3r-Passw0rd!' })
+  expect(!(await call('dbs:create', { label: 'Mine', name: 'mine_db', projectId: null })).ok, 'normal user created a database')
+  await call('auth:logout')
+
+  await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+  const bad = async (input: object, field: string, msg: string): Promise<void> => {
+    const r = await call('dbs:create', { label: 'Shop', name: 'shop_db', projectId: null, ...input })
+    expect(r.data?.ok === false && !!r.data.fieldErrors?.[field], msg)
+  }
+  await bad({ name: 'Bad-Name' }, 'name', 'invalid database name accepted')
+  await bad({ name: 'x"; DROP DATABASE ddcc; --' }, 'name', 'injection-like name accepted')
+  await bad({ name: 'ddcc' }, 'name', 'reserved name ddcc accepted')
+  await bad({ name: 'pg_shop' }, 'name', 'reserved pg_ prefix accepted')
+  await bad({ label: 'x' }, 'label', 'too-short label accepted')
+  await bad({ projectId: 'nope' }, 'projectId', 'unknown project accepted')
+
+  const project = await prisma.project.findUniqueOrThrow({ where: { slug: 'kept-project' } })
+  const created = await call('dbs:create', { label: 'Shop', name: 'shop_db', projectId: project.id })
+  expect(created.data?.ok === true, `create database failed: ${JSON.stringify(created)}`)
+  const dup = await call('dbs:create', { label: 'Shop again', name: 'shop_db', projectId: null })
+  expect(dup.data?.ok === false && !!dup.data.fieldErrors?.name, 'duplicate database name accepted')
+  await call('dbs:create', { label: 'Other', name: 'other_db', projectId: null })
+
+  // A leftover login with the same name blocks creation instead of being taken over.
+  await superuser(`CREATE ROLE ghost_db_user LOGIN PASSWORD 'x-unused-x'`)
+  const ghost = await call('dbs:create', { label: 'Ghost', name: 'ghost_db', projectId: null })
+  expect(ghost.data?.ok === false && (await superuser('SELECT 1 FROM pg_database WHERE datname = $1', ['ghost_db'])).length === 0,
+    'database created although its login name was already taken')
+  await superuser('DROP ROLE ghost_db_user')
+
+  const row = await prisma.projectDatabase.findFirstOrThrow({ where: { database: 'shop_db' }, include: { secret: true } })
+  const password = safeStorage.decryptString(Buffer.from(row.secret.encryptedValue))
+  expect(password.length === 32 && !Buffer.from(row.secret.encryptedValue).toString('latin1').includes(password), 'password not random or stored in plain text')
+  const [role] = await superuser<{ rolsuper: boolean; rolcreatedb: boolean; rolcreaterole: boolean; owner: string }>(
+    `SELECT r.rolsuper, r.rolcreatedb, r.rolcreaterole, pg_get_userbyid(d.datdba) AS owner
+     FROM pg_roles r, pg_database d WHERE r.rolname = 'shop_db_user' AND d.datname = 'shop_db'`
+  )
+  expect(!!role && !role.rolsuper && !role.rolcreatedb && !role.rolcreaterole && role.owner === 'shop_db_user', `login has too many rights: ${JSON.stringify(role)}`)
+
+  // Isolation, checked for real.
+  expect(await canConnect('shop_db_user', password, 'shop_db'), 'project login cannot open its own database')
+  expect(!(await canConnect('shop_db_user', password, 'ddcc')), "project login can open DDCC's own data")
+  expect(!(await canConnect('shop_db_user', password, 'postgres')), 'project login can open the postgres database')
+  expect(!(await canConnect('shop_db_user', password, 'other_db')), "project login can open another project's database")
+  expect(!(await canConnect('shop_db_user', 'wrong-password', 'shop_db')), 'project login works with a wrong password')
+
+  const list = await call('dbs:list')
+  const listed = list.data?.find((d: any) => d.database === 'shop_db')
+  expect(listed?.username === 'shop_db_user' && listed.projectName === project.name && listed.sizeBytes > 0, `list row wrong: ${JSON.stringify(listed)}`)
+  expect(!JSON.stringify(list.data).includes(password) && !/secret|password/i.test(Object.keys(listed ?? {}).join()), 'password or secret exposed by dbs:list')
+
+  const tested = await call('dbs:test', { id: row.id })
+  expect(tested.data?.ok === true && /cannot open/.test(tested.data.message) && !JSON.stringify(tested).includes(password), `login test failed: ${JSON.stringify(tested)}`)
+  expect((await prisma.projectDatabase.findUniqueOrThrow({ where: { id: row.id } })).lastCheckOk === true, 'test result not recorded')
+  expect((await prisma.auditLog.count({ where: { action: 'database.created', targetId: row.id } })) === 1, 'creation not audit-logged')
+  const centre = await call('db:centre')
+  expect(centre.data?.centre?.databases.find((d: any) => d.name === 'shop_db')?.system === false, 'project database missing from the database centre')
+
+  await win.webContents.reload()
+  let shown = false
+  for (let i = 0; i < 120 && !shown; i++) {
+    await new Promise((r) => setTimeout(r, 250))
+    shown = await win.webContents.executeJavaScript(`(() => {
+      const tab = [...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'Databases');
+      if (tab && !document.querySelector('[data-testid=database-panel]')) tab.click();
+      return (document.querySelector('[data-testid="pdb-row-shop_db"]')?.textContent ?? '').includes('OK');
+    })()`)
+  }
+  expect(shown, 'Databases tab does not list the project database with its check')
+  await screenshot(win, 'project-databases')
+  await call('auth:logout')
+
+  console.log(`SMOKE_PROJECTDB ${failures.length ? 'issues' : 'ok'}`)
+  return failures
+}
+
 /** Database checks for the smoke test. Returns a list of failures (empty = pass). */
 async function smokeTestDatabase(win: BrowserWindow): Promise<string[]> {
   const failures: string[] = []
@@ -1139,6 +1250,7 @@ async function smokeTestDatabase(win: BrowserWindow): Promise<string[]> {
   if (restarted.state === 'running') failures.push(...(await smokeTestOverview(win)))
   if (restarted.state === 'running') failures.push(...(await smokeTestRuntimes(win)))
   if (restarted.state === 'running') failures.push(...(await smokeTestDatabaseCentre(win)))
+  if (restarted.state === 'running') failures.push(...(await smokeTestProjectDatabases(win)))
 
   const stoppedAgain = await stopDatabase()
   if (stoppedAgain.state !== 'stopped') failures.push('database did not stop after restart')
@@ -1245,6 +1357,10 @@ function registerHandlers(): void {
   handle('me:markRead', (_req, { actor }) => markNotificationsRead(actor!, false))
   handle('system:runtimes', () => detectRuntimes())
   handle('db:centre', () => inspectDatabases())
+  handle('dbs:list', () => listProjectDatabases())
+  handle('dbs:create', (req, { actor }) => createLocalDatabase(actor!, req))
+  handle('dbs:test', (req) => testProjectDatabase(req))
+  handle('projects:brief', () => listProjectsBrief())
 }
 
 // Stop PostgreSQL cleanly before DDCC exits.

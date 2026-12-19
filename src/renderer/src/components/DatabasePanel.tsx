@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState, type ReactNode } from 'react'
 import type { CheckState, DatabaseCentre } from '../../../shared/databases'
 import { formatBytes } from '../../../shared/overview'
 import { callBackend } from '../lib/backend'
+import ProjectDatabases from './ProjectDatabases'
 
 // Status: icon + word + colour, never colour alone.
 const STATE: Record<CheckState, { icon: string; word: string; style: string }> = {
@@ -80,6 +81,8 @@ export default function DatabasePanel() {
             </ul>
           </Card>
 
+          <ProjectDatabases onChanged={() => void load()} />
+
           <div className="grid items-start gap-5 lg:grid-cols-2">
             <Card title="Databases">
               <Table head={['Name', 'Size', 'Connections', '']} testId="db-list">
@@ -93,7 +96,7 @@ export default function DatabasePanel() {
                 ))}
               </Table>
               <p className="mt-2 text-xs text-slate-500">
-                Project databases appear here once projects get their own database (next step). Data folder:{' '}
+                Every database on DDCC's server, including project databases. Data folder:{' '}
                 <span className="font-mono">{centre.server.dataFolder}</span>
               </p>
             </Card>

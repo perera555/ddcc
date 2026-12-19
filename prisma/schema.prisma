@@ -239,7 +239,37 @@ model Project {
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
 
-  apps AppUnit[]
+  apps      AppUnit[]
+  databases ProjectDatabase[]
+}
+
+enum DatabaseKind {
+  LOCAL // on the PostgreSQL inside DDCC
+  EXTERNAL // another PostgreSQL server
+}
+
+/// A database a project uses. Each has its own login; the password lives encrypted in Secret.
+model ProjectDatabase {
+  id               String       @id @default(cuid())
+  projectId        String?
+  project          Project?     @relation(fields: [projectId], references: [id], onDelete: Restrict)
+  kind             DatabaseKind @default(LOCAL)
+  label            String
+  host             String? // LOCAL: null = DDCC's own server (its port can change)
+  port             Int?
+  database         String
+  username         String
+  secretId         String       @unique
+  secret           Secret       @relation(fields: [secretId], references: [id])
+  sslMode          String? // EXTERNAL only
+  createdById      String?
+  lastCheckedAt    DateTime?
+  lastCheckOk      Boolean?
+  lastCheckMessage String?
+  createdAt        DateTime     @default(now())
+  updatedAt        DateTime     @updatedAt
+
+  @@unique([kind, host, port, database])
 }
 
 /// One independently managed application inside a project (Admin, User, Backend...).
@@ -294,6 +324,8 @@ model Secret {
   encryptedValue Bytes
   createdAt      DateTime @default(now())
   updatedAt      DateTime @updatedAt
+
+  database ProjectDatabase?
 
   @@unique([scope, name])
 }
