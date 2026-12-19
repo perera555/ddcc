@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import type { AppInfo, CurrentUser, DbStatus, SetupStatus } from '../../shared/ipc'
 import LoginScreen from './components/LoginScreen'
 import SetupWizard from './components/SetupWizard'
+import UsersPanel from './components/UsersPanel'
 import { callBackend } from './lib/backend'
 
 export default function App() {
@@ -70,11 +71,20 @@ export default function App() {
             Sign out
           </button>
         </header>
-        <main className="flex flex-1 flex-col items-center justify-center gap-4 p-6">
-          <h1 className="text-2xl font-semibold">{isAdmin ? 'Administrator dashboard' : 'My dashboard'}</h1>
-          <p className="text-sm text-slate-400">Dashboard modules are added in the following development phases.</p>
-          {status}
-        </main>
+        {isAdmin ? (
+          <main className="flex flex-1 flex-col items-center gap-6 overflow-y-auto p-6">
+            <UsersPanel />
+            {status}
+          </main>
+        ) : (
+          <main className="flex flex-1 flex-col items-center justify-center gap-4 p-6">
+            <h1 className="text-2xl font-semibold">My dashboard</h1>
+            <p className="text-sm text-slate-400">
+              Access: <strong>{user.accessType}</strong>. Your modules are added in the following development phases.
+            </p>
+            {status}
+          </main>
+        )}
       </div>
     )
   }

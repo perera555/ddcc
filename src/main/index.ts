@@ -5,6 +5,7 @@ import { ensureDataFolders } from './core/paths'
 import { getDbStatus, startDatabase, stopDatabase } from './database/postgres-manager'
 import { createOwner, getSetupStatus } from './auth/setup'
 import { forgetWindow, login, logout, register } from './auth/auth-service'
+import { listUsers, setUserAccess, setUserStatus } from './users/user-admin'
 
 let mainWindow: BrowserWindow | null = null
 
@@ -204,6 +205,101 @@ async function smokeTestAuth(win: BrowserWindow): Promise<string[]> {
   return failures
 }
 
+/** User management checks: who may change whom, FREE/PAID, approval, audit log, UI. */
+async function smokeTestUsers(win: BrowserWindow): Promise<string[]> {
+  const failures: string[] = []
+  const call = (channel: string, req?: unknown): Promise<any> =>
+    win.webContents.executeJavaScript(`window.ddcc.invoke(${JSON.stringify(channel)}, ${JSON.stringify(req ?? null)})`)
+  const expect = (cond: boolean, msg: string): void => {
+    if (!cond) failures.push(msg)
+  }
+  const { getPrisma } = await import('./database/client')
+  const { hashPassword } = await import('./auth/password')
+  const prisma = getPrisma()
+  const id = async (username: string): Promise<string> =>
+    (await prisma.user.findUniqueOrThrow({ where: { username } })).id
+
+  expect(!(await call('users:list')).ok, 'users:list allowed while signed out')
+
+  await call('auth:register', { fullName: 'Second User', email: 'second@example.com', username: 'second', password: 'Us3r-Passw0rd!' })
+  const helperHash = await hashPassword('Adm1n-Passw0rd!')
+  await prisma.user.createMany({
+    data: [
+      { fullName: 'Helper One', email: 'h1@example.com', username: 'helper1', passwordHash: helperHash, role: 'ADMIN', status: 'ACTIVE' },
+      { fullName: 'Helper Two', email: 'h2@example.com', username: 'helper2', passwordHash: helperHash, role: 'ADMIN', status: 'ACTIVE' }
+    ]
+  })
+
+  // Owner manages users.
+  await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+  const list = await call('users:list')
+  const rows: any[] = list.data ?? []
+  expect(list.ok && rows.length === 5, `users:list should return 5 users: ${JSON.stringify(list).slice(0, 200)}`)
+  expect(rows.find((r) => r.username === 'owner')?.canManage === false, 'owner row should not be manageable')
+  expect(rows.every((r) => !('passwordHash' in r)), 'users:list leaks password hashes')
+
+  const ownerChange = await call('users:setStatus', { userId: await id('owner'), status: 'DISABLED' })
+  expect(ownerChange.data?.ok === false, 'owner account could be disabled')
+  const ownerPaid = await call('users:setAccess', { userId: await id('owner'), accessType: 'PAID' })
+  expect(ownerPaid.data?.ok === false, 'owner account could be set to PAID')
+
+  const approve = await call('users:setStatus', { userId: await id('second'), status: 'ACTIVE' })
+  expect(approve.data?.ok === true, `approve failed: ${JSON.stringify(approve)}`)
+  const paid = await call('users:setAccess', { userId: await id('second'), accessType: 'PAID' })
+  expect(paid.data?.ok === true, `set PAID failed: ${JSON.stringify(paid)}`)
+  let second = await prisma.user.findUniqueOrThrow({ where: { username: 'second' } })
+  expect(second.status === 'ACTIVE' && second.accessType === 'PAID', `second is ${second.status}/${second.accessType}`)
+  await call('users:setAccess', { userId: second.id, accessType: 'FREE' })
+  second = await prisma.user.findUniqueOrThrow({ where: { username: 'second' } })
+  expect(second.accessType === 'FREE', 'set FREE failed')
+
+  const bad1 = await call('users:setStatus', { userId: second.id, status: 'OWNER' })
+  const bad2 = await call('users:setAccess', { userId: second.id, accessType: 'GOLD' })
+  expect(bad1.data?.ok === false && bad2.data?.ok === false, 'invalid status/access accepted')
+
+  const actions = (await prisma.auditLog.findMany({ where: { targetId: second.id } })).map((a) => a.action)
+  for (const a of ['user.approved', 'user.setPaid', 'user.setFree']) expect(actions.includes(a), `audit log missing ${a}`)
+
+  // Owner can manage administrators.
+  const ownerOnAdmin = await call('users:setStatus', { userId: await id('helper1'), status: 'SUSPENDED' })
+  expect(ownerOnAdmin.data?.ok === true, 'owner could not suspend an administrator')
+  await call('users:setStatus', { userId: await id('helper1'), status: 'ACTIVE' })
+  await call('auth:logout')
+
+  // A non-owner administrator cannot change other administrators or themselves, but can manage users.
+  const asHelper = await call('auth:login', { mode: 'admin', login: 'helper2', password: 'Adm1n-Passw0rd!' })
+  expect(asHelper.data?.ok === true, `helper2 could not sign in: ${JSON.stringify(asHelper)}`)
+  const onAdmin = await call('users:setStatus', { userId: await id('helper1'), status: 'SUSPENDED' })
+  expect(onAdmin.data?.ok === false && /Only the Owner/.test(onAdmin.data.error), 'admin changed another admin')
+  const onSelf = await call('users:setAccess', { userId: await id('helper2'), accessType: 'PAID' })
+  expect(onSelf.data?.ok === false && /own account/.test(onSelf.data.error), 'admin changed own account')
+  const onUser = await call('users:setStatus', { userId: second.id, status: 'SUSPENDED' })
+  expect(onUser.data?.ok === true, 'admin could not suspend a normal user')
+  await call('users:setStatus', { userId: second.id, status: 'ACTIVE' })
+  await call('auth:logout')
+
+  // A normal user cannot use user management at all.
+  await call('auth:login', { mode: 'user', login: 'second', password: 'Us3r-Passw0rd!' })
+  const asUser = await call('users:setAccess', { userId: second.id, accessType: 'PAID' })
+  expect(!asUser.ok && /Administrator/.test(asUser.error), 'normal user changed their own access level')
+  expect(!(await call('users:list')).ok, 'normal user could list users')
+  await call('auth:logout')
+
+  // UI: the owner sees the user management table.
+  await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+  await win.webContents.reload()
+  let rowShown = false
+  for (let i = 0; i < 60 && !rowShown; i++) {
+    await new Promise((r) => setTimeout(r, 250))
+    rowShown = await win.webContents.executeJavaScript('!!document.querySelector("[data-testid=user-row-second]")')
+  }
+  expect(rowShown, 'user management table not shown to the owner')
+  await call('auth:logout')
+
+  console.log(`SMOKE_USERS ${failures.length ? 'issues' : 'ok'}`)
+  return failures
+}
+
 /** Database checks for the smoke test. Returns a list of failures (empty = pass). */
 async function smokeTestDatabase(win: BrowserWindow): Promise<string[]> {
   const failures: string[] = []
@@ -252,6 +348,7 @@ async function smokeTestDatabase(win: BrowserWindow): Promise<string[]> {
   }
   if (restarted.state === 'running') failures.push(...(await smokeTestSetup(win)))
   if (restarted.state === 'running') failures.push(...(await smokeTestAuth(win)))
+  if (restarted.state === 'running') failures.push(...(await smokeTestUsers(win)))
 
   const stoppedAgain = await stopDatabase()
   if (stoppedAgain.state !== 'stopped') failures.push('database did not stop after restart')
@@ -328,6 +425,10 @@ function registerHandlers(): void {
   handle('auth:login', (req, ctx) => login(ctx.windowId, req))
   handle('auth:logout', (_req, ctx) => logout(ctx.windowId))
   handle('auth:register', (req) => register(req))
+  // The router guarantees ctx.actor is a signed-in administrator for these.
+  handle('users:list', (_req, ctx) => listUsers(ctx.actor!))
+  handle('users:setStatus', (req, ctx) => setUserStatus(ctx.actor!, req))
+  handle('users:setAccess', (req, ctx) => setUserAccess(ctx.actor!, req))
 }
 
 // Stop PostgreSQL cleanly before DDCC exits.

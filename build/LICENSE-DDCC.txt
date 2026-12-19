@@ -1,0 +1,15 @@
+DDCC – Dhanushka Digital Control Centre
+Copyright (c) 2026 Dhanushka. All rights reserved.
+
+This software is licensed, not sold. You may install and use it only with the permission of
+the copyright holder.
+
+DDCC includes third-party open-source components, each under its own licence. They are listed
+in THIRD-PARTY-NOTICES.txt in the installation's "resources" folder.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED. IN NO EVENT
+SHALL THE COPYRIGHT HOLDER BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY ARISING FROM THE
+USE OF THE SOFTWARE.
+
+Your data: DDCC stores its database and settings in %LOCALAPPDATA%\DDCC on this computer.
+Uninstalling DDCC does not delete that folder.

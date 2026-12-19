@@ -6,8 +6,19 @@ _Last updated: 2026-12-19_
 | Phase | Status |
 |---|---|
 | 1 – Architecture and foundation | ✅ Complete (2026-12-19) |
-| 2 – Self-contained Windows installation | ⏳ Next |
-| 3–17 | ⬜ Not started |
+| 2 – Self-contained Windows installation | ⏸ Paused: `electron-builder` download keeps failing on the slow connection (ECONNRESET ×2). Config, icon and licence notices are ready. |
+| 8 – Administrator and FREE/PAID user management | 🟡 Started early (user asked for small pieces first): step 1 done |
+| 3–7, 9–17 | ⬜ Not started |
+
+### Phase 8 steps (small pieces)
+| # | Step | Status |
+|---|---|---|
+| 1 | User list + Approve / Activate / Suspend / Disable / SET AS FREE / SET AS PAID with confirmation, backend rules, audit log | ✅ Done – smoke test pass |
+| 2 | Edit user, reset password, delete with confirmation | ⬜ |
+| 3 | Plans (Free…Enterprise, Custom): price, currency, limits, modules | ⬜ |
+| 4 | Manual bank-transfer payments: record, evidence, approve/reject, extend expiry | ⬜ |
+| 5 | Free-user module permissions and limits enforced in the backend | ⬜ |
+| 6 | View user activity, payments and devices | ⬜ |
 
 ### Phase 1 steps
 | # | Step | Status |
@@ -26,12 +37,12 @@ _Last updated: 2026-12-19_
 ### Phase 2 plan (small steps)
 | # | Step | Status |
 |---|---|---|
-| 1 | electron-builder config: NSIS installer named `DDCC-Setup.exe`, desktop + Start Menu shortcuts, app icon | ⏳ Next |
-| 2 | Package PostgreSQL binaries outside `app.asar`, migrations as extra resources | ⬜ |
-| 3 | Build the installer on this PC (output on I:, C: is low on space) | ⏳ |
+| 1 | electron-builder config (`electron-builder.yml`): NSIS `DDCC-Setup.exe`, per-user install, desktop + Start Menu shortcuts, icon (`build/icon.png`), DDCC licence page (`build/LICENSE-DDCC.txt`), data kept on uninstall | ✅ Written, not yet built |
+| 2 | PostgreSQL binaries outside `app.asar` (`asarUnpack`), migrations as extra resources | ✅ Written, not yet built |
+| 3 | Install `electron-builder` and build the installer on this PC | ⏸ Blocked by network |
 | 4 | Install, launch, smoke-test the installed app (no Node.js needed) | ⬜ |
 | 5 | Uninstall keeps user data in `%LOCALAPPDATA%\DDCC`; reinstall reuses it | ⬜ |
-| 6 | Third-party licence notices bundled with the installer | ⬜ |
+| 6 | Third-party licence notices (`npm run licences` → `build/THIRD-PARTY-NOTICES.txt`) | ✅ Script done; items flagged for human review: LGPL libiconv/libintl DLLs and wxWidgets DLLs inside the PostgreSQL build, plus a few npm packages that ship no licence file |
 
 ## Completed features
 - Database schema: users, plans, payments, sessions, computers, projects and apps, secrets, settings, audit log, notifications.
@@ -50,7 +61,8 @@ _Last updated: 2026-12-19_
 - Sessions held in the backend, tied to the window (the UI never holds a token), 12-hour lifetime, re-checked against the database on every request: suspended, disabled or expired accounts are signed out immediately. Closing the window signs out.
 - Same error for unknown user and wrong password (with a dummy hash, so timing does not reveal accounts). Lockout for 15 minutes after 5 failed attempts. Admin accounts must use ADMINISTRATOR LOGIN and users USER LOGIN.
 - Registration always creates a USER with status PENDING and FREE access, whatever the request contains; duplicate username/email rejected; administrators get a notification.
-- Placeholder administrator and user dashboards with sign-out.
+- Placeholder user dashboard (shows FREE/PAID access) with sign-out.
+- User management (administrator dashboard): user table with status/role/access, filters by status, search, counts (pending, free, paid); Approve, Activate, Suspend, Disable, SET AS FREE, SET AS PAID, each behind a confirmation dialog. Backend rules: only administrators; nobody can change the Owner or their own account; only the Owner can change other administrators; suspending/disabling ends the user's sessions immediately; every change is audit-logged and the user gets a notification. Access changes never touch the user's projects or data.
 
 ## How to change the database structure (developer)
 1. Edit `prisma/schema.prisma`.
@@ -60,7 +72,6 @@ _Last updated: 2026-12-19_
 
 ## Incomplete features
 - Everything from Phase 2 onwards.
-- User management screens (approve, suspend, FREE/PAID): Phase 8. Until then, approval can only be done in the database.
 - Automatic backup before applying new migrations to an existing database (Phase 16; required before any further migration ships to real installations).
 - Installer must unpack the PostgreSQL binaries outside `app.asar` (Phase 2).
 - Login lockout is in memory: restarting DDCC clears it. Locking is per username, so someone at the keyboard could lock an account for 15 minutes.
@@ -90,5 +101,7 @@ _Last updated: 2026-12-19_
   - Setup: wizard shown on fresh install; weak password rejected; Owner created; second Owner refused; Argon2id hash stored (no plain text); database refuses an expiry date on the Owner.
   - Auth: admin channel refused when signed out and for normal users; registration forced to USER/PENDING/FREE even when the request asks for OWNER/ACTIVE/PAID; duplicate username rejected; pending user cannot sign in; wrong login button refused; wrong password and unknown user give the same message; approved user signs in; suspending a signed-in user ends the session immediately; Owner signs in with email (case-insensitive); `auth:me` does not leak the password hash or session id; logout works; lockout after 5 failures; login screen shows the three buttons.
 
+  - Users: user list refused when signed out and for normal users; no password hashes in the list; Owner cannot be disabled or set to PAID; approve, set PAID, set FREE work and are audit-logged; invalid values refused; Owner can suspend an administrator; a non-Owner administrator cannot change another administrator or themselves but can manage users; a normal user cannot change their own access; the table appears in the UI. Pass (2026-12-19).
+
 ## Next step
-Phase 2, step 1: electron-builder configuration for `DDCC-Setup.exe` with desktop and Start Menu shortcuts.
+Phase 8, step 2 (edit user, reset password, delete with confirmation), or resume Phase 2 when the internet connection is stable: `npm install -D --save-exact electron-builder@26.18.0` with the retry flags.

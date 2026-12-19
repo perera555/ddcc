@@ -24,8 +24,8 @@ electron.vite.config.ts.*.mjs
 # generated Prisma client
 /src/main/database/generated/
 
-# production
-/build
+# build/ holds installer resources (icon, licence) and is committed; this file is generated
+/build/THIRD-PARTY-NOTICES.txt
 
 # misc
 .DS_Store

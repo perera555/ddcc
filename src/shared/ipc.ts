@@ -54,6 +54,36 @@ export interface LoginRequest {
 
 export type LoginResult = { ok: true; user: CurrentUser } | { ok: false; error: string }
 
+export type AccountStatus = 'PENDING' | 'ACTIVE' | 'SUSPENDED' | 'DISABLED'
+
+export interface UserRow {
+  id: string
+  fullName: string
+  email: string
+  username: string
+  role: UserRole
+  accessType: 'FREE' | 'PAID'
+  status: AccountStatus
+  planName: string | null
+  createdAt: string
+  lastLoginAt: string | null
+  accessExpiresAt: string | null
+  /** False when the signed-in administrator is not allowed to change this account. */
+  canManage: boolean
+}
+
+export interface SetStatusRequest {
+  userId: string
+  status: Exclude<AccountStatus, 'PENDING'>
+}
+
+export interface SetAccessRequest {
+  userId: string
+  accessType: 'FREE' | 'PAID'
+}
+
+export type ActionResult = { ok: true } | { ok: false; error: string }
+
 /** Who may call a channel. Checked in the backend on every request. */
 export type Access = 'public' | 'signedIn' | 'admin'
 
@@ -68,6 +98,9 @@ export interface IpcContract {
   'auth:login': { request: LoginRequest; response: LoginResult }
   'auth:logout': { request: void; response: true }
   'auth:register': { request: AccountInput; response: SetupResult }
+  'users:list': { request: void; response: UserRow[] }
+  'users:setStatus': { request: SetStatusRequest; response: ActionResult }
+  'users:setAccess': { request: SetAccessRequest; response: ActionResult }
 }
 
 export type IpcChannel = keyof IpcContract
@@ -83,7 +116,10 @@ export const IPC_ACCESS: Readonly<Record<IpcChannel, Access>> = {
   'auth:me': 'public',
   'auth:login': 'public',
   'auth:logout': 'public',
-  'auth:register': 'public'
+  'auth:register': 'public',
+  'users:list': 'admin',
+  'users:setStatus': 'admin',
+  'users:setAccess': 'admin'
 }
 
 export const IPC_CHANNELS = Object.keys(IPC_ACCESS) as IpcChannel[]
