@@ -13,9 +13,16 @@
 # testing
 /coverage
 
-# next.js
-/.next/
+# electron-vite / electron-builder output
 /out/
+/dist/
+/release/
+
+# temporary files electron-vite leaves behind if a build crashes
+electron.vite.config.ts.*.mjs
+
+# generated Prisma client
+/src/main/database/generated/
 
 # production
 /build

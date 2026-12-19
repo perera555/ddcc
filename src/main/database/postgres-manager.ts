@@ -1,0 +1,224 @@
+import { app } from 'electron'
+import { spawn } from 'node:child_process'
+import { randomBytes } from 'node:crypto'
+import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:net'
+import { join } from 'node:path'
+import pg from 'pg'
+import type { DbStatus } from '../../shared/ipc'
+import { paths } from '../core/paths'
+import { readSecretFile, writeSecretFile } from '../core/secret-file'
+import { disconnectPrisma } from './client'
+import { runMigrations } from './migrator'
+
+/** DDCC's own PostgreSQL server: bundled, local-only (127.0.0.1), password protected. */
+
+const DB_USER = 'ddcc_admin'
+export const APP_DATABASE = 'ddcc'
+const LISTEN_ADDRESS = '127.0.0.1'
+const DEFAULT_PORT = 54329 // away from the usual 5432 so it never clashes with another PostgreSQL
+
+const passwordFile = (): string => join(paths.config, 'db.secret')
+const configFile = (): string => join(paths.config, 'database.json')
+
+const STOPPED: DbStatus = {
+  state: 'stopped',
+  port: null,
+  version: null,
+  listenAddress: null,
+  schemaVersion: null,
+  error: null
+}
+let status: DbStatus = { ...STOPPED }
+let queue: Promise<unknown> = Promise.resolve()
+
+export function getDbStatus(): DbStatus {
+  return { ...status }
+}
+
+function binDir(): string {
+  // In the installed app the binaries sit outside the asar archive (app.asar.unpacked).
+  const base = app.getAppPath().replace(/app\.asar$/, 'app.asar.unpacked')
+  return join(base, 'node_modules', '@embedded-postgres', 'windows-x64', 'native', 'bin')
+}
+
+function exe(name: string): string {
+  return join(binDir(), `${name}.exe`)
+}
+
+/** Runs a PostgreSQL tool. stdio is ignored for pg_ctl start, because the server it launches would hold pipes open. */
+function run(file: string, args: string[], captureOutput = true): Promise<{ code: number; output: string }> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(file, args, {
+      windowsHide: true,
+      stdio: captureOutput ? ['ignore', 'pipe', 'pipe'] : 'ignore'
+    })
+    let output = ''
+    child.stdout?.on('data', (d: Buffer) => (output += d.toString()))
+    child.stderr?.on('data', (d: Buffer) => (output += d.toString()))
+    child.on('error', reject)
+    child.on('exit', (code) => resolve({ code: code ?? -1, output }))
+  })
+}
+
+function readConfig(): { port: number } {
+  try {
+    return JSON.parse(readFileSync(configFile(), 'utf8')) as { port: number }
+  } catch {
+    return { port: DEFAULT_PORT }
+  }
+}
+
+function isPortFree(port: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const srv = createServer()
+    srv.once('error', () => resolve(false))
+    srv.listen(port, LISTEN_ADDRESS, () => srv.close(() => resolve(true)))
+  })
+}
+
+async function choosePort(preferred: number): Promise<number> {
+  for (let port = preferred; port < preferred + 50; port++) {
+    if (await isPortFree(port)) return port
+  }
+  throw new Error(`No free port found between ${preferred} and ${preferred + 49}`)
+}
+
+function isInitialised(): boolean {
+  return existsSync(join(paths.postgresData, 'PG_VERSION'))
+}
+
+async function initialise(): Promise<void> {
+  const password = randomBytes(24).toString('base64url')
+  const pwFile = join(paths.config, `initdb-${process.pid}.tmp`)
+  writeFileSync(pwFile, password, { mode: 0o600 })
+  try {
+    const { code, output } = await run(exe('initdb'), [
+      '-D', paths.postgresData,
+      '-U', DB_USER,
+      `--pwfile=${pwFile}`,
+      '--auth=scram-sha-256',
+      '--encoding=UTF8',
+      '--locale=C'
+    ])
+    if (code !== 0) throw new Error(`initdb failed (code ${code}): ${output.trim().slice(-500)}`)
+  } finally {
+    rmSync(pwFile, { force: true })
+  }
+  writeSecretFile(passwordFile(), password)
+}
+
+async function serverIsRunning(): Promise<boolean> {
+  if (!isInitialised()) return false
+  const { code } = await run(exe('pg_ctl'), ['status', '-D', paths.postgresData])
+  return code === 0 // 3 = not running
+}
+
+/** Connection settings for DDCC's own code. Never sent to the UI. */
+export function connectionConfig(database = APP_DATABASE): pg.ClientConfig {
+  const password = readSecretFile(passwordFile())
+  if (!password || !status.port) throw new Error('Database is not ready')
+  return { host: LISTEN_ADDRESS, port: status.port, user: DB_USER, password, database }
+}
+
+async function query<T extends pg.QueryResultRow>(sql: string, database = 'postgres'): Promise<T[]> {
+  const client = new pg.Client({ ...connectionConfig(database), connectionTimeoutMillis: 10000 })
+  await client.connect()
+  try {
+    return (await client.query<T>(sql)).rows
+  } finally {
+    await client.end()
+  }
+}
+
+async function ensureAppDatabase(): Promise<void> {
+  const rows = await query<{ exists: boolean }>(
+    `SELECT EXISTS (SELECT 1 FROM pg_database WHERE datname = '${APP_DATABASE}') AS exists`
+  )
+  if (!rows[0]?.exists) await query(`CREATE DATABASE ${APP_DATABASE}`)
+}
+
+/** Health check: a real query, not just "process exists". */
+export async function checkDbHealth(): Promise<DbStatus> {
+  try {
+    const [row] = await query<{ version: string; listen: string }>(
+      "SELECT current_setting('server_version') AS version, current_setting('listen_addresses') AS listen"
+    )
+    status = { ...status, state: 'running', version: row.version, listenAddress: row.listen, error: null }
+  } catch (err) {
+    status = { ...status, state: 'error', error: `Health check failed: ${(err as Error).message}` }
+  }
+  return getDbStatus()
+}
+
+async function doStart(): Promise<DbStatus> {
+  try {
+    if (!existsSync(exe('pg_ctl'))) throw new Error(`PostgreSQL files are missing at ${binDir()}. Use Repair.`)
+
+    if (!isInitialised()) {
+      status = { ...status, state: 'initialising', error: null }
+      await initialise()
+    }
+
+    status = { ...status, state: 'starting', error: null }
+    const port = (await serverIsRunning()) ? readConfig().port : await choosePort(readConfig().port)
+    writeFileSync(configFile(), JSON.stringify({ port }, null, 2))
+    status.port = port
+
+    if (!(await serverIsRunning())) {
+      const { code } = await run(
+        exe('pg_ctl'),
+        [
+          'start', '-D', paths.postgresData, '-l', paths.postgresLog, '-w', '-t', '90',
+          '-o', `-p ${port} -c listen_addresses=${LISTEN_ADDRESS}`
+        ],
+        false
+      )
+      if (code !== 0) {
+        const log = existsSync(paths.postgresLog) ? readFileSync(paths.postgresLog, 'utf8').slice(-800) : ''
+        throw new Error(`PostgreSQL did not start (code ${code}). ${log}`)
+      }
+    }
+
+    await ensureAppDatabase()
+
+    const result = await runMigrations(connectionConfig())
+    if (result.applied.length) console.log(`[db] applied migrations: ${result.applied.join(', ')}`)
+    const [latest] = await query<{ name: string }>(
+      'SELECT name FROM "_ddcc_migrations" ORDER BY name DESC LIMIT 1',
+      APP_DATABASE
+    )
+    status.schemaVersion = latest?.name ?? null
+
+    return await checkDbHealth()
+  } catch (err) {
+    status = { ...status, state: 'error', error: (err as Error).message }
+    console.error('[db] start failed', err)
+    return getDbStatus()
+  }
+}
+
+async function doStop(): Promise<DbStatus> {
+  try {
+    await disconnectPrisma()
+    if (await serverIsRunning()) {
+      status = { ...status, state: 'stopping' }
+      const { code, output } = await run(exe('pg_ctl'), ['stop', '-D', paths.postgresData, '-m', 'fast', '-w', '-t', '60'])
+      if (code !== 0) throw new Error(`PostgreSQL did not stop (code ${code}): ${output.trim()}`)
+    }
+    status = { ...STOPPED }
+  } catch (err) {
+    status = { ...status, state: 'error', error: (err as Error).message }
+  }
+  return getDbStatus()
+}
+
+/** Start/stop are serialised so two requests can never race each other. */
+function serialise(task: () => Promise<DbStatus>): Promise<DbStatus> {
+  const next = queue.then(task, task)
+  queue = next.catch(() => undefined)
+  return next
+}
+
+export const startDatabase = (): Promise<DbStatus> => serialise(doStart)
+export const stopDatabase = (): Promise<DbStatus> => serialise(doStop)

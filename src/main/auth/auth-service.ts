@@ -1,0 +1,196 @@
+import { createHash, randomBytes } from 'node:crypto'
+import type { CurrentUser, LoginRequest, LoginResult, SetupResult } from '../../shared/ipc'
+import { normaliseAccount, validateAccount, type AccountInput } from '../../shared/validation'
+import { getPrisma } from '../database/client'
+import { getDbStatus } from '../database/postgres-manager'
+import { hashPassword, verifyPassword } from './password'
+
+/**
+ * Sessions live in the backend, tied to the window (webContents id) that signed in.
+ * The UI never receives a token, so it has nothing it could leak or forge.
+ * Every request re-checks the session and the account in the database.
+ */
+
+const SESSION_HOURS = 12
+const MAX_FAILURES = 5
+const LOCK_MINUTES = 15
+
+const sessionsByWindow = new Map<number, string>() // webContents id -> Session.id
+const failures = new Map<string, { count: number; lockedUntil: number }>()
+
+// A real Argon2id hash used when the account does not exist, so response time does not reveal it.
+let dummyHash: Promise<string> | null = null
+const getDummyHash = (): Promise<string> => (dummyHash ??= hashPassword(randomBytes(16).toString('hex')))
+
+export interface Actor extends CurrentUser {
+  sessionId: string
+}
+
+const isAdminRole = (role: string): boolean => role === 'OWNER' || role === 'ADMIN'
+
+function toCurrentUser(u: {
+  id: string
+  fullName: string
+  username: string
+  email: string
+  role: CurrentUser['role']
+  accessType: CurrentUser['accessType']
+}): CurrentUser {
+  return { id: u.id, fullName: u.fullName, username: u.username, email: u.email, role: u.role, accessType: u.accessType }
+}
+
+/** Returns the signed-in account for this window, or null. Ends sessions that are no longer valid. */
+export async function getActor(windowId: number): Promise<Actor | null> {
+  const sessionId = sessionsByWindow.get(windowId)
+  if (!sessionId || getDbStatus().state !== 'running') return null
+  const session = await getPrisma().session.findUnique({ where: { id: sessionId }, include: { user: true } })
+  const user = session?.user
+  const now = new Date()
+  const valid =
+    session &&
+    user &&
+    !session.revokedAt &&
+    session.expiresAt > now &&
+    user.status === 'ACTIVE' &&
+    (user.role === 'OWNER' || !user.accessExpiresAt || user.accessExpiresAt > now)
+  if (!valid) {
+    sessionsByWindow.delete(windowId)
+    if (session && !session.revokedAt) {
+      await getPrisma().session.update({ where: { id: session.id }, data: { revokedAt: now } })
+    }
+    return null
+  }
+  return { ...toCurrentUser(user), sessionId: session.id }
+}
+
+function lockState(key: string): { locked: boolean; minutes: number } {
+  const f = failures.get(key)
+  if (!f || f.lockedUntil <= Date.now()) return { locked: false, minutes: 0 }
+  return { locked: true, minutes: Math.ceil((f.lockedUntil - Date.now()) / 60000) }
+}
+
+function recordFailure(key: string): void {
+  const f = failures.get(key)
+  const count = (f && f.lockedUntil <= Date.now() && f.count >= MAX_FAILURES ? 0 : (f?.count ?? 0)) + 1
+  failures.set(key, { count, lockedUntil: count >= MAX_FAILURES ? Date.now() + LOCK_MINUTES * 60000 : 0 })
+}
+
+export async function login(windowId: number, raw: LoginRequest): Promise<LoginResult> {
+  if (getDbStatus().state !== 'running') return { ok: false, error: 'The database is not running yet.' }
+  const mode = raw?.mode === 'admin' ? 'admin' : 'user'
+  const loginName = String(raw?.login ?? '').trim().toLowerCase()
+  const password = String(raw?.password ?? '')
+  if (!loginName || !password) return { ok: false, error: 'Enter your username and password.' }
+
+  const lock = lockState(loginName)
+  if (lock.locked) {
+    return { ok: false, error: `Too many failed attempts. Try again in ${lock.minutes} minute(s).` }
+  }
+
+  const prisma = getPrisma()
+  const user = await prisma.user.findFirst({ where: { OR: [{ username: loginName }, { email: loginName }] } })
+  const passwordOk = await verifyPassword(password, user?.passwordHash ?? (await getDummyHash()))
+
+  if (!user || !passwordOk) {
+    recordFailure(loginName)
+    await prisma.auditLog.create({
+      data: { actorId: user?.id ?? null, action: 'auth.loginFailed', details: { mode, login: loginName } }
+    })
+    return { ok: false, error: 'Incorrect username or password.' }
+  }
+  failures.delete(loginName)
+
+  // Password is correct: now explain account problems honestly.
+  if (mode === 'admin' && !isAdminRole(user.role)) {
+    return { ok: false, error: 'This is not an administrator account. Use USER LOGIN.' }
+  }
+  if (mode === 'user' && isAdminRole(user.role)) {
+    return { ok: false, error: 'This is an administrator account. Use ADMINISTRATOR LOGIN.' }
+  }
+  if (user.status === 'PENDING') return { ok: false, error: 'Your account is waiting for administrator approval.' }
+  if (user.status === 'SUSPENDED') return { ok: false, error: 'Your account is suspended. Contact the administrator.' }
+  if (user.status === 'DISABLED') return { ok: false, error: 'Your account is disabled. Contact the administrator.' }
+  if (user.role !== 'OWNER' && user.accessExpiresAt && user.accessExpiresAt <= new Date()) {
+    return { ok: false, error: 'Your access has expired. Contact the administrator.' }
+  }
+
+  await logout(windowId)
+  const session = await prisma.session.create({
+    data: {
+      userId: user.id,
+      tokenHash: createHash('sha256').update(randomBytes(32)).digest('hex'),
+      expiresAt: new Date(Date.now() + SESSION_HOURS * 3600000)
+    }
+  })
+  await prisma.user.update({ where: { id: user.id }, data: { lastLoginAt: new Date() } })
+  await prisma.auditLog.create({ data: { actorId: user.id, action: 'auth.login', details: { mode } } })
+  sessionsByWindow.set(windowId, session.id)
+  return { ok: true, user: toCurrentUser(user) }
+}
+
+export async function logout(windowId: number): Promise<true> {
+  const sessionId = sessionsByWindow.get(windowId)
+  sessionsByWindow.delete(windowId)
+  if (sessionId && getDbStatus().state === 'running') {
+    await getPrisma().session.updateMany({ where: { id: sessionId, revokedAt: null }, data: { revokedAt: new Date() } })
+  }
+  return true
+}
+
+/** Public registration. Always creates a normal, FREE, PENDING user, whatever the request contains. */
+export async function register(raw: AccountInput): Promise<SetupResult> {
+  if (getDbStatus().state !== 'running') return { ok: false, error: 'The database is not running yet.' }
+  const input = normaliseAccount({
+    fullName: String(raw?.fullName ?? ''),
+    email: String(raw?.email ?? ''),
+    username: String(raw?.username ?? ''),
+    password: String(raw?.password ?? '')
+  })
+  const fieldErrors = validateAccount(input)
+  if (Object.keys(fieldErrors).length) return { ok: false, error: 'Please correct the highlighted fields.', fieldErrors }
+
+  const prisma = getPrisma()
+  const taken = await prisma.user.findFirst({
+    where: { OR: [{ username: input.username }, { email: input.email }] },
+    select: { username: true }
+  })
+  if (taken) {
+    return {
+      ok: false,
+      error: 'Please correct the highlighted fields.',
+      fieldErrors:
+        taken.username === input.username
+          ? { username: 'This username is already taken.' }
+          : { email: 'An account with this email already exists.' }
+    }
+  }
+
+  const user = await prisma.user.create({
+    data: {
+      fullName: input.fullName,
+      email: input.email,
+      username: input.username,
+      passwordHash: await hashPassword(input.password),
+      role: 'USER',
+      status: 'PENDING',
+      accessType: 'FREE'
+    },
+    select: { id: true, username: true }
+  })
+  await prisma.auditLog.create({
+    data: { actorId: user.id, action: 'auth.registered', targetType: 'User', targetId: user.id }
+  })
+  await prisma.notification.create({
+    data: {
+      category: 'account',
+      title: 'New registration',
+      message: `${user.username} registered and is waiting for approval.`
+    }
+  })
+  return { ok: true }
+}
+
+/** Used when a window closes. */
+export function forgetWindow(windowId: number): void {
+  void logout(windowId).catch(() => undefined)
+}

@@ -1,0 +1,378 @@
+import { app, BrowserWindow, session, shell, type IpcMainInvokeEvent } from 'electron'
+import { join } from 'node:path'
+import { handle, registerIpcRouter } from './core/ipc-router'
+import { ensureDataFolders } from './core/paths'
+import { getDbStatus, startDatabase, stopDatabase } from './database/postgres-manager'
+import { createOwner, getSetupStatus } from './auth/setup'
+import { forgetWindow, login, logout, register } from './auth/auth-service'
+
+let mainWindow: BrowserWindow | null = null
+
+const devServerUrl = process.env['ELECTRON_RENDERER_URL']
+
+function isTrustedUrl(url: string): boolean {
+  if (devServerUrl && url.startsWith(devServerUrl)) return true
+  return url.startsWith('file://')
+}
+
+function isTrustedSender(event: IpcMainInvokeEvent): boolean {
+  return event.senderFrame !== null && isTrustedUrl(event.senderFrame.url)
+}
+
+function createWindow(): void {
+  mainWindow = new BrowserWindow({
+    width: 1280,
+    height: 800,
+    minWidth: 960,
+    minHeight: 600,
+    show: false,
+    title: 'DDCC',
+    backgroundColor: '#0f172a',
+    autoHideMenuBar: true,
+    webPreferences: {
+      preload: join(__dirname, '../preload/index.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      webSecurity: true
+    }
+  })
+
+  mainWindow.once('ready-to-show', () => mainWindow?.show())
+
+  if (process.env['DDCC_SMOKE_TEST'] === '1') runSmokeTest(mainWindow)
+
+  // Never navigate the app window away from DDCC; open external links in the browser.
+  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    if (url.startsWith('https://') || url.startsWith('http://')) void shell.openExternal(url)
+    return { action: 'deny' }
+  })
+  mainWindow.webContents.on('will-navigate', (event, url) => {
+    if (!isTrustedUrl(url)) event.preventDefault()
+  })
+
+  if (devServerUrl) void mainWindow.loadURL(devServerUrl)
+  else void mainWindow.loadFile(join(__dirname, '../renderer/index.html'))
+
+  const windowId = mainWindow.webContents.id
+  mainWindow.on('closed', () => {
+    forgetWindow(windowId) // closing the window signs out
+    mainWindow = null
+  })
+}
+
+/** First-run setup checks, driven through the real UI bridge. */
+async function smokeTestSetup(win: BrowserWindow): Promise<string[]> {
+  const failures: string[] = []
+  const call = (channel: string, req?: unknown): Promise<any> =>
+    win.webContents.executeJavaScript(`window.ddcc.invoke(${JSON.stringify(channel)}, ${JSON.stringify(req ?? null)})`)
+
+  const s1 = await call('setup:status')
+  if (!s1.ok || s1.data.needsSetup !== true) failures.push(`fresh install should need setup: ${JSON.stringify(s1)}`)
+
+  // The UI shows the wizard on a fresh install.
+  let wizardShown = false
+  for (let i = 0; i < 40 && !wizardShown; i++) {
+    wizardShown = await win.webContents.executeJavaScript('!!document.querySelector("[data-testid=setup-wizard]")')
+    if (!wizardShown) await new Promise((r) => setTimeout(r, 250))
+  }
+  if (!wizardShown) failures.push('setup wizard not shown')
+
+  const good = { fullName: 'Test Owner', email: 'Owner@Example.com', username: 'owner', password: 'Str0ng-Passw0rd!' }
+  const weak = await call('setup:createOwner', { ...good, password: 'short' })
+  if (!weak.ok || weak.data.ok !== false || !weak.data.fieldErrors?.password) failures.push('weak password accepted')
+
+  const created = await call('setup:createOwner', good)
+  if (!created.ok || created.data.ok !== true) failures.push(`owner not created: ${JSON.stringify(created)}`)
+
+  const again = await call('setup:createOwner', { ...good, username: 'owner2', email: 'other@example.com' })
+  if (!again.ok || again.data.ok !== false) failures.push('a second owner was allowed')
+
+  const s2 = await call('setup:status')
+  if (!s2.ok || s2.data.needsSetup !== false) failures.push('setup still needed after owner created')
+
+  const { getPrisma } = await import('./database/client')
+  const owner = await getPrisma().user.findUnique({ where: { username: 'owner' } })
+  if (!owner) failures.push('owner row missing')
+  else {
+    if (!owner.passwordHash.startsWith('$argon2id$')) failures.push('password not hashed with Argon2id')
+    if (owner.passwordHash.includes(good.password)) failures.push('plain password stored')
+    if (owner.email !== 'owner@example.com') failures.push('email not normalised')
+    if (owner.role !== 'OWNER' || owner.status !== 'ACTIVE') failures.push('owner role/status wrong')
+    const { verifyPassword } = await import('./auth/password')
+    if (!(await verifyPassword(good.password, owner.passwordHash))) failures.push('correct password not verified')
+    if (await verifyPassword('Wrong-Passw0rd!', owner.passwordHash)) failures.push('wrong password verified')
+
+    // Database rule: the Owner can never get an expiry date.
+    const blocked = await getPrisma()
+      .user.update({ where: { id: owner.id }, data: { accessExpiresAt: new Date() } })
+      .then(
+        () => false,
+        () => true
+      )
+    if (!blocked) failures.push('database allowed an expiry date on the Owner')
+  }
+  console.log(`SMOKE_SETUP ${failures.length ? 'issues' : 'ok'}`)
+  return failures
+}
+
+/** Login, registration and backend permission checks, driven through the real UI bridge. */
+async function smokeTestAuth(win: BrowserWindow): Promise<string[]> {
+  const failures: string[] = []
+  const call = (channel: string, req?: unknown): Promise<any> =>
+    win.webContents.executeJavaScript(`window.ddcc.invoke(${JSON.stringify(channel)}, ${JSON.stringify(req ?? null)})`)
+  const expect = (cond: boolean, msg: string): void => {
+    if (!cond) failures.push(msg)
+  }
+  const ownerPw = 'Str0ng-Passw0rd!'
+
+  // Not signed in: admin-only channels are refused by the backend.
+  const denied = await call('db:stop')
+  expect(!denied.ok && /sign in/i.test(denied.error), `db:stop allowed without login: ${JSON.stringify(denied)}`)
+  expect((await call('auth:me')).data === null, 'auth:me not null before login')
+
+  // Registration always creates a pending FREE USER, even if the request asks for more.
+  const reg = await call('auth:register', {
+    fullName: 'Normal Person', email: 'person@example.com', username: 'person', password: 'Us3r-Passw0rd!',
+    role: 'OWNER', status: 'ACTIVE', accessType: 'PAID'
+  })
+  expect(reg.ok && reg.data.ok === true, `registration failed: ${JSON.stringify(reg)}`)
+  const dup = await call('auth:register', {
+    fullName: 'Copy', email: 'other@example.com', username: 'person', password: 'Us3r-Passw0rd!'
+  })
+  expect(dup.ok && dup.data.ok === false && !!dup.data.fieldErrors?.username, 'duplicate username accepted')
+  const { getPrisma } = await import('./database/client')
+  const person = await getPrisma().user.findUnique({ where: { username: 'person' } })
+  expect(person?.role === 'USER' && person.status === 'PENDING' && person.accessType === 'FREE',
+    `registered user has wrong role/status/access: ${person?.role}/${person?.status}/${person?.accessType}`)
+
+  // Pending users cannot sign in.
+  const pending = await call('auth:login', { mode: 'user', login: 'person', password: 'Us3r-Passw0rd!' })
+  expect(pending.ok && pending.data.ok === false && /approval/i.test(pending.data.error), 'pending user signed in')
+
+  // Wrong login button / wrong password.
+  const wrongMode = await call('auth:login', { mode: 'user', login: 'owner', password: ownerPw })
+  expect(wrongMode.data?.ok === false && /ADMINISTRATOR LOGIN/.test(wrongMode.data.error), 'owner signed in via USER LOGIN')
+  const wrongPw = await call('auth:login', { mode: 'admin', login: 'owner', password: 'Wrong-Passw0rd!' })
+  expect(wrongPw.data?.ok === false && /Incorrect/.test(wrongPw.data.error), 'wrong password accepted')
+  const noUser = await call('auth:login', { mode: 'admin', login: 'nobody', password: 'Wrong-Passw0rd!' })
+  expect(noUser.data?.error === wrongPw.data?.error, 'unknown user gives a different error (reveals accounts)')
+
+  // Approve the user (directly, until the user management screen exists) and sign in as a USER.
+  await getPrisma().user.update({ where: { username: 'person' }, data: { status: 'ACTIVE' } })
+  const asUser = await call('auth:login', { mode: 'user', login: 'person', password: 'Us3r-Passw0rd!' })
+  expect(asUser.data?.ok === true, `approved user could not sign in: ${JSON.stringify(asUser)}`)
+  const userDenied = await call('db:stop')
+  expect(!userDenied.ok && /Administrator/.test(userDenied.error), 'normal user allowed to stop the database')
+
+  // Suspending a signed-in user ends their session on the very next request.
+  await getPrisma().user.update({ where: { username: 'person' }, data: { status: 'SUSPENDED' } })
+  expect((await call('auth:me')).data === null, 'suspended user still signed in')
+  await call('auth:logout')
+
+  // Owner signs in with email, case-insensitive.
+  const asOwner = await call('auth:login', { mode: 'admin', login: 'OWNER@example.com', password: ownerPw })
+  expect(asOwner.data?.ok === true, `owner could not sign in: ${JSON.stringify(asOwner)}`)
+  const me = await call('auth:me')
+  expect(me.data?.role === 'OWNER' && !('passwordHash' in (me.data ?? {})) && !('sessionId' in (me.data ?? {})),
+    `auth:me wrong or leaks data: ${JSON.stringify(me)}`)
+
+  await call('auth:logout')
+  expect((await call('auth:me')).data === null, 'still signed in after logout')
+  const afterLogout = await call('db:stop')
+  expect(!afterLogout.ok, 'admin channel allowed after logout')
+
+  // Lockout after 5 wrong passwords, even if the 6th is correct.
+  for (let i = 0; i < 5; i++) await call('auth:login', { mode: 'user', login: 'person', password: 'Bad-Passw0rd!' + i })
+  const locked = await call('auth:login', { mode: 'user', login: 'person', password: 'Us3r-Passw0rd!' })
+  expect(locked.data?.ok === false && /Too many/.test(locked.data.error), `no lockout: ${JSON.stringify(locked)}`)
+
+  // The UI shows the login screen with the three buttons.
+  await win.webContents.reload()
+  let buttons = ''
+  for (let i = 0; i < 60 && !buttons.includes('REGISTER'); i++) {
+    await new Promise((r) => setTimeout(r, 250))
+    buttons = await win.webContents.executeJavaScript(
+      'document.querySelector("[data-testid=login-screen]")?.innerText ?? ""'
+    )
+  }
+  for (const label of ['ADMINISTRATOR LOGIN', 'USER LOGIN', 'REGISTER NEW ACCOUNT']) {
+    expect(buttons.includes(label), `login screen missing "${label}"`)
+  }
+
+  console.log(`SMOKE_AUTH ${failures.length ? 'issues' : 'ok'}`)
+  return failures
+}
+
+/** Database checks for the smoke test. Returns a list of failures (empty = pass). */
+async function smokeTestDatabase(win: BrowserWindow): Promise<string[]> {
+  const failures: string[] = []
+  let db = getDbStatus()
+  const deadline = Date.now() + 150000 // first run creates the database: slow on a 2-core PC
+  while (!['running', 'error'].includes(db.state) && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 500))
+    db = getDbStatus()
+  }
+  console.log(`SMOKE_DB ${JSON.stringify(db)}`)
+  if (db.state !== 'running') return [`database not running: ${db.state} ${db.error ?? ''}`]
+  if (db.listenAddress !== '127.0.0.1') failures.push(`database listens on ${db.listenAddress}`)
+
+  // A connection without the password must be refused.
+  const { default: pg } = await import('pg')
+  const anon = new pg.Client({ host: '127.0.0.1', port: db.port!, user: 'ddcc_admin', database: 'ddcc', password: 'wrong' })
+  const refused = await anon.connect().then(
+    async () => (await anon.end(), false),
+    () => true
+  )
+  if (!refused) failures.push('database accepted a wrong password')
+
+  if (!db.schemaVersion) failures.push('no migrations applied')
+
+  // Prisma can write and read DDCC's tables.
+  const { getPrisma } = await import('./database/client')
+  const marker = `smoke-${Date.now()}`
+  await getPrisma().setting.upsert({
+    where: { key: 'smoke.marker' },
+    create: { key: 'smoke.marker', value: marker },
+    update: { value: marker }
+  })
+
+  const stopped = await stopDatabase()
+  if (stopped.state !== 'stopped') failures.push(`database did not stop: ${stopped.error ?? stopped.state}`)
+
+  // Restart: data must survive, and migrations must not run twice.
+  const restarted = await startDatabase()
+  if (restarted.state !== 'running') failures.push(`restart failed: ${restarted.error}`)
+  else {
+    const row = await getPrisma().setting.findUnique({ where: { key: 'smoke.marker' } })
+    if (row?.value !== marker) failures.push('data did not survive a restart')
+    if (restarted.schemaVersion !== db.schemaVersion) failures.push('schema version changed on restart')
+    const users = await getPrisma().user.count()
+    console.log(`SMOKE_PRISMA marker ok, users=${users}, schema=${restarted.schemaVersion}`)
+  }
+  if (restarted.state === 'running') failures.push(...(await smokeTestSetup(win)))
+  if (restarted.state === 'running') failures.push(...(await smokeTestAuth(win)))
+
+  const stoppedAgain = await stopDatabase()
+  if (stoppedAgain.state !== 'stopped') failures.push('database did not stop after restart')
+  return failures
+}
+
+/** Automated launch test: checks UI → preload → IPC → backend round trip, prints result, exits. */
+function runSmokeTest(win: BrowserWindow): void {
+  let done = false
+  const finish = (pass: boolean, detail: string): void => {
+    if (done) return
+    done = true
+    console.log(`SMOKE_TEST ${pass ? 'PASS' : 'FAIL'} ${detail}`)
+    // app.exit skips before-quit, so stop the database here first.
+    void stopDatabase().finally(() => app.exit(pass ? 0 : 1))
+  }
+  win.webContents.on('console-message', (e) => console.log(`[renderer] ${e.message}`))
+  win.webContents.on('preload-error', (_e, path, err) => console.log(`[preload-error] ${path} ${err.message}`))
+  const timeout = setTimeout(async () => {
+    const body = await win.webContents.executeJavaScript('document.body.innerText').catch(() => '?')
+    const probe = await win.webContents
+      .executeJavaScript(
+        `(async () => 'api=' + typeof window.ddcc + ' | ' + await Promise.race([
+          window.ddcc.invoke('app:getInfo').then(r => JSON.stringify(r)).catch(e => 'ERR ' + e),
+          new Promise(r => setTimeout(() => r('no reply in 3s'), 3000))
+        ]))()`
+      )
+      .catch((e: unknown) => `probe failed: ${String(e)}`)
+    finish(false, `timeout; screen shows: ${JSON.stringify(body)}; probe: ${probe}`)
+  }, 200000)
+  win.webContents.once('did-finish-load', async () => {
+    // Keep polling until the overall timeout; slow PCs can take a while on first launch.
+    for (;;) {
+      const result = (await win.webContents.executeJavaScript(
+        `(() => {
+          const el = document.querySelector('[data-testid="app-info"]');
+          return { info: el ? el.textContent : null, nodeExposed: typeof window.require !== 'undefined' || typeof window.process !== 'undefined', api: typeof window.ddcc?.invoke };
+        })()`
+      )) as { info: string | null; nodeExposed: boolean; api: string }
+      if (result.info) {
+        const failures = await smokeTestDatabase(win)
+        if (result.nodeExposed) failures.push('Node.js is exposed to the UI')
+        if (result.api !== 'function') failures.push('DDCC API missing in UI')
+        clearTimeout(timeout)
+        finish(failures.length === 0, failures.length ? failures.join('; ') : JSON.stringify(result))
+        return
+      }
+      await new Promise((r) => setTimeout(r, 250))
+    }
+  })
+}
+
+function registerHandlers(): void {
+  handle('app:getInfo', () => ({
+    name: 'Dhanushka Digital Control Centre',
+    version: app.getVersion(),
+    platform: process.platform,
+    arch: process.arch,
+    electron: process.versions.electron,
+    node: process.versions.node,
+    chrome: process.versions.chrome
+  }))
+  // Who may call each channel is defined in src/shared/ipc.ts (IPC_ACCESS) and enforced by the router.
+  handle('db:status', () => getDbStatus())
+  handle('db:start', () => startDatabase())
+  handle('db:stop', () => stopDatabase())
+  handle('setup:status', () => getSetupStatus())
+  handle('setup:createOwner', (input) => createOwner(input))
+  handle('auth:me', (_req, ctx) => {
+    if (!ctx.actor) return null
+    const { sessionId: _s, ...user } = ctx.actor
+    return user
+  })
+  handle('auth:login', (req, ctx) => login(ctx.windowId, req))
+  handle('auth:logout', (_req, ctx) => logout(ctx.windowId))
+  handle('auth:register', (req) => register(req))
+}
+
+// Stop PostgreSQL cleanly before DDCC exits.
+let quitting = false
+app.on('before-quit', (event) => {
+  if (quitting) return
+  event.preventDefault()
+  quitting = true
+  void stopDatabase().finally(() => app.quit())
+})
+
+// Tests use their own throwaway data folder so they never touch real data or clash with an open DDCC.
+if (process.env['DDCC_SMOKE_TEST'] === '1') {
+  app.setPath('userData', join(app.getPath('temp'), `ddcc-smoke-${process.pid}`))
+}
+
+// Only one DDCC window per computer (per data folder).
+if (!app.requestSingleInstanceLock()) {
+  app.quit()
+} else {
+  app.on('second-instance', () => {
+    if (mainWindow) {
+      if (mainWindow.isMinimized()) mainWindow.restore()
+      mainWindow.focus()
+    }
+  })
+
+  void app.whenReady().then(() => {
+    app.setAppUserModelId('com.dhanushka.ddcc')
+    // DDCC needs no camera, microphone, notifications-from-web etc.
+    session.defaultSession.setPermissionRequestHandler((_wc, _perm, callback) => callback(false))
+
+    ensureDataFolders()
+    registerHandlers()
+    registerIpcRouter(isTrustedSender)
+    createWindow()
+    // Start the database in the background: the window opens even if it fails.
+    void startDatabase()
+
+    app.on('activate', () => {
+      if (BrowserWindow.getAllWindows().length === 0) createWindow()
+    })
+  })
+
+  app.on('window-all-closed', () => {
+    if (process.platform !== 'darwin') app.quit()
+  })
+}

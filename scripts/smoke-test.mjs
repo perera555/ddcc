@@ -1,0 +1,30 @@
+// Launches the built DDCC app in smoke-test mode, with a throwaway data folder, and reports PASS/FAIL.
+import { spawn } from 'node:child_process'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import electronPath from 'electron'
+
+const dataDir = mkdtempSync(join(tmpdir(), 'ddcc-smoke-data-'))
+const env = { ...process.env, DDCC_SMOKE_TEST: '1', DDCC_DATA_DIR: dataDir }
+delete env.ELECTRON_RUN_AS_NODE
+
+const child = spawn(electronPath, ['.'], { env, stdio: ['ignore', 'pipe', 'pipe'] })
+let output = ''
+child.stdout.on('data', (d) => (output += d))
+child.stderr.on('data', (d) => (output += d))
+child.on('exit', (code) => {
+  const lines = output.split(/\r?\n/)
+  const line =
+    lines.find((l) => l.startsWith('SMOKE_TEST')) ?? `SMOKE_TEST FAIL app exited (code ${code}) without a result`
+  console.log(line)
+  for (const l of lines.filter((l) => /^SMOKE_(DB|PRISMA|SETUP|AUTH)/.test(l))) console.log(l)
+  if (code !== 0) console.log(lines.filter((l) => !l.startsWith('SMOKE_')).join('\n'))
+  try {
+    // Windows may hold files for a moment after PostgreSQL exits, so retry.
+    rmSync(dataDir, { recursive: true, force: true, maxRetries: 30, retryDelay: 1000 })
+  } catch (err) {
+    console.log(`warning: could not remove ${dataDir}: ${err.message}`)
+  }
+  process.exit(code === 0 && line.startsWith('SMOKE_TEST PASS') ? 0 : 1)
+})
