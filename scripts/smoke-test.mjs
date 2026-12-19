@@ -18,7 +18,7 @@ child.on('exit', (code) => {
   const line =
     lines.find((l) => l.startsWith('SMOKE_TEST')) ?? `SMOKE_TEST FAIL app exited (code ${code}) without a result`
   console.log(line)
-  for (const l of lines.filter((l) => /^SMOKE_(DB|PRISMA|SETUP|AUTH|USERS|EDITS|PLANS|PAYMENTS|ACCESS|DETAIL|OVERVIEW|RUNTIMES)/.test(l))) console.log(l)
+  for (const l of lines.filter((l) => /^SMOKE_(DB|PRISMA|SETUP|AUTH|USERS|EDITS|PLANS|PAYMENTS|ACCESS|DETAIL|OVERVIEW|RUNTIMES|DBCENTRE)/.test(l))) console.log(l)
   // Show the app's own output whenever the run did not pass, to help diagnose it.
   if (code !== 0 || !line.startsWith('SMOKE_TEST PASS')) console.log(lines.filter((l) => !l.startsWith('SMOKE_')).join('\n'))
   try {

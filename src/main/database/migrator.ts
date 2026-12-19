@@ -23,6 +23,11 @@ export function migrationsDir(): string {
   return app.isPackaged && existsSync(packaged) ? packaged : join(app.getAppPath(), 'prisma', 'migrations')
 }
 
+/** Names of the migration files shipped with this version of DDCC, in order. */
+export function migrationNames(dir = migrationsDir()): string[] {
+  return listMigrations(dir).map((m) => m.name)
+}
+
 function listMigrations(dir: string): { name: string; sql: string; checksum: string }[] {
   if (!existsSync(dir)) throw new Error(`Migrations folder not found: ${dir}`)
   return readdirSync(dir, { withFileTypes: true })

@@ -20,6 +20,7 @@ import { getEntitlements, getFreePolicy, myProjects, saveFreePolicy, setPermissi
 import { getUserDetail } from './users/user-detail'
 import { adminOverview, markNotificationsRead, userOverview } from './users/overview'
 import { detectRuntimes } from './system/runtimes'
+import { inspectDatabases } from './database/inspector'
 
 let mainWindow: BrowserWindow | null = null
 
@@ -1024,6 +1025,63 @@ async function smokeTestRuntimes(win: BrowserWindow): Promise<string[]> {
   return failures
 }
 
+/** Phase 3 step 2: database centre (read-only inspection of the bundled PostgreSQL). */
+async function smokeTestDatabaseCentre(win: BrowserWindow): Promise<string[]> {
+  const failures: string[] = []
+  const call = (channel: string, req?: unknown): Promise<any> =>
+    win.webContents.executeJavaScript(`window.ddcc.invoke(${JSON.stringify(channel)}, ${JSON.stringify(req ?? null)})`)
+  const expect = (cond: boolean, msg: string): void => {
+    if (!cond) failures.push(msg)
+  }
+  const { migrationNames } = await import('./database/migrator')
+  const { connectionConfig } = await import('./database/postgres-manager')
+
+  expect(!(await call('db:centre')).ok, 'db:centre allowed while signed out')
+  await call('auth:login', { mode: 'user', login: 'expiring', password: 'Us3r-Passw0rd!' })
+  expect(!(await call('db:centre')).ok, 'normal user opened the database centre')
+  await call('auth:logout')
+
+  await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+  const res = await call('db:centre')
+  const c = res.data?.centre
+  expect(res.data?.ok === true && !!c, `db:centre failed: ${JSON.stringify(res).slice(0, 300)}`)
+  if (c) {
+    const raw = JSON.stringify(c)
+    const secret = String(connectionConfig().password ?? '')
+    expect(secret.length > 0 && !raw.includes(secret), 'database password exposed by the database centre')
+    expect(!/passwordHash|tokenHash/.test(raw.replace(/"name":"[^"]*"/g, '')), 'hashes exposed')
+    expect(c.server.listen === '127.0.0.1' && c.server.version.startsWith('18.') && c.server.port > 0, `server info wrong: ${JSON.stringify(c.server)}`)
+    const ddcc = c.databases.find((d: any) => d.name === 'ddcc')
+    expect(ddcc?.system === true && ddcc.sizeBytes > 0 && ddcc.connections >= 1, `ddcc database row wrong: ${JSON.stringify(ddcc)}`)
+    expect(c.databases.find((d: any) => d.name === 'postgres')?.system === true, 'postgres database not marked system')
+    const check = (k: string): string | undefined => c.health.find((h: any) => h.key === k)?.state
+    for (const k of ['responds', 'local-only', 'passwords', 'schema']) expect(check(k) === 'pass', `health check ${k} is ${check(k)}`)
+    expect(c.health.length === 8 && c.health.every((h: any) => h.detail), 'health checks incomplete')
+    expect(JSON.stringify(c.migrations.map((m: any) => m.name)) === JSON.stringify(migrationNames()) && c.pendingMigrations.length === 0,
+      'migration list does not match the shipped files')
+    const tables = c.tables.map((t: any) => t.name)
+    for (const t of ['User', 'Payment', 'AuditLog', '_ddcc_migrations']) expect(tables.includes(t), `table ${t} not listed`)
+  }
+
+  await win.webContents.reload()
+  let shown = false
+  for (let i = 0; i < 120 && !shown; i++) {
+    await new Promise((r) => setTimeout(r, 250))
+    shown = await win.webContents.executeJavaScript(`(() => {
+      const tab = [...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'Databases');
+      if (tab && !document.querySelector('[data-testid=database-panel]')) tab.click();
+      return !!document.querySelector('[data-testid="db-row-ddcc"]') &&
+        (document.querySelector('[data-testid="db-check-local-only"]')?.textContent ?? '').includes('OK');
+    })()`)
+  }
+  expect(shown, 'Databases tab does not show the ddcc database and health')
+  await screenshot(win, 'database-centre')
+  await call('auth:logout')
+
+  console.log(`SMOKE_DBCENTRE ${failures.length ? 'issues' : 'ok'}`)
+  return failures
+}
+
 /** Database checks for the smoke test. Returns a list of failures (empty = pass). */
 async function smokeTestDatabase(win: BrowserWindow): Promise<string[]> {
   const failures: string[] = []
@@ -1080,6 +1138,7 @@ async function smokeTestDatabase(win: BrowserWindow): Promise<string[]> {
   if (restarted.state === 'running') failures.push(...(await smokeTestUserDetail(win)))
   if (restarted.state === 'running') failures.push(...(await smokeTestOverview(win)))
   if (restarted.state === 'running') failures.push(...(await smokeTestRuntimes(win)))
+  if (restarted.state === 'running') failures.push(...(await smokeTestDatabaseCentre(win)))
 
   const stoppedAgain = await stopDatabase()
   if (stoppedAgain.state !== 'stopped') failures.push('database did not stop after restart')
@@ -1185,6 +1244,7 @@ function registerHandlers(): void {
   handle('me:overview', (_req, { actor }) => userOverview(actor!))
   handle('me:markRead', (_req, { actor }) => markNotificationsRead(actor!, false))
   handle('system:runtimes', () => detectRuntimes())
+  handle('db:centre', () => inspectDatabases())
 }
 
 // Stop PostgreSQL cleanly before DDCC exits.

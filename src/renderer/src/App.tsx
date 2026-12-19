@@ -3,6 +3,7 @@ import type { AccountStatus, AppInfo, CurrentUser, DbStatus, SetupStatus } from 
 import type { AdminTab, IssueFix } from '../../shared/overview'
 import AdminOverview from './components/AdminOverview'
 import ChangePasswordScreen from './components/ChangePasswordScreen'
+import DatabasePanel from './components/DatabasePanel'
 import LoginScreen from './components/LoginScreen'
 import UserOverview from './components/UserOverview'
 import PaymentsPanel from './components/PaymentsPanel'
@@ -99,7 +100,7 @@ export default function App() {
         {isAdmin ? (
           <main className="flex flex-1 flex-col items-center gap-6 overflow-y-auto p-6">
             <nav className="flex w-full max-w-6xl gap-2 border-b border-slate-700" data-testid="admin-tabs">
-              {(['overview', 'users', 'plans', 'payments', 'system'] as const).map((t) => (
+              {(['overview', 'users', 'plans', 'payments', 'system', 'databases'] as const).map((t) => (
                 <button
                   key={t}
                   onClick={() => {
@@ -108,7 +109,7 @@ export default function App() {
                   }}
                   className={`-mb-px border-b-2 px-4 py-2 text-sm ${tab === t ? 'border-sky-500 text-white' : 'border-transparent text-slate-400 hover:text-slate-200'}`}
                 >
-                  {{ overview: 'Overview', users: 'Users', plans: 'Plans', payments: 'Payments', system: 'System' }[t]}
+                  {{ overview: 'Overview', users: 'Users', plans: 'Plans', payments: 'Payments', system: 'System', databases: 'Databases' }[t]}
                 </button>
               ))}
             </nav>
@@ -117,6 +118,7 @@ export default function App() {
             {tab === 'plans' && <PlansPanel />}
             {tab === 'payments' && <PaymentsPanel />}
             {tab === 'system' && <SystemPanel />}
+            {tab === 'databases' && <DatabasePanel />}
             {status}
           </main>
         ) : (
