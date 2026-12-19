@@ -1,6 +1,7 @@
 import { ipcMain, type IpcMainInvokeEvent } from 'electron'
 import { ALLOWED_DURING_PASSWORD_CHANGE, IPC_ACCESS, type IpcChannel, type IpcContract, type IpcResult } from '../../shared/ipc'
 import { getActor, type Actor } from '../auth/auth-service'
+import { moduleDenied } from '../users/entitlements'
 
 export interface RequestContext {
   /** Signed-in account for the calling window, or null. */
@@ -47,6 +48,10 @@ export function registerIpcRouter(isTrustedSender: (event: IpcMainInvokeEvent) =
         !ALLOWED_DURING_PASSWORD_CHANGE.includes(channel as IpcChannel)
       ) {
         return { ok: false, error: 'You must change your password first.' }
+      }
+      if (typeof access === 'object' && actor) {
+        const denied = await moduleDenied(actor, access.module)
+        if (denied) return { ok: false, error: denied }
       }
       return { ok: true, data: await handler(request as never, { actor, windowId, event }) }
     } catch (err) {

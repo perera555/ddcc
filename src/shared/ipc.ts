@@ -1,7 +1,8 @@
 // Shared IPC contract between the main process (backend) and the UI.
 // Every channel the UI may call is listed here; anything else is rejected.
 import type { PaymentErrors, PaymentRow, PaymentStatus, RecordPaymentInput } from './payments'
-import type { PlanErrors, PlanInput, PlanRow } from './plans'
+import type { Entitlements, FreeAccessPolicy, SetPermissionsRequest } from './access'
+import type { ModuleKey, PlanErrors, PlanInput, PlanRow } from './plans'
 import type { AccountInput, FieldErrors, ProfileInput } from './validation'
 
 export interface AppInfo {
@@ -138,8 +139,18 @@ export interface ChangePasswordRequest {
   newPassword: string
 }
 
-/** Who may call a channel. Checked in the backend on every request. */
-export type Access = 'public' | 'signedIn' | 'admin'
+export interface MyProject {
+  id: string
+  name: string
+  slug: string
+  createdAt: string
+}
+
+/**
+ * Who may call a channel. Checked in the backend on every request.
+ * { module } = signed in AND the user's plan / FREE access (plus exceptions) includes that module.
+ */
+export type Access = 'public' | 'signedIn' | 'admin' | { module: ModuleKey }
 
 export interface IpcContract {
   'app:getInfo': { request: void; response: AppInfo }
@@ -168,6 +179,12 @@ export interface IpcContract {
   'payments:review': { request: ReviewPaymentRequest; response: ActionResult }
   'payments:refund': { request: RefundPaymentRequest; response: ActionResult }
   'payments:evidence': { request: { paymentId: string }; response: EvidenceResult }
+  'access:getFree': { request: void; response: FreeAccessPolicy }
+  'access:saveFree': { request: FreeAccessPolicy; response: ActionResult }
+  'users:entitlements': { request: { userId: string }; response: Entitlements | null }
+  'users:setPermissions': { request: SetPermissionsRequest; response: ActionResult }
+  'me:entitlements': { request: void; response: Entitlements | null }
+  'projects:mine': { request: void; response: MyProject[] }
 }
 
 /** Channels still allowed while a user must change their password. */
@@ -206,7 +223,13 @@ export const IPC_ACCESS: Readonly<Record<IpcChannel, Access>> = {
   'payments:record': 'admin',
   'payments:review': 'admin',
   'payments:refund': 'admin',
-  'payments:evidence': 'admin'
+  'payments:evidence': 'admin',
+  'access:getFree': 'admin',
+  'access:saveFree': 'admin',
+  'users:entitlements': 'admin',
+  'users:setPermissions': 'admin',
+  'me:entitlements': 'signedIn',
+  'projects:mine': { module: 'projects' }
 }
 
 export const IPC_CHANNELS = Object.keys(IPC_ACCESS) as IpcChannel[]

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react'
+import FreeAccessCard from './FreeAccessCard'
 import {
   BILLING_LABELS,
   BILLING_PERIODS,
@@ -66,7 +67,9 @@ export default function PlansPanel() {
       </div>
       <p className="mb-4 text-sm text-slate-400">
         You set every price and limit. Plans apply to users and customers only: the Owner account is never on a plan.
+        PAID users get their plan's modules and limits; FREE users get the access below.
       </p>
+      <FreeAccessCard />
       {error && (
         <p className="mb-3 text-sm text-red-400" role="alert">
           {error}

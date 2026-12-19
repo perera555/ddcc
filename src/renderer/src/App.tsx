@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import type { AppInfo, CurrentUser, DbStatus, SetupStatus } from '../../shared/ipc'
 import ChangePasswordScreen from './components/ChangePasswordScreen'
 import LoginScreen from './components/LoginScreen'
+import MyAccess from './components/MyAccess'
 import PaymentsPanel from './components/PaymentsPanel'
 import PlansPanel from './components/PlansPanel'
 import SetupWizard from './components/SetupWizard'
@@ -107,8 +108,9 @@ export default function App() {
           <main className="flex flex-1 flex-col items-center justify-center gap-4 p-6">
             <h1 className="text-2xl font-semibold">My dashboard</h1>
             <p className="text-sm text-slate-400">
-              Access: <strong>{user.accessType}</strong>. Your modules are added in the following development phases.
+              Access: <strong>{user.accessType}</strong>
             </p>
+            <MyAccess />
             {status}
           </main>
         )}

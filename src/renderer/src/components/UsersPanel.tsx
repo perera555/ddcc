@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState, type FormEvent, type ReactNode } from 'react'
 import type { AccountStatus, UserRow } from '../../../shared/ipc'
-import type { PlanRow } from '../../../shared/plans'
+import type { Entitlements, ModuleOverride } from '../../../shared/access'
+import { LIMIT_FIELDS, MODULES, type ModuleKey, type PlanRow } from '../../../shared/plans'
 import { validateProfile, type FieldErrors } from '../../../shared/validation'
 import { callBackend } from '../lib/backend'
 import Field from './Field'
@@ -31,6 +32,7 @@ export default function UsersPanel() {
   const [deleting, setDeleting] = useState<UserRow | null>(null)
   const [tempPassword, setTempPassword] = useState<{ user: UserRow; password: string } | null>(null)
   const [assigning, setAssigning] = useState<UserRow | null>(null)
+  const [accessFor, setAccessFor] = useState<UserRow | null>(null)
 
   const load = useCallback(async () => {
     const res = await callBackend('users:list')
@@ -180,6 +182,7 @@ export default function UsersPanel() {
                         </ActionButton>
                       )}
                       <ActionButton onClick={() => setAssigning(u)}>Plan</ActionButton>
+                      {u.role === 'USER' && <ActionButton onClick={() => setAccessFor(u)}>Access</ActionButton>}
                       <ActionButton onClick={() => setEditing(u)}>Edit</ActionButton>
                       <ActionButton onClick={() => setPending({ kind: 'reset', user: u })}>Reset password</ActionButton>
                       <ActionButton onClick={() => setDeleting(u)} danger>
@@ -250,6 +253,8 @@ export default function UsersPanel() {
           }}
         />
       )}
+
+      {accessFor && <AccessDialog user={accessFor} onClose={() => setAccessFor(null)} />}
 
       {deleting && (
         <DeleteDialog
@@ -412,6 +417,99 @@ function AssignPlanDialog(props: { user: UserRow; onClose: () => void; onSaved: 
         </button>
         <button className="btn-primary" onClick={() => void save()} disabled={busy}>
           {busy ? 'Saving…' : 'Save'}
+        </button>
+      </div>
+    </Modal>
+  )
+}
+
+const SOURCE_TEXT: Record<Entitlements['source'], string> = {
+  administrator: 'Administrator: every module, no limits',
+  plan: 'From the plan',
+  free: 'FREE access (set in the Plans tab)'
+}
+
+/** Shows what the user can actually use and lets the administrator allow / deny single modules. */
+function AccessDialog(props: { user: UserRow; onClose: () => void }) {
+  const [ent, setEnt] = useState<Entitlements | null>(null)
+  const [overrides, setOverrides] = useState<Partial<Record<ModuleKey, ModuleOverride>>>({})
+  const [error, setError] = useState<string | null>(null)
+  const [busy, setBusy] = useState(false)
+
+  const load = useCallback(async () => {
+    const r = await callBackend('users:entitlements', { userId: props.user.id })
+    if (!r.ok) return setError(r.error)
+    setEnt(r.data)
+    setOverrides(r.data?.overrides ?? {})
+  }, [props.user.id])
+
+  useEffect(() => {
+    void load()
+  }, [load])
+
+  async function save(): Promise<void> {
+    setBusy(true)
+    setError(null)
+    const r = await callBackend('users:setPermissions', { userId: props.user.id, overrides })
+    setBusy(false)
+    if (!r.ok) return setError(r.error)
+    if (!r.data.ok) return setError(r.data.error)
+    await load()
+  }
+
+  const select = 'rounded-md border border-slate-600 bg-slate-900 px-2 py-1 text-xs'
+  return (
+    <Modal testId="access-dialog">
+      <h3 className="mb-1 text-lg font-semibold">Access for {props.user.fullName}</h3>
+      {ent && (
+        <>
+          <p className="mb-1 text-xs text-slate-400">
+            {props.user.accessType} · {SOURCE_TEXT[ent.source]}
+            {ent.planName && ent.source === 'plan' ? `: ${ent.planName}` : ''}
+          </p>
+          {ent.note && <p className="mb-2 text-xs text-amber-300">{ent.note}</p>}
+          <table className="mb-3 w-full text-sm">
+            <tbody>
+              {MODULES.map((m) => (
+                <tr key={m.key} className="border-t border-slate-700">
+                  <td className="py-1.5">{m.label}</td>
+                  <td className={`py-1.5 text-xs ${ent.modules.includes(m.key) ? 'text-emerald-300' : 'text-slate-500'}`}>
+                    {ent.modules.includes(m.key) ? 'allowed' : 'not allowed'}
+                  </td>
+                  <td className="py-1.5 text-right">
+                    <select
+                      className={select}
+                      value={overrides[m.key] ?? 'default'}
+                      onChange={(e) => setOverrides({ ...overrides, [m.key]: e.target.value as ModuleOverride })}
+                    >
+                      <option value="default">As plan / FREE</option>
+                      <option value="allow">Always allow</option>
+                      <option value="deny">Always deny</option>
+                    </select>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          <p className="mb-3 text-xs text-slate-400">
+            Limits:{' '}
+            {LIMIT_FIELDS.map(({ key, label }) => `${label} ${ent.limits[key] ?? 'no limit'}`).join(' · ')}
+            <br />
+            Using: {ent.usage.projects} project(s), {ent.usage.devices} device(s).
+          </p>
+        </>
+      )}
+      {error && (
+        <p className="mb-3 text-sm text-red-400" role="alert">
+          {error}
+        </p>
+      )}
+      <div className="flex justify-end gap-3">
+        <button className="btn-secondary" onClick={props.onClose} disabled={busy}>
+          Close
+        </button>
+        <button className="btn-primary" onClick={() => void save()} disabled={busy || !ent}>
+          {busy ? 'Saving…' : 'Save exceptions'}
         </button>
       </div>
     </Modal>

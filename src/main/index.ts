@@ -16,6 +16,7 @@ import {
 } from './users/user-admin'
 import { assignPlan, deletePlan, listPlans, savePlan } from './users/plans'
 import { listPayments, openEvidence, recordPayment, refundPayment, reviewPayment } from './users/payments'
+import { getEntitlements, getFreePolicy, myProjects, saveFreePolicy, setPermissions } from './users/entitlements'
 
 let mainWindow: BrowserWindow | null = null
 
@@ -641,6 +642,123 @@ async function smokeTestPayments(win: BrowserWindow): Promise<string[]> {
   return failures
 }
 
+/** Phase 8 step 5: modules and limits from plans / FREE policy, enforced in the backend. */
+async function smokeTestAccess(win: BrowserWindow): Promise<string[]> {
+  const failures: string[] = []
+  const call = (channel: string, req?: unknown): Promise<any> =>
+    win.webContents.executeJavaScript(`window.ddcc.invoke(${JSON.stringify(channel)}, ${JSON.stringify(req ?? null)})`)
+  const expect = (cond: boolean, msg: string): void => {
+    if (!cond) failures.push(msg)
+  }
+  const { getPrisma } = await import('./database/client')
+  const { limitDenied } = await import('./users/entitlements')
+  const prisma = getPrisma()
+  const id = async (username: string): Promise<string> =>
+    (await prisma.user.findUniqueOrThrow({ where: { username } })).id
+  const asOwner = (): Promise<any> => call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+  const asFree = (): Promise<any> => call('auth:login', { mode: 'user', login: 'freebie', password: 'Fr33-Us3r-Pass!' })
+  const limits = (maxProjects: number | null) => ({ maxProjects, maxStorageMb: null, maxDevices: null, maxBuildsPerMonth: null })
+
+  for (const ch of ['me:entitlements', 'projects:mine', 'access:getFree']) {
+    expect(!(await call(ch)).ok, `${ch} allowed while signed out`)
+  }
+
+  await call('auth:register', { fullName: 'Free User', email: 'free@example.com', username: 'freebie', password: 'Fr33-Us3r-Pass!' })
+  await asOwner()
+  const freeId = await id('freebie')
+  await call('users:setStatus', { userId: freeId, status: 'ACTIVE' })
+  const initial = await call('access:getFree')
+  expect(initial.ok && initial.data.modules.length === 0 && initial.data.limits.maxProjects === 0, `FREE default is not "nothing": ${JSON.stringify(initial)}`)
+  const badPolicy = await call('access:saveFree', { modules: ['projects'], limits: limits(-1) })
+  expect(badPolicy.data?.ok === false, 'negative FREE limit accepted')
+  const ownerEnt = await call('me:entitlements')
+  expect(ownerEnt.data?.source === 'administrator' && ownerEnt.data.modules.length === 10 && ownerEnt.data.limits.maxProjects === null,
+    'Owner does not have every module without limits')
+  await call('auth:logout')
+
+  // FREE user with the default policy: no modules, enforced by the backend.
+  await asFree()
+  const denied = await call('projects:mine')
+  expect(!denied.ok && /does not include Projects/.test(denied.error), `FREE user used Projects without access: ${JSON.stringify(denied)}`)
+  const mine = await call('me:entitlements')
+  expect(mine.data?.source === 'free' && mine.data.modules.length === 0, 'FREE user entitlements wrong')
+  expect(!(await call('access:saveFree', { modules: ['projects'], limits: limits(null) })).ok, 'normal user changed the FREE policy')
+  expect(!(await call('users:setPermissions', { userId: freeId, overrides: { projects: 'allow' } })).ok, 'normal user gave themselves a module')
+  await call('auth:logout')
+
+  // Administrator allows Projects (max 1) for FREE users.
+  await asOwner()
+  const saved = await call('access:saveFree', { modules: ['projects', 'nonsense'], limits: limits(1) })
+  expect(saved.data?.ok === true, `save FREE policy failed: ${JSON.stringify(saved)}`)
+  await call('auth:logout')
+  await asFree()
+  const allowed = await call('projects:mine')
+  expect(allowed.ok && Array.isArray(allowed.data) && allowed.data.length === 0, `FREE user refused after policy change: ${JSON.stringify(allowed)}`)
+  expect(JSON.stringify((await call('me:entitlements')).data?.modules) === '["projects"]', 'unknown module kept in FREE policy')
+  expect((await limitDenied(freeId, 'maxProjects', 0)) === null, 'first project refused under a limit of 1')
+  await prisma.project.create({ data: { name: 'Free project', slug: 'free-project', ownerId: freeId } })
+  expect(/Limit reached/.test((await limitDenied(freeId, 'maxProjects', 1)) ?? ''), 'second project allowed under a limit of 1')
+  await call('auth:logout')
+
+  // Per-user exceptions: deny Projects, allow Builds.
+  await asOwner()
+  const bad = await call('users:setPermissions', { userId: freeId, overrides: { projects: 'maybe' } })
+  expect(bad.data?.ok === false, 'invalid permission value accepted')
+  const onOwner = await call('users:setPermissions', { userId: await id('owner'), overrides: { projects: 'deny' } })
+  expect(onOwner.data?.ok === false, 'module denied to the Owner')
+  const onAdmin = await call('users:setPermissions', { userId: await id('helper1'), overrides: { projects: 'deny' } })
+  expect(onAdmin.data?.ok === false, 'module denied to an administrator')
+  const ex = await call('users:setPermissions', { userId: freeId, overrides: { projects: 'deny', builds: 'allow', git: 'default' } })
+  expect(ex.data?.ok === true, `set exceptions failed: ${JSON.stringify(ex)}`)
+  const adminView = await call('users:entitlements', { userId: freeId })
+  expect(JSON.stringify(adminView.data?.modules) === '["builds"]' && adminView.data.overrides.projects === 'deny',
+    `exceptions not applied: ${JSON.stringify(adminView.data)}`)
+  expect(adminView.data?.usage.projects === 1, 'project usage not counted')
+
+  // PAID user on a plan gets the plan; switching to FREE applies the FREE policy (projects kept).
+  const paidId = await id('expiring')
+  const paid = await call('users:entitlements', { userId: paidId })
+  expect(paid.data?.source === 'plan' && paid.data.planName === 'Weekly' && paid.data.limits.maxProjects === null,
+    `PAID user not on plan access: ${JSON.stringify(paid.data)}`)
+  await call('users:setAccess', { userId: paidId, accessType: 'FREE' })
+  const nowFree = await call('users:entitlements', { userId: paidId })
+  expect(nowFree.data?.source === 'free' && nowFree.data.limits.maxProjects === 1 && !!nowFree.data.note, 'PAID→FREE did not switch to FREE access')
+  await call('users:setAccess', { userId: paidId, accessType: 'PAID' })
+
+  const actions = (await prisma.auditLog.findMany({ select: { action: true } })).map((a) => a.action)
+  for (const a of ['access.freePolicyUpdated', 'user.permissionsChanged']) expect(actions.includes(a), `audit log missing ${a}`)
+
+  // UI: the Plans tab shows the FREE access card.
+  await win.webContents.reload()
+  let card = false
+  for (let i = 0; i < 60 && !card; i++) {
+    await new Promise((r) => setTimeout(r, 250))
+    card = await win.webContents.executeJavaScript(`(() => {
+      const tab = [...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'Plans');
+      if (tab) tab.click();
+      return !!document.querySelector('[data-testid="free-access"] input[type=checkbox]');
+    })()`)
+  }
+  expect(card, 'Plans tab does not show the FREE access card')
+  await call('auth:logout')
+
+  // UI: the user's dashboard lists what they can use.
+  await asFree()
+  await win.webContents.reload()
+  let listed = false
+  for (let i = 0; i < 60 && !listed; i++) {
+    await new Promise((r) => setTimeout(r, 250))
+    listed = await win.webContents.executeJavaScript(
+      `(document.querySelector('[data-testid="my-access"]')?.textContent ?? '').includes('Build centre')`
+    )
+  }
+  expect(listed, 'user dashboard does not list the allowed modules')
+  await call('auth:logout')
+
+  console.log(`SMOKE_ACCESS ${failures.length ? 'issues' : 'ok'}`)
+  return failures
+}
+
 /** Database checks for the smoke test. Returns a list of failures (empty = pass). */
 async function smokeTestDatabase(win: BrowserWindow): Promise<string[]> {
   const failures: string[] = []
@@ -693,6 +811,7 @@ async function smokeTestDatabase(win: BrowserWindow): Promise<string[]> {
   if (restarted.state === 'running') failures.push(...(await smokeTestUserEdits(win)))
   if (restarted.state === 'running') failures.push(...(await smokeTestPlans(win)))
   if (restarted.state === 'running') failures.push(...(await smokeTestPayments(win)))
+  if (restarted.state === 'running') failures.push(...(await smokeTestAccess(win)))
 
   const stoppedAgain = await stopDatabase()
   if (stoppedAgain.state !== 'stopped') failures.push('database did not stop after restart')
@@ -786,6 +905,12 @@ function registerHandlers(): void {
   handle('payments:review', (req, ctx) => reviewPayment(ctx.actor!, req))
   handle('payments:refund', (req, ctx) => refundPayment(ctx.actor!, req))
   handle('payments:evidence', (req) => openEvidence(req))
+  handle('access:getFree', () => getFreePolicy())
+  handle('access:saveFree', (req, { actor }) => saveFreePolicy(actor!, req))
+  handle('users:entitlements', (req) => getEntitlements(String(req?.userId ?? '')))
+  handle('users:setPermissions', (req, { actor }) => setPermissions(actor!, req, whyNotAllowed))
+  handle('me:entitlements', (_req, { actor }) => getEntitlements(actor!.id))
+  handle('projects:mine', (_req, { actor }) => myProjects(actor!))
 }
 
 // Stop PostgreSQL cleanly before DDCC exits.
