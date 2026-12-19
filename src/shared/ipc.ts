@@ -1,6 +1,6 @@
 // Shared IPC contract between the main process (backend) and the UI.
 // Every channel the UI may call is listed here; anything else is rejected.
-import type { AccountInput, FieldErrors } from './validation'
+import type { AccountInput, FieldErrors, ProfileInput } from './validation'
 
 export interface AppInfo {
   name: string
@@ -43,6 +43,8 @@ export interface CurrentUser {
   email: string
   role: UserRole
   accessType: 'FREE' | 'PAID'
+  /** Set after an administrator resets the password: the user must choose a new one first. */
+  mustChangePassword: boolean
 }
 
 export interface LoginRequest {
@@ -84,6 +86,26 @@ export interface SetAccessRequest {
 
 export type ActionResult = { ok: true } | { ok: false; error: string }
 
+export interface UpdateUserRequest extends ProfileInput {
+  userId: string
+}
+
+export interface DeleteUserRequest {
+  userId: string
+  /** Must equal the user's username: a typed confirmation. */
+  confirmUsername: string
+}
+
+export type FormResult = { ok: true } | { ok: false; error: string; fieldErrors?: FieldErrors }
+
+/** The temporary password is shown once to the administrator and never stored in plain text. */
+export type ResetPasswordResult = { ok: true; temporaryPassword: string } | { ok: false; error: string }
+
+export interface ChangePasswordRequest {
+  currentPassword: string
+  newPassword: string
+}
+
 /** Who may call a channel. Checked in the backend on every request. */
 export type Access = 'public' | 'signedIn' | 'admin'
 
@@ -101,7 +123,18 @@ export interface IpcContract {
   'users:list': { request: void; response: UserRow[] }
   'users:setStatus': { request: SetStatusRequest; response: ActionResult }
   'users:setAccess': { request: SetAccessRequest; response: ActionResult }
+  'users:update': { request: UpdateUserRequest; response: FormResult }
+  'users:resetPassword': { request: { userId: string }; response: ResetPasswordResult }
+  'users:delete': { request: DeleteUserRequest; response: ActionResult }
+  'auth:changePassword': { request: ChangePasswordRequest; response: FormResult }
 }
+
+/** Channels still allowed while a user must change their password. */
+export const ALLOWED_DURING_PASSWORD_CHANGE: readonly IpcChannel[] = [
+  'auth:me',
+  'auth:logout',
+  'auth:changePassword'
+]
 
 export type IpcChannel = keyof IpcContract
 
@@ -119,7 +152,11 @@ export const IPC_ACCESS: Readonly<Record<IpcChannel, Access>> = {
   'auth:register': 'public',
   'users:list': 'admin',
   'users:setStatus': 'admin',
-  'users:setAccess': 'admin'
+  'users:setAccess': 'admin',
+  'users:update': 'admin',
+  'users:resetPassword': 'admin',
+  'users:delete': 'admin',
+  'auth:changePassword': 'signedIn'
 }
 
 export const IPC_CHANNELS = Object.keys(IPC_ACCESS) as IpcChannel[]

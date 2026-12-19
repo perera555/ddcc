@@ -21,13 +21,20 @@ export function validatePassword(password: string): string | null {
   return null
 }
 
-export function validateAccount(input: AccountInput): FieldErrors {
+export type ProfileInput = Omit<AccountInput, 'password'>
+
+export function validateProfile(input: ProfileInput): FieldErrors {
   const errors: FieldErrors = {}
   const name = input.fullName.trim()
-  if (name.length < 2 || name.length > 100) errors.fullName = 'Enter your full name (2–100 characters).'
+  if (name.length < 2 || name.length > 100) errors.fullName = 'Enter a full name (2–100 characters).'
   if (!EMAIL.test(input.email.trim()) || input.email.length > 254) errors.email = 'Enter a valid email address.'
   if (!USERNAME.test(input.username))
     errors.username = '3–32 characters: lowercase letters, numbers, dot, dash or underscore.'
+  return errors
+}
+
+export function validateAccount(input: AccountInput): FieldErrors {
+  const errors = validateProfile(input)
   const pw = validatePassword(input.password)
   if (pw) errors.password = pw
   if (!errors.password && input.password.toLowerCase().includes(input.username.toLowerCase()) && input.username)
@@ -35,11 +42,11 @@ export function validateAccount(input: AccountInput): FieldErrors {
   return errors
 }
 
-export function normaliseAccount(input: AccountInput): AccountInput {
+export function normaliseAccount<T extends ProfileInput>(input: T): T {
   return {
+    ...input,
     fullName: input.fullName.trim(),
     email: input.email.trim().toLowerCase(),
-    username: input.username.trim().toLowerCase(),
-    password: input.password
+    username: input.username.trim().toLowerCase()
   }
 }

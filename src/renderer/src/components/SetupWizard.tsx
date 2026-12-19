@@ -43,7 +43,7 @@ export default function SetupWizard({ onDone }: { onDone: () => void }) {
     <div className="flex h-full items-center justify-center bg-slate-900 p-6 text-slate-100">
       <div className="w-full max-w-lg rounded-xl border border-slate-700 bg-slate-800 p-8 shadow-xl" data-testid="setup-wizard">
         <p className="mb-1 text-xs font-semibold tracking-widest text-sky-400 uppercase">
-          First-time setup Â· step {step === 'welcome' ? 1 : step === 'account' ? 2 : 3} of 3
+          First-time setup · step {step === 'welcome' ? 1 : step === 'account' ? 2 : 3} of 3
         </p>
 
         {step === 'welcome' && (
@@ -95,7 +95,7 @@ export default function SetupWizard({ onDone }: { onDone: () => void }) {
                 Back
               </button>
               <button type="submit" className="btn-primary" disabled={saving}>
-                {saving ? 'Creatingâ€¦' : 'Create account'}
+                {saving ? 'Creating…' : 'Create account'}
               </button>
             </div>
           </form>

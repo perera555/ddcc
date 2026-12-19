@@ -1,5 +1,17 @@
-import type { ActionResult, SetAccessRequest, SetStatusRequest, UserRow } from '../../shared/ipc'
+import { randomInt } from 'node:crypto'
+import type {
+  ActionResult,
+  DeleteUserRequest,
+  FormResult,
+  ResetPasswordResult,
+  SetAccessRequest,
+  SetStatusRequest,
+  UpdateUserRequest,
+  UserRow
+} from '../../shared/ipc'
+import { normaliseAccount, validateProfile } from '../../shared/validation'
 import type { Actor } from '../auth/auth-service'
+import { hashPassword } from '../auth/password'
 import { getPrisma } from '../database/client'
 
 /**
@@ -109,5 +121,128 @@ export async function setUserAccess(actor: Actor, req: SetAccessRequest): Promis
       }
     })
   })
+  return { ok: true }
+}
+
+type ManagedUser = NonNullable<Awaited<ReturnType<ReturnType<typeof getPrisma>['user']['findUnique']>>>
+
+async function findManageable(
+  actor: Actor,
+  userId: unknown
+): Promise<{ target: ManagedUser; error?: never } | { error: string; target?: never }> {
+  const target = await getPrisma().user.findUnique({ where: { id: String(userId ?? '') } })
+  if (!target) return { error: 'User not found.' }
+  const denied = whyNotAllowed(actor, target)
+  return denied ? { error: denied } : { target }
+}
+
+export async function updateUser(actor: Actor, raw: UpdateUserRequest): Promise<FormResult> {
+  const found = await findManageable(actor, raw?.userId)
+  if (found.error !== undefined) return { ok: false, error: found.error }
+  const { target } = found
+  const input = normaliseAccount({
+    fullName: String(raw?.fullName ?? ''),
+    email: String(raw?.email ?? ''),
+    username: String(raw?.username ?? '')
+  })
+  const fieldErrors = validateProfile(input)
+  if (Object.keys(fieldErrors).length) return { ok: false, error: 'Please correct the highlighted fields.', fieldErrors }
+
+  const prisma = getPrisma()
+  const clash = await prisma.user.findFirst({
+    where: { id: { not: target.id }, OR: [{ username: input.username }, { email: input.email }] },
+    select: { username: true }
+  })
+  if (clash) {
+    return {
+      ok: false,
+      error: 'Please correct the highlighted fields.',
+      fieldErrors:
+        clash.username === input.username
+          ? { username: 'This username is already taken.' }
+          : { email: 'Another account uses this email.' }
+    }
+  }
+
+  const changes: Record<string, { from: string; to: string }> = {}
+  for (const key of ['fullName', 'email', 'username'] as const) {
+    if (target[key] !== input[key]) changes[key] = { from: target[key], to: input[key] }
+  }
+  if (!Object.keys(changes).length) return { ok: true }
+  await prisma.$transaction([
+    prisma.user.update({ where: { id: target.id }, data: input }),
+    prisma.auditLog.create({
+      data: { actorId: actor.id, action: 'user.edited', targetType: 'User', targetId: target.id, details: changes }
+    })
+  ])
+  return { ok: true }
+}
+
+/** Readable temporary password: 3 groups of 4 from an alphabet without look-alike characters. */
+function temporaryPassword(): string {
+  const groups = ['ABCDEFGHJKLMNPQRSTUVWXYZ', 'abcdefghijkmnpqrstuvwxyz', '23456789']
+  const all = groups.join('')
+  const chars = groups.map((g) => g[randomInt(g.length)]) // at least one of each kind
+  while (chars.length < 12) chars.push(all[randomInt(all.length)])
+  for (let i = chars.length - 1; i > 0; i--) {
+    const j = randomInt(i + 1)
+    ;[chars[i], chars[j]] = [chars[j], chars[i]]
+  }
+  const s = chars.join('')
+  return `${s.slice(0, 4)}-${s.slice(4, 8)}-${s.slice(8, 12)}`
+}
+
+export async function resetPassword(actor: Actor, raw: { userId: string }): Promise<ResetPasswordResult> {
+  const found = await findManageable(actor, raw?.userId)
+  if (found.error !== undefined) return { ok: false, error: found.error }
+  const { target } = found
+  const temp = temporaryPassword()
+  const passwordHash = await hashPassword(temp)
+  const prisma = getPrisma()
+  await prisma.$transaction([
+    prisma.user.update({ where: { id: target.id }, data: { passwordHash, mustChangePassword: true } }),
+    prisma.session.updateMany({ where: { userId: target.id, revokedAt: null }, data: { revokedAt: new Date() } }),
+    prisma.auditLog.create({
+      data: { actorId: actor.id, action: 'user.passwordReset', targetType: 'User', targetId: target.id }
+    })
+  ])
+  return { ok: true, temporaryPassword: temp }
+}
+
+/**
+ * Deletes an account only when nothing else depends on it.
+ * Projects and payment records are never deleted with a user: the administrator is told to
+ * disable the account instead (or, later, to reassign the projects).
+ */
+export async function deleteUser(actor: Actor, raw: DeleteUserRequest): Promise<ActionResult> {
+  const found = await findManageable(actor, raw?.userId)
+  if (found.error !== undefined) return { ok: false, error: found.error }
+  const { target } = found
+  if (String(raw?.confirmUsername ?? '').trim().toLowerCase() !== target.username) {
+    return { ok: false, error: `Type the username "${target.username}" to confirm.` }
+  }
+  const prisma = getPrisma()
+  const [projects, payments] = await Promise.all([
+    prisma.project.count({ where: { ownerId: target.id } }),
+    prisma.payment.count({ where: { OR: [{ userId: target.id }, { reviewedById: target.id }] } })
+  ])
+  if (projects || payments) {
+    return {
+      ok: false,
+      error: `This account has ${projects} project(s) and ${payments} payment record(s), which must be kept. Disable the account instead.`
+    }
+  }
+  await prisma.$transaction([
+    prisma.auditLog.create({
+      data: {
+        actorId: actor.id,
+        action: 'user.deleted',
+        targetType: 'User',
+        targetId: target.id,
+        details: { username: target.username, email: target.email, role: target.role }
+      }
+    }),
+    prisma.user.delete({ where: { id: target.id } })
+  ])
   return { ok: true }
 }

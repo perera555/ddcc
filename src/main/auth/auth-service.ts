@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto'
-import type { CurrentUser, LoginRequest, LoginResult, SetupResult } from '../../shared/ipc'
-import { normaliseAccount, validateAccount, type AccountInput } from '../../shared/validation'
+import type { ChangePasswordRequest, CurrentUser, FormResult, LoginRequest, LoginResult, SetupResult } from '../../shared/ipc'
+import { normaliseAccount, validateAccount, validatePassword, type AccountInput } from '../../shared/validation'
 import { getPrisma } from '../database/client'
 import { getDbStatus } from '../database/postgres-manager'
 import { hashPassword, verifyPassword } from './password'
@@ -35,8 +35,45 @@ function toCurrentUser(u: {
   email: string
   role: CurrentUser['role']
   accessType: CurrentUser['accessType']
+  mustChangePassword: boolean
 }): CurrentUser {
-  return { id: u.id, fullName: u.fullName, username: u.username, email: u.email, role: u.role, accessType: u.accessType }
+  return {
+    id: u.id,
+    fullName: u.fullName,
+    username: u.username,
+    email: u.email,
+    role: u.role,
+    accessType: u.accessType,
+    mustChangePassword: u.mustChangePassword
+  }
+}
+
+/** Signed-in user changes their own password (required after an administrator reset). */
+export async function changePassword(actor: Actor, raw: ChangePasswordRequest): Promise<FormResult> {
+  const current = String(raw?.currentPassword ?? '')
+  const next = String(raw?.newPassword ?? '')
+  const prisma = getPrisma()
+  const user = await prisma.user.findUniqueOrThrow({ where: { id: actor.id } })
+  if (!(await verifyPassword(current, user.passwordHash))) {
+    return { ok: false, error: 'Please correct the highlighted fields.', fieldErrors: { password: 'The current password is not correct.' } }
+  }
+  const problem =
+    validatePassword(next) ??
+    (next === current ? 'Choose a password different from the current one.' : null) ??
+    (next.toLowerCase().includes(user.username) ? 'The password must not contain the username.' : null)
+  if (problem) return { ok: false, error: 'Please correct the highlighted fields.', fieldErrors: { password: problem } }
+
+  const passwordHash = await hashPassword(next)
+  await prisma.$transaction([
+    prisma.user.update({ where: { id: user.id }, data: { passwordHash, mustChangePassword: false } }),
+    // Other sessions of this user end; the current one continues.
+    prisma.session.updateMany({
+      where: { userId: user.id, revokedAt: null, NOT: { id: actor.sessionId } },
+      data: { revokedAt: new Date() }
+    }),
+    prisma.auditLog.create({ data: { actorId: user.id, action: 'auth.passwordChanged', targetType: 'User', targetId: user.id } })
+  ])
+  return { ok: true }
 }
 
 /** Returns the signed-in account for this window, or null. Ends sessions that are no longer valid. */

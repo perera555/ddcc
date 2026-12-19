@@ -1,11 +1,14 @@
-import { useCallback, useEffect, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useState, type FormEvent, type ReactNode } from 'react'
 import type { AccountStatus, UserRow } from '../../../shared/ipc'
+import { validateProfile, type FieldErrors } from '../../../shared/validation'
 import { callBackend } from '../lib/backend'
+import Field from './Field'
 
 type Filter = 'ALL' | AccountStatus
 type PendingAction =
   | { kind: 'status'; user: UserRow; status: 'ACTIVE' | 'SUSPENDED' | 'DISABLED' }
   | { kind: 'access'; user: UserRow; accessType: 'FREE' | 'PAID' }
+  | { kind: 'reset'; user: UserRow }
 
 const STATUS_STYLE: Record<AccountStatus, string> = {
   PENDING: 'bg-amber-500/20 text-amber-300',
@@ -23,6 +26,9 @@ export default function UsersPanel() {
   const [search, setSearch] = useState('')
   const [pending, setPending] = useState<PendingAction | null>(null)
   const [busy, setBusy] = useState(false)
+  const [editing, setEditing] = useState<UserRow | null>(null)
+  const [deleting, setDeleting] = useState<UserRow | null>(null)
+  const [tempPassword, setTempPassword] = useState<{ user: UserRow; password: string } | null>(null)
 
   const load = useCallback(async () => {
     const res = await callBackend('users:list')
@@ -39,6 +45,16 @@ export default function UsersPanel() {
   async function confirm(): Promise<void> {
     if (!pending) return
     setBusy(true)
+    setError(null)
+    if (pending.kind === 'reset') {
+      const res = await callBackend('users:resetPassword', { userId: pending.user.id })
+      setBusy(false)
+      setPending(null)
+      if (!res.ok) setError(res.error)
+      else if (!res.data.ok) setError(res.data.error)
+      else setTempPassword({ user: pending.user, password: res.data.temporaryPassword })
+      return
+    }
     const res =
       pending.kind === 'status'
         ? await callBackend('users:setStatus', { userId: pending.user.id, status: pending.status })
@@ -152,6 +168,11 @@ export default function UsersPanel() {
                           SET AS FREE
                         </ActionButton>
                       )}
+                      <ActionButton onClick={() => setEditing(u)}>Edit</ActionButton>
+                      <ActionButton onClick={() => setPending({ kind: 'reset', user: u })}>Reset password</ActionButton>
+                      <ActionButton onClick={() => setDeleting(u)} danger>
+                        Delete
+                      </ActionButton>
                     </div>
                   ) : (
                     <p className="text-right text-xs text-slate-500">—</p>
@@ -176,7 +197,9 @@ export default function UsersPanel() {
             <h3 className="mb-3 text-lg font-semibold">Please confirm</h3>
             <p className="mb-2 text-sm text-slate-300">{describe(pending)}</p>
             <p className="mb-5 text-xs text-slate-400">
-              {pending.kind === 'access'
+              {pending.kind === 'reset'
+                ? 'A temporary password is created and shown to you once. The user is signed out and must choose a new password at the next sign-in.'
+                : pending.kind === 'access'
                 ? "The user's projects and data are not changed."
                 : pending.status === 'ACTIVE'
                   ? 'The user will be able to sign in.'
@@ -193,20 +216,175 @@ export default function UsersPanel() {
           </div>
         </div>
       )}
+
+      {editing && (
+        <EditDialog
+          user={editing}
+          onClose={() => setEditing(null)}
+          onSaved={() => {
+            setEditing(null)
+            void load()
+          }}
+        />
+      )}
+
+      {deleting && (
+        <DeleteDialog
+          user={deleting}
+          onClose={() => setDeleting(null)}
+          onDeleted={() => {
+            setDeleting(null)
+            void load()
+          }}
+        />
+      )}
+
+      {tempPassword && (
+        <Modal testId="temp-password">
+          <h3 className="mb-3 text-lg font-semibold">Temporary password</h3>
+          <p className="mb-3 text-sm text-slate-300">
+            Give this password to {tempPassword.user.fullName} ({tempPassword.user.username}). It is shown only now.
+          </p>
+          <p className="mb-4 rounded-md bg-slate-900 px-4 py-3 text-center font-mono text-xl tracking-wider select-all">
+            {tempPassword.password}
+          </p>
+          <div className="flex justify-end gap-3">
+            <button className="btn-secondary" onClick={() => void navigator.clipboard.writeText(tempPassword.password)}>
+              Copy
+            </button>
+            <button className="btn-primary" onClick={() => setTempPassword(null)}>
+              Done
+            </button>
+          </div>
+        </Modal>
+      )}
     </section>
+  )
+}
+
+function Modal({ children, testId }: { children: ReactNode; testId: string }) {
+  return (
+    <div className="fixed inset-0 flex items-center justify-center bg-black/60 p-6" role="dialog" aria-modal="true">
+      <div className="w-full max-w-md rounded-xl border border-slate-600 bg-slate-800 p-6" data-testid={testId}>
+        {children}
+      </div>
+    </div>
+  )
+}
+
+function EditDialog(props: { user: UserRow; onClose: () => void; onSaved: () => void }) {
+  const [form, setForm] = useState({ fullName: props.user.fullName, email: props.user.email, username: props.user.username })
+  const [errors, setErrors] = useState<FieldErrors>({})
+  const [formError, setFormError] = useState<string | null>(null)
+  const [busy, setBusy] = useState(false)
+
+  async function save(e: FormEvent): Promise<void> {
+    e.preventDefault()
+    const found = validateProfile(form)
+    setErrors(found)
+    setFormError(null)
+    if (Object.keys(found).length) return
+    setBusy(true)
+    const res = await callBackend('users:update', { userId: props.user.id, ...form })
+    setBusy(false)
+    if (!res.ok) return setFormError(res.error)
+    if (!res.data.ok) {
+      setErrors(res.data.fieldErrors ?? {})
+      return setFormError(res.data.error)
+    }
+    props.onSaved()
+  }
+
+  const set = (key: keyof typeof form) => (v: string) => setForm({ ...form, [key]: v })
+  return (
+    <Modal testId="edit-dialog">
+      <form onSubmit={save} noValidate>
+        <h3 className="mb-4 text-lg font-semibold">Edit {props.user.username}</h3>
+        <Field label="Full name" type="text" autoComplete="off" value={form.fullName} error={errors.fullName} onChange={set('fullName')} />
+        <Field label="Email" type="email" autoComplete="off" value={form.email} error={errors.email} onChange={set('email')} />
+        <Field label="Username" type="text" autoComplete="off" value={form.username} error={errors.username} onChange={set('username')} />
+        {formError && (
+          <p className="mb-3 text-sm text-red-400" role="alert">
+            {formError}
+          </p>
+        )}
+        <div className="flex justify-end gap-3">
+          <button type="button" className="btn-secondary" onClick={props.onClose} disabled={busy}>
+            Cancel
+          </button>
+          <button type="submit" className="btn-primary" disabled={busy}>
+            {busy ? 'Saving…' : 'Save'}
+          </button>
+        </div>
+      </form>
+    </Modal>
+  )
+}
+
+function DeleteDialog(props: { user: UserRow; onClose: () => void; onDeleted: () => void }) {
+  const [typed, setTyped] = useState('')
+  const [error, setError] = useState<string | null>(null)
+  const [busy, setBusy] = useState(false)
+
+  async function remove(): Promise<void> {
+    setBusy(true)
+    setError(null)
+    const res = await callBackend('users:delete', { userId: props.user.id, confirmUsername: typed })
+    setBusy(false)
+    if (!res.ok) return setError(res.error)
+    if (!res.data.ok) return setError(res.data.error)
+    props.onDeleted()
+  }
+
+  return (
+    <Modal testId="delete-dialog">
+      <h3 className="mb-3 text-lg font-semibold text-red-300">Delete account</h3>
+      <p className="mb-2 text-sm text-slate-300">
+        This permanently deletes the account of {props.user.fullName}. It cannot be undone. Accounts that own projects
+        or have payment records cannot be deleted; disable them instead.
+      </p>
+      <Field
+        label={`Type ${props.user.username} to confirm`}
+        type="text"
+        autoComplete="off"
+        value={typed}
+        onChange={setTyped}
+      />
+      {error && (
+        <p className="mb-3 text-sm text-red-400" role="alert">
+          {error}
+        </p>
+      )}
+      <div className="flex justify-end gap-3">
+        <button className="btn-secondary" onClick={props.onClose} disabled={busy}>
+          Cancel
+        </button>
+        <button
+          className="rounded-md bg-red-600 px-4 py-2 text-sm font-semibold text-white hover:bg-red-500 disabled:opacity-50"
+          onClick={() => void remove()}
+          disabled={busy || typed.trim().toLowerCase() !== props.user.username}
+        >
+          {busy ? 'Deleting…' : 'Delete permanently'}
+        </button>
+      </div>
+    </Modal>
   )
 }
 
 function describe(a: PendingAction): string {
   const who = `${a.user.fullName} (${a.user.username})`
+  if (a.kind === 'reset') return `Reset the password of ${who}?`
   if (a.kind === 'access') return `Change ${who} from ${a.user.accessType} to ${a.accessType}?`
   const verb = { ACTIVE: a.user.status === 'PENDING' ? 'Approve' : 'Activate', SUSPENDED: 'Suspend', DISABLED: 'Disable' }[a.status]
   return `${verb} ${who}?`
 }
 
-function ActionButton({ children, onClick }: { children: ReactNode; onClick: () => void }) {
+function ActionButton({ children, onClick, danger }: { children: ReactNode; onClick: () => void; danger?: boolean }) {
   return (
-    <button onClick={onClick} className="rounded border border-slate-600 px-2 py-1 text-xs hover:bg-slate-700">
+    <button
+      onClick={onClick}
+      className={`rounded border px-2 py-1 text-xs ${danger ? 'border-red-700 text-red-300 hover:bg-red-900/40' : 'border-slate-600 hover:bg-slate-700'}`}
+    >
       {children}
     </button>
   )

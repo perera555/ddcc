@@ -4,8 +4,15 @@ import { handle, registerIpcRouter } from './core/ipc-router'
 import { ensureDataFolders } from './core/paths'
 import { getDbStatus, startDatabase, stopDatabase } from './database/postgres-manager'
 import { createOwner, getSetupStatus } from './auth/setup'
-import { forgetWindow, login, logout, register } from './auth/auth-service'
-import { listUsers, setUserAccess, setUserStatus } from './users/user-admin'
+import { changePassword, forgetWindow, login, logout, register } from './auth/auth-service'
+import {
+  deleteUser,
+  listUsers,
+  resetPassword,
+  setUserAccess,
+  setUserStatus,
+  updateUser
+} from './users/user-admin'
 
 let mainWindow: BrowserWindow | null = null
 
@@ -300,6 +307,84 @@ async function smokeTestUsers(win: BrowserWindow): Promise<string[]> {
   return failures
 }
 
+/** Edit user, reset password (forced change), delete with safeguards. */
+async function smokeTestUserEdits(win: BrowserWindow): Promise<string[]> {
+  const failures: string[] = []
+  const call = (channel: string, req?: unknown): Promise<any> =>
+    win.webContents.executeJavaScript(`window.ddcc.invoke(${JSON.stringify(channel)}, ${JSON.stringify(req ?? null)})`)
+  const expect = (cond: boolean, msg: string): void => {
+    if (!cond) failures.push(msg)
+  }
+  const { getPrisma } = await import('./database/client')
+  const prisma = getPrisma()
+  const id = async (username: string): Promise<string> =>
+    (await prisma.user.findUniqueOrThrow({ where: { username } })).id
+  const ownerLogin = { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' }
+
+  await call('auth:login', ownerLogin)
+
+  // Edit
+  const secondId = await id('second')
+  const edit = await call('users:update', { userId: secondId, fullName: 'Second Renamed', email: 'Second2@Example.com', username: 'second2' })
+  expect(edit.data?.ok === true, `edit failed: ${JSON.stringify(edit)}`)
+  const edited = await prisma.user.findUniqueOrThrow({ where: { id: secondId } })
+  expect(edited.username === 'second2' && edited.email === 'second2@example.com', 'edit not saved/normalised')
+  const clash = await call('users:update', { userId: secondId, fullName: 'X Y', email: 'x@example.com', username: 'owner' })
+  expect(clash.data?.ok === false && !!clash.data.fieldErrors?.username, 'duplicate username allowed on edit')
+  const badEmail = await call('users:update', { userId: secondId, fullName: 'X Y', email: 'not-an-email', username: 'second2' })
+  expect(badEmail.data?.ok === false && !!badEmail.data.fieldErrors?.email, 'invalid email allowed on edit')
+  const editOwner = await call('users:update', { userId: await id('owner'), fullName: 'Hacked', email: 'o@example.com', username: 'owner' })
+  expect(editOwner.data?.ok === false, 'owner account could be edited')
+  expect((await prisma.auditLog.count({ where: { action: 'user.edited', targetId: secondId } })) === 1, 'edit not audit-logged')
+
+  // Reset password of an administrator, then they must change it before doing anything else.
+  const helperId = await id('helper1')
+  const reset = await call('users:resetPassword', { userId: helperId })
+  const temp: string = reset.data?.temporaryPassword ?? ''
+  expect(reset.data?.ok === true && /^[A-Za-z0-9]{4}-[A-Za-z0-9]{4}-[A-Za-z0-9]{4}$/.test(temp), `reset failed: ${JSON.stringify(reset)}`)
+  const helper = await prisma.user.findUniqueOrThrow({ where: { id: helperId } })
+  expect(helper.mustChangePassword && !helper.passwordHash.includes(temp), 'reset did not set mustChangePassword or stored plain text')
+  await call('auth:logout')
+
+  const oldPw = await call('auth:login', { mode: 'admin', login: 'helper1', password: 'Adm1n-Passw0rd!' })
+  expect(oldPw.data?.ok === false, 'old password still works after reset')
+  const tempLogin = await call('auth:login', { mode: 'admin', login: 'helper1', password: temp })
+  expect(tempLogin.data?.ok === true && tempLogin.data.user.mustChangePassword === true, `temp login failed: ${JSON.stringify(tempLogin)}`)
+  const blocked = await call('users:list')
+  expect(!blocked.ok && /change your password/.test(blocked.error), 'admin used DDCC before changing a reset password')
+  const wrongCurrent = await call('auth:changePassword', { currentPassword: 'nope', newPassword: 'N3w-Adm1n-Pass!' })
+  expect(wrongCurrent.data?.ok === false, 'password changed with a wrong current password')
+  const sameAgain = await call('auth:changePassword', { currentPassword: temp, newPassword: temp })
+  expect(sameAgain.data?.ok === false, 'new password equal to the temporary one accepted')
+  const changed = await call('auth:changePassword', { currentPassword: temp, newPassword: 'N3w-Adm1n-Pass!' })
+  expect(changed.data?.ok === true, `password change failed: ${JSON.stringify(changed)}`)
+  expect((await call('users:list')).ok, 'still blocked after changing password')
+  await call('auth:logout')
+  const tempAgain = await call('auth:login', { mode: 'admin', login: 'helper1', password: temp })
+  expect(tempAgain.data?.ok === false, 'temporary password still works after change')
+
+  // Delete: refused while the user owns a project; needs the typed username; never the Owner or yourself.
+  await call('auth:login', ownerLogin)
+  const helper2Id = await id('helper2')
+  await prisma.project.create({ data: { name: 'Kept project', slug: 'kept-project', ownerId: helper2Id } })
+  const withProject = await call('users:delete', { userId: helper2Id, confirmUsername: 'helper2' })
+  expect(withProject.data?.ok === false && /project/.test(withProject.data.error), 'user with a project was deleted')
+  expect((await prisma.project.count({ where: { slug: 'kept-project' } })) === 1, 'project lost')
+  const wrongTyped = await call('users:delete', { userId: secondId, confirmUsername: 'second' })
+  expect(wrongTyped.data?.ok === false, 'delete without correct typed confirmation')
+  const del = await call('users:delete', { userId: secondId, confirmUsername: 'second2' })
+  expect(del.data?.ok === true, `delete failed: ${JSON.stringify(del)}`)
+  expect((await prisma.user.count({ where: { id: secondId } })) === 0, 'user not deleted')
+  const audit = await prisma.auditLog.findFirst({ where: { action: 'user.deleted', targetId: secondId } })
+  expect(audit?.actorId === (await id('owner')), 'delete not audit-logged with the actor')
+  const delOwner = await call('users:delete', { userId: await id('owner'), confirmUsername: 'owner' })
+  expect(delOwner.data?.ok === false, 'owner could be deleted')
+  await call('auth:logout')
+
+  console.log(`SMOKE_EDITS ${failures.length ? 'issues' : 'ok'}`)
+  return failures
+}
+
 /** Database checks for the smoke test. Returns a list of failures (empty = pass). */
 async function smokeTestDatabase(win: BrowserWindow): Promise<string[]> {
   const failures: string[] = []
@@ -349,6 +434,7 @@ async function smokeTestDatabase(win: BrowserWindow): Promise<string[]> {
   if (restarted.state === 'running') failures.push(...(await smokeTestSetup(win)))
   if (restarted.state === 'running') failures.push(...(await smokeTestAuth(win)))
   if (restarted.state === 'running') failures.push(...(await smokeTestUsers(win)))
+  if (restarted.state === 'running') failures.push(...(await smokeTestUserEdits(win)))
 
   const stoppedAgain = await stopDatabase()
   if (stoppedAgain.state !== 'stopped') failures.push('database did not stop after restart')
@@ -429,6 +515,10 @@ function registerHandlers(): void {
   handle('users:list', (_req, ctx) => listUsers(ctx.actor!))
   handle('users:setStatus', (req, ctx) => setUserStatus(ctx.actor!, req))
   handle('users:setAccess', (req, ctx) => setUserAccess(ctx.actor!, req))
+  handle('users:update', (req, ctx) => updateUser(ctx.actor!, req))
+  handle('users:resetPassword', (req, ctx) => resetPassword(ctx.actor!, req))
+  handle('users:delete', (req, ctx) => deleteUser(ctx.actor!, req))
+  handle('auth:changePassword', (req, ctx) => changePassword(ctx.actor!, req))
 }
 
 // Stop PostgreSQL cleanly before DDCC exits.
@@ -459,7 +549,10 @@ if (!app.requestSingleInstanceLock()) {
   void app.whenReady().then(() => {
     app.setAppUserModelId('com.dhanushka.ddcc')
     // DDCC needs no camera, microphone, notifications-from-web etc.
-    session.defaultSession.setPermissionRequestHandler((_wc, _perm, callback) => callback(false))
+    // Only writing to the clipboard (Copy buttons) is allowed; reading it is not.
+    session.defaultSession.setPermissionRequestHandler((_wc, perm, callback) =>
+      callback(perm === 'clipboard-sanitized-write')
+    )
 
     ensureDataFolders()
     registerHandlers()

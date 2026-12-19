@@ -1,5 +1,5 @@
 import { ipcMain, type IpcMainInvokeEvent } from 'electron'
-import { IPC_ACCESS, type IpcChannel, type IpcContract, type IpcResult } from '../../shared/ipc'
+import { ALLOWED_DURING_PASSWORD_CHANGE, IPC_ACCESS, type IpcChannel, type IpcContract, type IpcResult } from '../../shared/ipc'
 import { getActor, type Actor } from '../auth/auth-service'
 
 export interface RequestContext {
@@ -40,6 +40,13 @@ export function registerIpcRouter(isTrustedSender: (event: IpcMainInvokeEvent) =
       if (access !== 'public' && !actor) return { ok: false, error: 'Please sign in first.' }
       if (access === 'admin' && actor && actor.role !== 'OWNER' && actor.role !== 'ADMIN') {
         return { ok: false, error: 'Administrator access is required.' }
+      }
+      if (
+        access !== 'public' &&
+        actor?.mustChangePassword &&
+        !ALLOWED_DURING_PASSWORD_CHANGE.includes(channel as IpcChannel)
+      ) {
+        return { ok: false, error: 'You must change your password first.' }
       }
       return { ok: true, data: await handler(request as never, { actor, windowId, event }) }
     } catch (err) {

@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import type { AppInfo, CurrentUser, DbStatus, SetupStatus } from '../../shared/ipc'
+import ChangePasswordScreen from './components/ChangePasswordScreen'
 import LoginScreen from './components/LoginScreen'
 import SetupWizard from './components/SetupWizard'
 import UsersPanel from './components/UsersPanel'
@@ -54,6 +55,16 @@ export default function App() {
         </div>
         <div className="flex justify-center pb-4">{status}</div>
       </div>
+    )
+  }
+
+  if (user?.mustChangePassword) {
+    return (
+      <ChangePasswordScreen
+        user={user}
+        onSignOut={() => void signOut()}
+        onDone={() => setUser({ ...user, mustChangePassword: false })}
+      />
     )
   }
 
@@ -124,7 +135,7 @@ function SystemStatus({ info, error, db }: { info: AppInfo | null; error: string
               <dd>{db.schemaVersion}</dd>
             </>
           )}
-          {db.error && <dd className="col-span-2 text-xs break-words text-red-400">{db.error}</dd>}
+          {db.error && <dd className="col-span-2 text-xs wrap-break-word text-red-400">{db.error}</dd>}
         </dl>
       )}
     </section>

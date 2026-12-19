@@ -7,14 +7,14 @@ _Last updated: 2026-12-19_
 |---|---|
 | 1 – Architecture and foundation | ✅ Complete (2026-12-19) |
 | 2 – Self-contained Windows installation | ⏸ Paused: `electron-builder` download keeps failing on the slow connection (ECONNRESET ×2). Config, icon and licence notices are ready. |
-| 8 – Administrator and FREE/PAID user management | 🟡 Started early (user asked for small pieces first): step 1 done |
+| 8 – Administrator and FREE/PAID user management | 🟡 Started early (user asked for small pieces first): steps 1–2 done |
 | 3–7, 9–17 | ⬜ Not started |
 
 ### Phase 8 steps (small pieces)
 | # | Step | Status |
 |---|---|---|
 | 1 | User list + Approve / Activate / Suspend / Disable / SET AS FREE / SET AS PAID with confirmation, backend rules, audit log | ✅ Done – smoke test pass |
-| 2 | Edit user, reset password, delete with confirmation | ⬜ |
+| 2 | Edit user, reset password (forced change at next sign-in), delete with typed confirmation | ✅ Done – smoke test pass |
 | 3 | Plans (Free…Enterprise, Custom): price, currency, limits, modules | ⬜ |
 | 4 | Manual bank-transfer payments: record, evidence, approve/reject, extend expiry | ⬜ |
 | 5 | Free-user module permissions and limits enforced in the backend | ⬜ |
@@ -63,6 +63,10 @@ _Last updated: 2026-12-19_
 - Registration always creates a USER with status PENDING and FREE access, whatever the request contains; duplicate username/email rejected; administrators get a notification.
 - Placeholder user dashboard (shows FREE/PAID access) with sign-out.
 - User management (administrator dashboard): user table with status/role/access, filters by status, search, counts (pending, free, paid); Approve, Activate, Suspend, Disable, SET AS FREE, SET AS PAID, each behind a confirmation dialog. Backend rules: only administrators; nobody can change the Owner or their own account; only the Owner can change other administrators; suspending/disabling ends the user's sessions immediately; every change is audit-logged and the user gets a notification. Access changes never touch the user's projects or data.
+- Edit user (name, email, username) with validation and duplicate checks; changes audit-logged with before/after.
+- Reset password: DDCC generates a 12-character temporary password (shown once to the administrator, only the hash is stored), signs the user out everywhere, and sets "must change password". Until they change it, the backend refuses every request except sign-out, `auth:me` and `auth:changePassword`. Old and temporary passwords stop working after the change.
+- Delete account: typed-username confirmation; refused for the Owner, yourself, and any account that owns projects or has payment records (disable instead); audit-logged with the deleted username.
+- Copy button for the temporary password: only clipboard **write** permission is allowed in the app window.
 
 ## How to change the database structure (developer)
 1. Edit `prisma/schema.prisma`.
@@ -103,5 +107,8 @@ _Last updated: 2026-12-19_
 
   - Users: user list refused when signed out and for normal users; no password hashes in the list; Owner cannot be disabled or set to PAID; approve, set PAID, set FREE work and are audit-logged; invalid values refused; Owner can suspend an administrator; a non-Owner administrator cannot change another administrator or themselves but can manage users; a normal user cannot change their own access; the table appears in the UI. Pass (2026-12-19).
 
+  - Edits: edit saved and normalised; duplicate username and invalid email refused; Owner cannot be edited; edit audit-logged; reset gives a temporary password, stores only a hash, old password stops working; reset administrator blocked from user management until the password is changed; wrong current password and reusing the temporary password refused; temporary password stops working after the change; delete refused while the user owns a project (project kept); delete needs the exact username; deleted and audit-logged with the actor; Owner cannot be deleted. Pass (2026-12-19).
+- Fixed: two garbled characters in the setup wizard ("·" and "…"), caused by a PowerShell edit. Source files must be edited with UTF-8-safe tools only.
+
 ## Next step
-Phase 8, step 2 (edit user, reset password, delete with confirmation), or resume Phase 2 when the internet connection is stable: `npm install -D --save-exact electron-builder@26.18.0` with the retry flags.
+Phase 8, step 3 (plans: Free, Starter, Professional, Business, Enterprise, Custom, with price, currency, limits and modules), or resume Phase 2 when the internet connection is stable: `npm install -D --save-exact electron-builder@26.18.0` with the retry flags.
