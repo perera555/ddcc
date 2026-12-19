@@ -18,7 +18,7 @@ child.on('exit', (code) => {
   const line =
     lines.find((l) => l.startsWith('SMOKE_TEST')) ?? `SMOKE_TEST FAIL app exited (code ${code}) without a result`
   console.log(line)
-  for (const l of lines.filter((l) => /^SMOKE_(DB|PRISMA|SETUP|AUTH|USERS|EDITS|PLANS)/.test(l))) console.log(l)
+  for (const l of lines.filter((l) => /^SMOKE_(DB|PRISMA|SETUP|AUTH|USERS|EDITS|PLANS|PAYMENTS)/.test(l))) console.log(l)
   if (code !== 0) console.log(lines.filter((l) => !l.startsWith('SMOKE_')).join('\n'))
   try {
     // Windows may hold files for a moment after PostgreSQL exits, so retry.

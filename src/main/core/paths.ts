@@ -20,12 +20,13 @@ export const paths = {
   root,
   config: join(root, 'config'),
   logs: join(root, 'logs'),
+  paymentEvidence: join(root, 'payment-evidence'),
   postgresData: join(root, 'postgres', 'data'),
   postgresLog: join(root, 'logs', 'postgres.log')
 } as const
 
 export function ensureDataFolders(): void {
-  for (const dir of [paths.root, paths.config, paths.logs, join(root, 'postgres')]) {
+  for (const dir of [paths.root, paths.config, paths.logs, paths.paymentEvidence, join(root, 'postgres')]) {
     mkdirSync(dir, { recursive: true })
   }
 }

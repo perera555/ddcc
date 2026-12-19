@@ -1,0 +1,267 @@
+import { shell } from 'electron'
+import { randomUUID } from 'node:crypto'
+import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { basename, join } from 'node:path'
+import type { ActionResult, EvidenceResult, RecordPaymentResult, RefundPaymentRequest, ReviewPaymentRequest } from '../../shared/ipc'
+import {
+  AMOUNT,
+  EVIDENCE_MAX_BYTES,
+  PAYMENT_METHODS,
+  validatePayment,
+  type EvidenceType,
+  type PaymentRow,
+  type PaymentStatus,
+  type RecordPaymentInput
+} from '../../shared/payments'
+import type { Actor } from '../auth/auth-service'
+import { paths } from '../core/paths'
+import { getPrisma } from '../database/client'
+import { whyNotAllowed } from './user-admin'
+
+/**
+ * Manual payments. Nothing is charged automatically and no payment service is required:
+ * an administrator records a payment, then approves or rejects it.
+ */
+
+const day = (d: Date | null): string | null =>
+  d ? `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}` : null
+
+export async function listPayments(raw: { status: PaymentStatus | 'ALL' }): Promise<PaymentRow[]> {
+  const status = ['PENDING', 'APPROVED', 'REJECTED', 'REFUNDED'].includes(raw?.status) ? (raw.status as PaymentStatus) : undefined
+  const rows = await getPrisma().payment.findMany({
+    where: status ? { status } : {},
+    orderBy: { createdAt: 'desc' },
+    take: 500,
+    include: {
+      user: { select: { fullName: true, username: true } },
+      plan: { select: { name: true } },
+      reviewedBy: { select: { fullName: true } }
+    }
+  })
+  return rows.map((p) => ({
+    id: p.id,
+    userId: p.userId,
+    userName: p.user.fullName,
+    username: p.user.username,
+    planId: p.planId,
+    planName: p.plan?.name ?? null,
+    amount: p.amount.toFixed(2),
+    currency: p.currency,
+    method: p.method,
+    reference: p.reference,
+    notes: p.notes,
+    evidenceType: (p.evidencePath?.split('.').pop() as EvidenceType | undefined) ?? null,
+    status: p.status,
+    periodStart: day(p.periodStart),
+    periodEnd: day(p.periodEnd),
+    reviewedBy: p.reviewedBy?.fullName ?? null,
+    reviewedAt: p.reviewedAt?.toISOString() ?? null,
+    refundAmount: p.refundAmount?.toFixed(2) ?? null,
+    refundedAt: p.refundedAt?.toISOString() ?? null,
+    createdAt: p.createdAt.toISOString()
+  }))
+}
+
+/** Identifies the file type from its first bytes; the file name is not trusted. */
+function sniff(buf: Buffer): EvidenceType | null {
+  if (buf.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) return 'png'
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'jpg'
+  if (buf.subarray(0, 4).toString('latin1') === 'RIFF' && buf.subarray(8, 12).toString('latin1') === 'WEBP') return 'webp'
+  if (buf.subarray(0, 5).toString('latin1') === '%PDF-') return 'pdf'
+  return null
+}
+
+const dateAt = (s: string, endOfDay: boolean): Date =>
+  new Date(`${s}T${endOfDay ? '23:59:59.999' : '00:00:00'}`)
+
+export async function recordPayment(actor: Actor, raw: RecordPaymentInput): Promise<RecordPaymentResult> {
+  const input: RecordPaymentInput = {
+    userId: String(raw?.userId ?? ''),
+    planId: raw?.planId ? String(raw.planId) : null,
+    amount: String(raw?.amount ?? '').trim(),
+    currency: String(raw?.currency ?? '').trim().toUpperCase(),
+    method: PAYMENT_METHODS.includes(raw?.method) ? raw.method : 'OTHER',
+    reference: String(raw?.reference ?? '').trim(),
+    notes: String(raw?.notes ?? '').trim().slice(0, 1000),
+    periodStart: String(raw?.periodStart ?? ''),
+    periodEnd: String(raw?.periodEnd ?? ''),
+    evidence: raw?.evidence ?? null
+  }
+  const fieldErrors = validatePayment(input)
+
+  // Evidence: size and real file type checked here, whatever the UI did.
+  let evidence: { buf: Buffer; type: EvidenceType } | null = null
+  if (input.evidence) {
+    const b64 = String(input.evidence.dataBase64 ?? '')
+    if (b64.length > Math.ceil(EVIDENCE_MAX_BYTES / 3) * 4 + 4) fieldErrors.evidence = 'The file is larger than 10 MB.'
+    else {
+      const buf = Buffer.from(b64, 'base64')
+      const type = sniff(buf)
+      if (!type) fieldErrors.evidence = 'Use a PNG, JPG, WEBP image or a PDF.'
+      else evidence = { buf, type }
+    }
+  }
+  if (Object.keys(fieldErrors).length) return { ok: false, error: 'Please correct the highlighted fields.', fieldErrors }
+
+  const prisma = getPrisma()
+  const user = await prisma.user.findUnique({ where: { id: input.userId } })
+  if (!user) return { ok: false, error: 'User not found.', fieldErrors: { userId: 'User not found.' } }
+  const denied = whyNotAllowed(actor, user)
+  if (denied) return { ok: false, error: denied }
+  if (input.planId && !(await prisma.plan.findUnique({ where: { id: input.planId } }))) {
+    return { ok: false, error: 'Plan not found.' }
+  }
+
+  const id = randomUUID()
+  // The stored name is generated by DDCC, never taken from the uploaded file name.
+  const evidenceName = evidence ? `${id}.${evidence.type}` : null
+  if (evidence && evidenceName) writeFileSync(join(paths.paymentEvidence, evidenceName), evidence.buf)
+  try {
+    await prisma.$transaction([
+      prisma.payment.create({
+        data: {
+          id,
+          userId: user.id,
+          planId: input.planId,
+          amount: input.amount,
+          currency: input.currency,
+          method: input.method,
+          reference: input.reference || null,
+          notes: input.notes || null,
+          evidencePath: evidenceName,
+          periodStart: dateAt(input.periodStart, false),
+          periodEnd: dateAt(input.periodEnd, true)
+        }
+      }),
+      prisma.auditLog.create({
+        data: {
+          actorId: actor.id,
+          action: 'payment.recorded',
+          targetType: 'Payment',
+          targetId: id,
+          details: { userId: user.id, amount: input.amount, currency: input.currency, reference: input.reference }
+        }
+      })
+    ])
+  } catch (err) {
+    if (evidenceName) rmSync(join(paths.paymentEvidence, evidenceName), { force: true })
+    throw err
+  }
+  return { ok: true, id }
+}
+
+async function loadReviewable(actor: Actor, paymentId: unknown) {
+  const payment = await getPrisma().payment.findUnique({ where: { id: String(paymentId ?? '') }, include: { user: true } })
+  if (!payment) return { error: 'Payment not found.' } as { error: string; payment?: never }
+  // Nobody may approve, reject or refund a payment for their own account (or the Owner's).
+  const denied = whyNotAllowed(actor, payment.user)
+  if (denied) return { error: denied } as { error: string; payment?: never }
+  return { payment } as { payment: typeof payment; error?: never }
+}
+
+/**
+ * APPROVE: payment approved, user set to PAID on the payment's plan, access extended to the end
+ * of the paid period (never shortened). REJECT: payment rejected, user unchanged.
+ */
+export async function reviewPayment(actor: Actor, raw: ReviewPaymentRequest): Promise<ActionResult> {
+  if (raw?.decision !== 'APPROVE' && raw?.decision !== 'REJECT') return { ok: false, error: 'Invalid decision.' }
+  const found = await loadReviewable(actor, raw.paymentId)
+  if (found.error !== undefined) return { ok: false, error: found.error }
+  const { payment } = found
+  if (payment.status !== 'PENDING') return { ok: false, error: `This payment is already ${payment.status.toLowerCase()}.` }
+  const note = String(raw.note ?? '').trim().slice(0, 1000)
+  const notes = note ? [payment.notes, `Review: ${note}`].filter(Boolean).join('\n') : payment.notes
+  const prisma = getPrisma()
+  const now = new Date()
+
+  if (raw.decision === 'REJECT') {
+    await prisma.$transaction([
+      prisma.payment.update({ where: { id: payment.id }, data: { status: 'REJECTED', reviewedById: actor.id, reviewedAt: now, notes } }),
+      prisma.auditLog.create({ data: { actorId: actor.id, action: 'payment.rejected', targetType: 'Payment', targetId: payment.id, details: { note } } }),
+      prisma.notification.create({
+        data: { userId: payment.userId, category: 'account', title: 'Payment not approved', message: 'A payment you made was not approved. Contact the administrator.' }
+      })
+    ])
+    return { ok: true }
+  }
+
+  const user = payment.user
+  const currentExpiry = user.accessExpiresAt
+  const newExpiry = payment.periodEnd && (!currentExpiry || payment.periodEnd > currentExpiry) ? payment.periodEnd : currentExpiry
+  await prisma.$transaction([
+    prisma.payment.update({ where: { id: payment.id }, data: { status: 'APPROVED', reviewedById: actor.id, reviewedAt: now, notes } }),
+    prisma.user.update({
+      where: { id: user.id },
+      data: {
+        accessType: 'PAID',
+        ...(payment.planId ? { planId: payment.planId } : {}),
+        accessStartsAt: user.accessStartsAt ?? payment.periodStart ?? now,
+        accessExpiresAt: newExpiry
+      }
+    }),
+    prisma.auditLog.create({
+      data: {
+        actorId: actor.id,
+        action: 'payment.approved',
+        targetType: 'Payment',
+        targetId: payment.id,
+        details: {
+          userId: user.id,
+          accessType: { from: user.accessType, to: 'PAID' },
+          planId: { from: user.planId, to: payment.planId ?? user.planId },
+          expiresAt: { from: currentExpiry, to: newExpiry }
+        }
+      }
+    }),
+    prisma.notification.create({
+      data: {
+        userId: user.id,
+        category: 'account',
+        title: 'Payment approved',
+        message: newExpiry ? `Thank you. Your access is active until ${day(newExpiry)}.` : 'Thank you. Your payment was approved.'
+      }
+    })
+  ])
+  return { ok: true }
+}
+
+/** Records a refund. Access is not changed automatically: the administrator decides that separately. */
+export async function refundPayment(actor: Actor, raw: RefundPaymentRequest): Promise<ActionResult> {
+  const found = await loadReviewable(actor, raw?.paymentId)
+  if (found.error !== undefined) return { ok: false, error: found.error }
+  const { payment } = found
+  if (payment.status !== 'APPROVED') return { ok: false, error: 'Only approved payments can be refunded.' }
+  const amount = String(raw.amount ?? '').trim()
+  if (!AMOUNT.test(amount) || Number(amount) <= 0) return { ok: false, error: 'Enter the refunded amount.' }
+  if (Number(amount) > Number(payment.amount)) return { ok: false, error: 'A refund cannot be more than the payment.' }
+  const note = String(raw.note ?? '').trim().slice(0, 1000)
+  await getPrisma().$transaction([
+    getPrisma().payment.update({
+      where: { id: payment.id },
+      data: {
+        status: 'REFUNDED',
+        refundAmount: amount,
+        refundedAt: new Date(),
+        notes: note ? [payment.notes, `Refund: ${note}`].filter(Boolean).join('\n') : payment.notes
+      }
+    }),
+    getPrisma().auditLog.create({
+      data: { actorId: actor.id, action: 'payment.refunded', targetType: 'Payment', targetId: payment.id, details: { amount, note } }
+    })
+  ])
+  return { ok: true }
+}
+
+export async function openEvidence(raw: { paymentId: string }): Promise<EvidenceResult> {
+  const payment = await getPrisma().payment.findUnique({ where: { id: String(raw?.paymentId ?? '') } })
+  if (!payment?.evidencePath) return { ok: false, error: 'This payment has no evidence file.' }
+  const file = join(paths.paymentEvidence, basename(payment.evidencePath))
+  if (!existsSync(file)) return { ok: false, error: 'The evidence file is missing from this computer.' }
+  const type = file.split('.').pop()
+  if (type === 'pdf') {
+    const err = await shell.openPath(file)
+    return err ? { ok: false, error: err } : { ok: true, kind: 'opened' }
+  }
+  const mime = type === 'png' ? 'image/png' : type === 'webp' ? 'image/webp' : 'image/jpeg'
+  return { ok: true, kind: 'image', dataUrl: `data:${mime};base64,${readFileSync(file).toString('base64')}` }
+}

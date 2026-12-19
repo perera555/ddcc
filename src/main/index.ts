@@ -15,6 +15,7 @@ import {
   whyNotAllowed
 } from './users/user-admin'
 import { assignPlan, deletePlan, listPlans, savePlan } from './users/plans'
+import { listPayments, openEvidence, recordPayment, refundPayment, reviewPayment } from './users/payments'
 
 let mainWindow: BrowserWindow | null = null
 
@@ -486,6 +487,128 @@ async function smokeTestPlans(win: BrowserWindow): Promise<string[]> {
   return failures
 }
 
+/** Payments: record with evidence, validation, approve (PAID + expiry), never shorten, reject, refund, self-approval. */
+async function smokeTestPayments(win: BrowserWindow): Promise<string[]> {
+  const failures: string[] = []
+  const call = (channel: string, req?: unknown): Promise<any> =>
+    win.webContents.executeJavaScript(`window.ddcc.invoke(${JSON.stringify(channel)}, ${JSON.stringify(req ?? null)})`)
+  const expect = (cond: boolean, msg: string): void => {
+    if (!cond) failures.push(msg)
+  }
+  const { getPrisma } = await import('./database/client')
+  const { paths } = await import('./core/paths')
+  const { existsSync } = await import('node:fs')
+  const { localDay, periodEndFor } = await import('../shared/payments')
+  const prisma = getPrisma()
+  const id = async (username: string): Promise<string> =>
+    (await prisma.user.findUniqueOrThrow({ where: { username } })).id
+  // A valid 1×1 PNG.
+  const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='
+  const today = localDay(new Date())
+  const end = periodEndFor(today, 'MONTHLY')
+
+  expect(!(await call('payments:list', { status: 'ALL' })).ok, 'payments:list allowed while signed out')
+  await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+  const pro = await call('plans:save', {
+    name: 'Pro', tier: 'PROFESSIONAL', description: '', price: '5000', currency: 'LKR', billingPeriod: 'MONTHLY',
+    modules: ['projects'], limits: { maxProjects: null, maxStorageMb: null, maxDevices: null, maxBuildsPerMonth: null }, isActive: true
+  })
+  const proId: string = pro.data?.id
+  const expiringId = await id('expiring')
+  const base = {
+    userId: expiringId, planId: proId, amount: '5000', currency: 'LKR', method: 'BANK_TRANSFER',
+    reference: 'BANK-001', notes: '', periodStart: today, periodEnd: end, evidence: { fileName: 'slip.png', dataBase64: png }
+  }
+
+  const bad = async (patch: object, field: string, msg: string): Promise<void> => {
+    const r = await call('payments:record', { ...base, ...patch })
+    expect(r.data?.ok === false && !!r.data.fieldErrors?.[field], msg)
+  }
+  await bad({ amount: '0' }, 'amount', 'zero amount accepted')
+  await bad({ reference: '' }, 'reference', 'bank transfer without reference accepted')
+  await bad({ periodEnd: '2000-01-01' }, 'period', 'period ending before it starts accepted')
+  await bad({ evidence: { fileName: 'slip.png', dataBase64: Buffer.from('not really an image').toString('base64') } }, 'evidence', 'fake evidence file accepted')
+  const toOwner = await call('payments:record', { ...base, userId: await id('owner') })
+  expect(toOwner.data?.ok === false, 'payment recorded for the Owner')
+
+  const rec = await call('payments:record', base)
+  expect(rec.data?.ok === true, `record payment failed: ${JSON.stringify(rec)}`)
+  const pay1: string = rec.data?.id
+  const stored = await prisma.payment.findUniqueOrThrow({ where: { id: pay1 } })
+  expect(stored.status === 'PENDING' && stored.evidencePath === `${pay1}.png`, 'payment not pending or evidence name not generated')
+  expect(existsSync(join(paths.paymentEvidence, `${pay1}.png`)), 'evidence file not saved')
+  const ev = await call('payments:evidence', { paymentId: pay1 })
+  expect(ev.data?.ok === true && ev.data.kind === 'image' && ev.data.dataUrl.startsWith('data:image/png;base64,'), 'evidence not viewable')
+
+  // Before approval the expired user still cannot sign in; approval fixes that.
+  const approve = await call('payments:review', { paymentId: pay1, decision: 'APPROVE', note: 'checked bank statement' })
+  expect(approve.data?.ok === true, `approve failed: ${JSON.stringify(approve)}`)
+  let u = await prisma.user.findUniqueOrThrow({ where: { id: expiringId } })
+  expect(u.accessType === 'PAID' && u.planId === proId, `approval did not set PAID/plan: ${u.accessType}/${u.planId}`)
+  expect(localDay(u.accessExpiresAt!) === end && u.accessExpiresAt!.getHours() === 23, `expiry not extended to ${end}: ${u.accessExpiresAt}`)
+  const twice = await call('payments:review', { paymentId: pay1, decision: 'APPROVE', note: '' })
+  expect(twice.data?.ok === false, 'payment approved twice')
+
+  // A shorter period never cuts existing access.
+  const short = await call('payments:record', { ...base, reference: 'BANK-002', periodEnd: today, evidence: null })
+  await call('payments:review', { paymentId: short.data?.id, decision: 'APPROVE', note: '' })
+  u = await prisma.user.findUniqueOrThrow({ where: { id: expiringId } })
+  expect(localDay(u.accessExpiresAt!) === end, 'a shorter payment shortened access')
+
+  // Reject leaves the user unchanged.
+  const third = await call('payments:record', { ...base, reference: 'BANK-003', evidence: null })
+  const before = await prisma.user.findUniqueOrThrow({ where: { id: expiringId } })
+  await call('payments:review', { paymentId: third.data?.id, decision: 'REJECT', note: 'no money received' })
+  const after = await prisma.user.findUniqueOrThrow({ where: { id: expiringId } })
+  expect((await prisma.payment.findUniqueOrThrow({ where: { id: third.data?.id } })).status === 'REJECTED', 'payment not rejected')
+  expect(before.accessExpiresAt?.getTime() === after.accessExpiresAt?.getTime() && after.accessType === 'PAID', 'reject changed the user')
+
+  // Refunds.
+  const tooMuch = await call('payments:refund', { paymentId: pay1, amount: '6000', note: '' })
+  expect(tooMuch.data?.ok === false, 'refund larger than the payment accepted')
+  const onRejected = await call('payments:refund', { paymentId: third.data?.id, amount: '10', note: '' })
+  expect(onRejected.data?.ok === false, 'refund on a rejected payment accepted')
+  const refund = await call('payments:refund', { paymentId: pay1, amount: '1000', note: 'partial' })
+  const refunded = await prisma.payment.findUniqueOrThrow({ where: { id: pay1 } })
+  expect(refund.data?.ok === true && refunded.status === 'REFUNDED' && refunded.refundAmount?.toFixed(2) === '1000.00', 'refund not recorded')
+
+  // An administrator cannot approve a payment for their own account.
+  const own = await call('payments:record', { ...base, userId: await id('helper1'), reference: 'HELPER-1', evidence: null })
+  await call('auth:logout')
+  await call('auth:login', { mode: 'admin', login: 'helper1', password: 'N3w-Adm1n-Pass!' })
+  const selfApprove = await call('payments:review', { paymentId: own.data?.id, decision: 'APPROVE', note: '' })
+  expect(selfApprove.data?.ok === false && /own account/.test(selfApprove.data.error), 'administrator approved own payment')
+  await call('auth:logout')
+
+  // The once-expired user can sign in now.
+  const signIn = await call('auth:login', { mode: 'user', login: 'expiring', password: 'Us3r-Passw0rd!' })
+  expect(signIn.data?.ok === true, `user could not sign in after payment approval: ${JSON.stringify(signIn)}`)
+  await call('auth:logout')
+
+  const actions = (await prisma.auditLog.findMany({ select: { action: true } })).map((a) => a.action)
+  for (const a of ['payment.recorded', 'payment.approved', 'payment.rejected', 'payment.refunded']) {
+    expect(actions.includes(a), `audit log missing ${a}`)
+  }
+
+  // UI: the Payments tab lists the pending payment.
+  await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+  await win.webContents.reload()
+  let shown = false
+  for (let i = 0; i < 60 && !shown; i++) {
+    await new Promise((r) => setTimeout(r, 250))
+    shown = await win.webContents.executeJavaScript(`(() => {
+      const tab = [...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'Payments');
+      if (tab) tab.click();
+      return !!document.querySelector('[data-testid="payment-row-HELPER-1"]');
+    })()`)
+  }
+  expect(shown, 'Payments tab does not show the pending payment')
+  await call('auth:logout')
+
+  console.log(`SMOKE_PAYMENTS ${failures.length ? 'issues' : 'ok'}`)
+  return failures
+}
+
 /** Database checks for the smoke test. Returns a list of failures (empty = pass). */
 async function smokeTestDatabase(win: BrowserWindow): Promise<string[]> {
   const failures: string[] = []
@@ -537,6 +660,7 @@ async function smokeTestDatabase(win: BrowserWindow): Promise<string[]> {
   if (restarted.state === 'running') failures.push(...(await smokeTestUsers(win)))
   if (restarted.state === 'running') failures.push(...(await smokeTestUserEdits(win)))
   if (restarted.state === 'running') failures.push(...(await smokeTestPlans(win)))
+  if (restarted.state === 'running') failures.push(...(await smokeTestPayments(win)))
 
   const stoppedAgain = await stopDatabase()
   if (stoppedAgain.state !== 'stopped') failures.push('database did not stop after restart')
@@ -625,6 +749,11 @@ function registerHandlers(): void {
   handle('plans:save', (req, ctx) => savePlan(ctx.actor!, req))
   handle('plans:delete', (req, ctx) => deletePlan(ctx.actor!, req))
   handle('users:assignPlan', (req, ctx) => assignPlan(ctx.actor!, req, whyNotAllowed))
+  handle('payments:list', (req) => listPayments(req))
+  handle('payments:record', (req, ctx) => recordPayment(ctx.actor!, req))
+  handle('payments:review', (req, ctx) => reviewPayment(ctx.actor!, req))
+  handle('payments:refund', (req, ctx) => refundPayment(ctx.actor!, req))
+  handle('payments:evidence', (req) => openEvidence(req))
 }
 
 // Stop PostgreSQL cleanly before DDCC exits.

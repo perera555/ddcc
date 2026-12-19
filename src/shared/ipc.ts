@@ -1,5 +1,6 @@
 // Shared IPC contract between the main process (backend) and the UI.
 // Every channel the UI may call is listed here; anything else is rejected.
+import type { PaymentErrors, PaymentRow, PaymentStatus, RecordPaymentInput } from './payments'
 import type { PlanErrors, PlanInput, PlanRow } from './plans'
 import type { AccountInput, FieldErrors, ProfileInput } from './validation'
 
@@ -115,6 +116,23 @@ export interface AssignPlanRequest {
   expiresAt: string | null
 }
 
+export type RecordPaymentResult = { ok: true; id: string } | { ok: false; error: string; fieldErrors?: PaymentErrors }
+
+export interface ReviewPaymentRequest {
+  paymentId: string
+  decision: 'APPROVE' | 'REJECT'
+  note: string
+}
+
+export interface RefundPaymentRequest {
+  paymentId: string
+  amount: string
+  note: string
+}
+
+/** Images come back as a data: URL to show in the app; PDFs are opened in the default viewer. */
+export type EvidenceResult = { ok: true; kind: 'image'; dataUrl: string } | { ok: true; kind: 'opened' } | { ok: false; error: string }
+
 export interface ChangePasswordRequest {
   currentPassword: string
   newPassword: string
@@ -145,6 +163,11 @@ export interface IpcContract {
   'plans:save': { request: PlanInput; response: PlanSaveResult }
   'plans:delete': { request: { id: string }; response: ActionResult }
   'users:assignPlan': { request: AssignPlanRequest; response: ActionResult }
+  'payments:list': { request: { status: PaymentStatus | 'ALL' }; response: PaymentRow[] }
+  'payments:record': { request: RecordPaymentInput; response: RecordPaymentResult }
+  'payments:review': { request: ReviewPaymentRequest; response: ActionResult }
+  'payments:refund': { request: RefundPaymentRequest; response: ActionResult }
+  'payments:evidence': { request: { paymentId: string }; response: EvidenceResult }
 }
 
 /** Channels still allowed while a user must change their password. */
@@ -178,7 +201,12 @@ export const IPC_ACCESS: Readonly<Record<IpcChannel, Access>> = {
   'plans:list': 'admin',
   'plans:save': 'admin',
   'plans:delete': 'admin',
-  'users:assignPlan': 'admin'
+  'users:assignPlan': 'admin',
+  'payments:list': 'admin',
+  'payments:record': 'admin',
+  'payments:review': 'admin',
+  'payments:refund': 'admin',
+  'payments:evidence': 'admin'
 }
 
 export const IPC_CHANNELS = Object.keys(IPC_ACCESS) as IpcChannel[]

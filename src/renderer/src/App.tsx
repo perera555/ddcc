@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import type { AppInfo, CurrentUser, DbStatus, SetupStatus } from '../../shared/ipc'
 import ChangePasswordScreen from './components/ChangePasswordScreen'
 import LoginScreen from './components/LoginScreen'
+import PaymentsPanel from './components/PaymentsPanel'
 import PlansPanel from './components/PlansPanel'
 import SetupWizard from './components/SetupWizard'
 import UsersPanel from './components/UsersPanel'
@@ -13,7 +14,7 @@ export default function App() {
   const [db, setDb] = useState<DbStatus | null>(null)
   const [setup, setSetup] = useState<SetupStatus | null>(null)
   const [user, setUser] = useState<CurrentUser | null>(null)
-  const [tab, setTab] = useState<'users' | 'plans'>('users')
+  const [tab, setTab] = useState<'users' | 'plans' | 'payments'>('users')
 
   useEffect(() => {
     const refresh = (): void => {
@@ -87,17 +88,19 @@ export default function App() {
         {isAdmin ? (
           <main className="flex flex-1 flex-col items-center gap-6 overflow-y-auto p-6">
             <nav className="flex w-full max-w-6xl gap-2 border-b border-slate-700" data-testid="admin-tabs">
-              {(['users', 'plans'] as const).map((t) => (
+              {(['users', 'plans', 'payments'] as const).map((t) => (
                 <button
                   key={t}
                   onClick={() => setTab(t)}
                   className={`-mb-px border-b-2 px-4 py-2 text-sm ${tab === t ? 'border-sky-500 text-white' : 'border-transparent text-slate-400 hover:text-slate-200'}`}
                 >
-                  {t === 'users' ? 'Users' : 'Plans'}
+                  {{ users: 'Users', plans: 'Plans', payments: 'Payments' }[t]}
                 </button>
               ))}
             </nav>
-            {tab === 'users' ? <UsersPanel /> : <PlansPanel />}
+            {tab === 'users' && <UsersPanel />}
+            {tab === 'plans' && <PlansPanel />}
+            {tab === 'payments' && <PaymentsPanel />}
             {status}
           </main>
         ) : (

@@ -7,7 +7,7 @@ _Last updated: 2026-12-19_
 |---|---|
 | 1 – Architecture and foundation | ✅ Complete (2026-12-19) |
 | 2 – Self-contained Windows installation | ⏸ Paused: `electron-builder` download keeps failing on the slow connection (ECONNRESET ×2). Config, icon and licence notices are ready. |
-| 8 – Administrator and FREE/PAID user management | 🟡 Started early (user asked for small pieces first): steps 1–3 done |
+| 8 – Administrator and FREE/PAID user management | 🟡 Started early (user asked for small pieces first): steps 1–4 done |
 | 3–7, 9–17 | ⬜ Not started |
 
 ### Phase 8 steps (small pieces)
@@ -16,7 +16,7 @@ _Last updated: 2026-12-19_
 | 1 | User list + Approve / Activate / Suspend / Disable / SET AS FREE / SET AS PAID with confirmation, backend rules, audit log | ✅ Done – smoke test pass |
 | 2 | Edit user, reset password (forced change at next sign-in), delete with typed confirmation | ✅ Done – smoke test pass |
 | 3 | Plans (Free…Enterprise, Custom): price, currency, limits, modules; assign to users with start/expiry dates | ✅ Done – smoke test pass |
-| 4 | Manual bank-transfer payments: record, evidence, approve/reject, extend expiry | ⬜ |
+| 4 | Manual bank-transfer payments: record, evidence, approve/reject, extend expiry | ✅ Done – smoke test pass |
 | 5 | Free-user module permissions and limits enforced in the backend | ⬜ |
 | 6 | View user activity, payments and devices | ⬜ |
 
@@ -69,6 +69,7 @@ _Last updated: 2026-12-19_
 - Copy button for the temporary password: only clipboard **write** permission is allowed in the app window.
 - Plans (administrator dashboard → Plans tab): create, edit, activate/deactivate; tier (Free, Starter, Professional, Business, Enterprise, Custom), price as an exact decimal (no rounding), 3-letter currency (default LKR), billing period, included modules, limits (projects, storage MB, devices, builds/month; empty = no limit). Nothing is hard-coded. Unique names (case-insensitive). Plans in use or with payments cannot be deleted, only deactivated; inactive plans cannot be newly assigned. All changes audit-logged.
 - Assign plan (user table → Plan): plan, start date and optional expiry date (end of that day, local time). Expired users cannot sign in, and signed-in users are signed out once it passes. FREE/PAID stays a separate administrator decision. The Owner can never be given a plan.
+- Payments (administrator dashboard → Payments tab, opens on pending payments): record a manual payment (bank transfer, cash, cheque, other) for a user with amount (exact decimal), currency, plan, reference (required for bank transfers), paid period and optional evidence (PNG, JPG, WEBP or PDF, max 10 MB). Evidence is checked by its file content, not its name, and saved under a generated name in `%LOCALAPPDATA%\DDCC\payment-evidence` (never the uploaded name). Images open inside DDCC; PDFs open in the default viewer. Approve sets the user to PAID, assigns the plan, and extends expiry to the end of the paid period, never shortening it. Reject changes nothing on the account. Refund (up to the paid amount) is recorded only; access is not changed automatically. Only pending payments can be reviewed; an administrator cannot record or review payments for their own account or for the Owner. Every step is audit-logged and the user is notified. No online payment gateway (none is required).
 - Plan modules and limits are stored but not yet enforced (Phase 8 step 5).
 
 ## How to change the database structure (developer)
@@ -112,8 +113,9 @@ _Last updated: 2026-12-19_
 
   - Edits: edit saved and normalised; duplicate username and invalid email refused; Owner cannot be edited; edit audit-logged; reset gives a temporary password, stores only a hash, old password stops working; reset administrator blocked from user management until the password is changed; wrong current password and reusing the temporary password refused; temporary password stops working after the change; delete refused while the user owns a project (project kept); delete needs the exact username; deleted and audit-logged with the actor; Owner cannot be deleted. Pass (2026-12-19).
   - Plans: list refused when signed out; plan created with exact price, limits, unknown module dropped; invalid price, 3-decimal price, paid plan without billing period, invalid currency, negative limit and duplicate name (different case) all refused; edit keeps an exact price; plan assigned with start/expiry (expiry saved as end of day); expiry before start refused; plan cannot be assigned to the Owner; plan in use cannot be deleted; inactive plan cannot be assigned; unused plan deleted; audit-logged; Plans tab shows the plan; a user whose access expired cannot sign in. Pass (2026-12-19).
+  - Payments: list refused when signed out; zero amount, bank transfer without reference, period ending before it starts and a fake image file all refused; payment for the Owner refused; payment saved as pending with a generated evidence file name; evidence viewable; approval sets PAID, plan and expiry (end of day); cannot approve twice; a shorter payment does not shorten access; reject leaves the account unchanged; refund larger than the payment and refund of a rejected payment refused; refund recorded; administrator cannot approve their own payment; an expired user can sign in again after approval; audit-logged; Payments tab shows the pending payment. Pass (2026-12-19).
 - Seen during testing: the real DDCC (opened by the user) and the test ran at the same time without conflict; the real one moved to port 54330 automatically.
 - Fixed: two garbled characters in the setup wizard ("·" and "…"), caused by a PowerShell edit. Source files must be edited with UTF-8-safe tools only.
 
 ## Next step
-Phase 8, step 4 (manual bank-transfer payments: record, evidence, approve/reject, extend expiry), or resume Phase 2 when the internet connection is stable: `npm install -D --save-exact electron-builder@26.18.0` with the retry flags.
+Phase 8, step 5 (enforce plan modules and limits in the backend for FREE and PAID users), or resume Phase 2 when the internet connection is stable: `npm install -D --save-exact electron-builder@26.18.0` with the retry flags.
