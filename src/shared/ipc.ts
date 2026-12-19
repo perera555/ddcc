@@ -1,5 +1,6 @@
 // Shared IPC contract between the main process (backend) and the UI.
 // Every channel the UI may call is listed here; anything else is rejected.
+import type { PlanErrors, PlanInput, PlanRow } from './plans'
 import type { AccountInput, FieldErrors, ProfileInput } from './validation'
 
 export interface AppInfo {
@@ -66,7 +67,9 @@ export interface UserRow {
   role: UserRole
   accessType: 'FREE' | 'PAID'
   status: AccountStatus
+  planId: string | null
   planName: string | null
+  accessStartsAt: string | null
   createdAt: string
   lastLoginAt: string | null
   accessExpiresAt: string | null
@@ -101,6 +104,17 @@ export type FormResult = { ok: true } | { ok: false; error: string; fieldErrors?
 /** The temporary password is shown once to the administrator and never stored in plain text. */
 export type ResetPasswordResult = { ok: true; temporaryPassword: string } | { ok: false; error: string }
 
+export type PlanSaveResult = { ok: true; id: string } | { ok: false; error: string; fieldErrors?: PlanErrors }
+
+export interface AssignPlanRequest {
+  userId: string
+  /** null = no plan. */
+  planId: string | null
+  /** ISO dates (yyyy-mm-dd) or null. */
+  startsAt: string | null
+  expiresAt: string | null
+}
+
 export interface ChangePasswordRequest {
   currentPassword: string
   newPassword: string
@@ -127,6 +141,10 @@ export interface IpcContract {
   'users:resetPassword': { request: { userId: string }; response: ResetPasswordResult }
   'users:delete': { request: DeleteUserRequest; response: ActionResult }
   'auth:changePassword': { request: ChangePasswordRequest; response: FormResult }
+  'plans:list': { request: void; response: PlanRow[] }
+  'plans:save': { request: PlanInput; response: PlanSaveResult }
+  'plans:delete': { request: { id: string }; response: ActionResult }
+  'users:assignPlan': { request: AssignPlanRequest; response: ActionResult }
 }
 
 /** Channels still allowed while a user must change their password. */
@@ -156,7 +174,11 @@ export const IPC_ACCESS: Readonly<Record<IpcChannel, Access>> = {
   'users:update': 'admin',
   'users:resetPassword': 'admin',
   'users:delete': 'admin',
-  'auth:changePassword': 'signedIn'
+  'auth:changePassword': 'signedIn',
+  'plans:list': 'admin',
+  'plans:save': 'admin',
+  'plans:delete': 'admin',
+  'users:assignPlan': 'admin'
 }
 
 export const IPC_CHANNELS = Object.keys(IPC_ACCESS) as IpcChannel[]

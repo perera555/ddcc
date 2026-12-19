@@ -7,7 +7,7 @@ _Last updated: 2026-12-19_
 |---|---|
 | 1 – Architecture and foundation | ✅ Complete (2026-12-19) |
 | 2 – Self-contained Windows installation | ⏸ Paused: `electron-builder` download keeps failing on the slow connection (ECONNRESET ×2). Config, icon and licence notices are ready. |
-| 8 – Administrator and FREE/PAID user management | 🟡 Started early (user asked for small pieces first): steps 1–2 done |
+| 8 – Administrator and FREE/PAID user management | 🟡 Started early (user asked for small pieces first): steps 1–3 done |
 | 3–7, 9–17 | ⬜ Not started |
 
 ### Phase 8 steps (small pieces)
@@ -15,7 +15,7 @@ _Last updated: 2026-12-19_
 |---|---|---|
 | 1 | User list + Approve / Activate / Suspend / Disable / SET AS FREE / SET AS PAID with confirmation, backend rules, audit log | ✅ Done – smoke test pass |
 | 2 | Edit user, reset password (forced change at next sign-in), delete with typed confirmation | ✅ Done – smoke test pass |
-| 3 | Plans (Free…Enterprise, Custom): price, currency, limits, modules | ⬜ |
+| 3 | Plans (Free…Enterprise, Custom): price, currency, limits, modules; assign to users with start/expiry dates | ✅ Done – smoke test pass |
 | 4 | Manual bank-transfer payments: record, evidence, approve/reject, extend expiry | ⬜ |
 | 5 | Free-user module permissions and limits enforced in the backend | ⬜ |
 | 6 | View user activity, payments and devices | ⬜ |
@@ -67,6 +67,9 @@ _Last updated: 2026-12-19_
 - Reset password: DDCC generates a 12-character temporary password (shown once to the administrator, only the hash is stored), signs the user out everywhere, and sets "must change password". Until they change it, the backend refuses every request except sign-out, `auth:me` and `auth:changePassword`. Old and temporary passwords stop working after the change.
 - Delete account: typed-username confirmation; refused for the Owner, yourself, and any account that owns projects or has payment records (disable instead); audit-logged with the deleted username.
 - Copy button for the temporary password: only clipboard **write** permission is allowed in the app window.
+- Plans (administrator dashboard → Plans tab): create, edit, activate/deactivate; tier (Free, Starter, Professional, Business, Enterprise, Custom), price as an exact decimal (no rounding), 3-letter currency (default LKR), billing period, included modules, limits (projects, storage MB, devices, builds/month; empty = no limit). Nothing is hard-coded. Unique names (case-insensitive). Plans in use or with payments cannot be deleted, only deactivated; inactive plans cannot be newly assigned. All changes audit-logged.
+- Assign plan (user table → Plan): plan, start date and optional expiry date (end of that day, local time). Expired users cannot sign in, and signed-in users are signed out once it passes. FREE/PAID stays a separate administrator decision. The Owner can never be given a plan.
+- Plan modules and limits are stored but not yet enforced (Phase 8 step 5).
 
 ## How to change the database structure (developer)
 1. Edit `prisma/schema.prisma`.
@@ -108,7 +111,9 @@ _Last updated: 2026-12-19_
   - Users: user list refused when signed out and for normal users; no password hashes in the list; Owner cannot be disabled or set to PAID; approve, set PAID, set FREE work and are audit-logged; invalid values refused; Owner can suspend an administrator; a non-Owner administrator cannot change another administrator or themselves but can manage users; a normal user cannot change their own access; the table appears in the UI. Pass (2026-12-19).
 
   - Edits: edit saved and normalised; duplicate username and invalid email refused; Owner cannot be edited; edit audit-logged; reset gives a temporary password, stores only a hash, old password stops working; reset administrator blocked from user management until the password is changed; wrong current password and reusing the temporary password refused; temporary password stops working after the change; delete refused while the user owns a project (project kept); delete needs the exact username; deleted and audit-logged with the actor; Owner cannot be deleted. Pass (2026-12-19).
+  - Plans: list refused when signed out; plan created with exact price, limits, unknown module dropped; invalid price, 3-decimal price, paid plan without billing period, invalid currency, negative limit and duplicate name (different case) all refused; edit keeps an exact price; plan assigned with start/expiry (expiry saved as end of day); expiry before start refused; plan cannot be assigned to the Owner; plan in use cannot be deleted; inactive plan cannot be assigned; unused plan deleted; audit-logged; Plans tab shows the plan; a user whose access expired cannot sign in. Pass (2026-12-19).
+- Seen during testing: the real DDCC (opened by the user) and the test ran at the same time without conflict; the real one moved to port 54330 automatically.
 - Fixed: two garbled characters in the setup wizard ("·" and "…"), caused by a PowerShell edit. Source files must be edited with UTF-8-safe tools only.
 
 ## Next step
-Phase 8, step 3 (plans: Free, Starter, Professional, Business, Enterprise, Custom, with price, currency, limits and modules), or resume Phase 2 when the internet connection is stable: `npm install -D --save-exact electron-builder@26.18.0` with the retry flags.
+Phase 8, step 4 (manual bank-transfer payments: record, evidence, approve/reject, extend expiry), or resume Phase 2 when the internet connection is stable: `npm install -D --save-exact electron-builder@26.18.0` with the retry flags.

@@ -25,7 +25,7 @@ import { getPrisma } from '../database/client'
 
 type Target = { id: string; role: 'OWNER' | 'ADMIN' | 'USER' }
 
-function whyNotAllowed(actor: Actor, target: Target): string | null {
+export function whyNotAllowed(actor: Actor, target: Target): string | null {
   if (target.role === 'OWNER') return 'The Owner account cannot be changed here.'
   if (target.id === actor.id) return 'You cannot change your own account.'
   if (target.role === 'ADMIN' && actor.role !== 'OWNER') return 'Only the Owner can change administrator accounts.'
@@ -45,7 +45,9 @@ export async function listUsers(actor: Actor): Promise<UserRow[]> {
     role: u.role,
     accessType: u.accessType,
     status: u.status,
+    planId: u.planId,
     planName: u.plan?.name ?? null,
+    accessStartsAt: u.accessStartsAt?.toISOString() ?? null,
     createdAt: u.createdAt.toISOString(),
     lastLoginAt: u.lastLoginAt?.toISOString() ?? null,
     accessExpiresAt: u.accessExpiresAt?.toISOString() ?? null,

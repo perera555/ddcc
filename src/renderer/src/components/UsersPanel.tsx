@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState, type FormEvent, type ReactNode } from 'react'
 import type { AccountStatus, UserRow } from '../../../shared/ipc'
+import type { PlanRow } from '../../../shared/plans'
 import { validateProfile, type FieldErrors } from '../../../shared/validation'
 import { callBackend } from '../lib/backend'
 import Field from './Field'
@@ -29,6 +30,7 @@ export default function UsersPanel() {
   const [editing, setEditing] = useState<UserRow | null>(null)
   const [deleting, setDeleting] = useState<UserRow | null>(null)
   const [tempPassword, setTempPassword] = useState<{ user: UserRow; password: string } | null>(null)
+  const [assigning, setAssigning] = useState<UserRow | null>(null)
 
   const load = useCallback(async () => {
     const res = await callBackend('users:list')
@@ -120,6 +122,7 @@ export default function UsersPanel() {
               <th className="px-3 py-2">Role</th>
               <th className="px-3 py-2">Status</th>
               <th className="px-3 py-2">Access</th>
+              <th className="px-3 py-2">Plan</th>
               <th className="px-3 py-2">Registered</th>
               <th className="px-3 py-2">Last login</th>
               <th className="px-3 py-2 text-right">Actions</th>
@@ -139,6 +142,14 @@ export default function UsersPanel() {
                   <span className={`rounded-full px-2 py-0.5 text-xs ${STATUS_STYLE[u.status]}`}>{u.status}</span>
                 </td>
                 <td className="px-3 py-2">{u.role === 'OWNER' ? 'Free (owner)' : u.accessType}</td>
+                <td className="px-3 py-2">
+                  {u.planName ?? '—'}
+                  {u.accessExpiresAt && (
+                    <div className={`text-xs ${new Date(u.accessExpiresAt) < new Date() ? 'text-red-400' : 'text-slate-400'}`}>
+                      until {fmtDate(u.accessExpiresAt)}
+                    </div>
+                  )}
+                </td>
                 <td className="px-3 py-2">{fmtDate(u.createdAt)}</td>
                 <td className="px-3 py-2">{fmtDate(u.lastLoginAt)}</td>
                 <td className="px-3 py-2">
@@ -168,6 +179,7 @@ export default function UsersPanel() {
                           SET AS FREE
                         </ActionButton>
                       )}
+                      <ActionButton onClick={() => setAssigning(u)}>Plan</ActionButton>
                       <ActionButton onClick={() => setEditing(u)}>Edit</ActionButton>
                       <ActionButton onClick={() => setPending({ kind: 'reset', user: u })}>Reset password</ActionButton>
                       <ActionButton onClick={() => setDeleting(u)} danger>
@@ -182,7 +194,7 @@ export default function UsersPanel() {
             ))}
             {users && shown.length === 0 && (
               <tr>
-                <td colSpan={7} className="px-3 py-6 text-center text-slate-400">
+                <td colSpan={8} className="px-3 py-6 text-center text-slate-400">
                   No users match.
                 </td>
               </tr>
@@ -223,6 +235,17 @@ export default function UsersPanel() {
           onClose={() => setEditing(null)}
           onSaved={() => {
             setEditing(null)
+            void load()
+          }}
+        />
+      )}
+
+      {assigning && (
+        <AssignPlanDialog
+          user={assigning}
+          onClose={() => setAssigning(null)}
+          onSaved={() => {
+            setAssigning(null)
             void load()
           }}
         />
@@ -319,6 +342,86 @@ function EditDialog(props: { user: UserRow; onClose: () => void; onSaved: () => 
       </form>
     </Modal>
   )
+}
+
+function AssignPlanDialog(props: { user: UserRow; onClose: () => void; onSaved: () => void }) {
+  const [plans, setPlans] = useState<PlanRow[]>([])
+  const [planId, setPlanId] = useState(props.user.planId ?? '')
+  const [startsAt, setStartsAt] = useState(props.user.accessStartsAt ? isoDay(props.user.accessStartsAt) : '')
+  const [expiresAt, setExpiresAt] = useState(props.user.accessExpiresAt ? isoDay(props.user.accessExpiresAt) : '')
+  const [error, setError] = useState<string | null>(null)
+  const [busy, setBusy] = useState(false)
+
+  useEffect(() => {
+    void callBackend('plans:list').then((res) => res.ok && setPlans(res.data))
+  }, [])
+
+  async function save(): Promise<void> {
+    setBusy(true)
+    setError(null)
+    const res = await callBackend('users:assignPlan', {
+      userId: props.user.id,
+      planId: planId || null,
+      startsAt: startsAt || null,
+      expiresAt: expiresAt || null
+    })
+    setBusy(false)
+    if (!res.ok) return setError(res.error)
+    if (!res.data.ok) return setError(res.data.error)
+    props.onSaved()
+  }
+
+  const input = 'w-full rounded-md border border-slate-600 bg-slate-900 px-3 py-2 text-sm'
+  const chosen = plans.find((p) => p.id === planId)
+  return (
+    <Modal testId="assign-plan">
+      <h3 className="mb-4 text-lg font-semibold">Plan for {props.user.fullName}</h3>
+      <label className="mb-1 block text-sm text-slate-300">Plan</label>
+      <select className={`${input} mb-3`} value={planId} onChange={(e) => setPlanId(e.target.value)}>
+        <option value="">No plan</option>
+        {plans
+          .filter((p) => p.isActive || p.id === props.user.planId)
+          .map((p) => (
+            <option key={p.id} value={p.id}>
+              {p.name} — {Number(p.price) === 0 ? 'free' : `${p.currency} ${p.price}`}
+            </option>
+          ))}
+      </select>
+      <div className="mb-3 grid grid-cols-2 gap-3">
+        <div>
+          <label className="mb-1 block text-sm text-slate-300">Start date</label>
+          <input type="date" className={input} value={startsAt} onChange={(e) => setStartsAt(e.target.value)} />
+        </div>
+        <div>
+          <label className="mb-1 block text-sm text-slate-300">Expiry date (optional)</label>
+          <input type="date" className={input} value={expiresAt} onChange={(e) => setExpiresAt(e.target.value)} />
+        </div>
+      </div>
+      <p className="mb-4 text-xs text-slate-400">
+        After the expiry date the user cannot sign in until you extend it. FREE / PAID access is set separately
+        {chosen && Number(chosen.price) > 0 && props.user.accessType === 'FREE' ? ': this user is currently FREE.' : '.'}
+      </p>
+      {error && (
+        <p className="mb-3 text-sm text-red-400" role="alert">
+          {error}
+        </p>
+      )}
+      <div className="flex justify-end gap-3">
+        <button className="btn-secondary" onClick={props.onClose} disabled={busy}>
+          Cancel
+        </button>
+        <button className="btn-primary" onClick={() => void save()} disabled={busy}>
+          {busy ? 'Saving…' : 'Save'}
+        </button>
+      </div>
+    </Modal>
+  )
+}
+
+/** Local yyyy-mm-dd for a stored timestamp. */
+function isoDay(iso: string): string {
+  const d = new Date(iso)
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
 }
 
 function DeleteDialog(props: { user: UserRow; onClose: () => void; onDeleted: () => void }) {

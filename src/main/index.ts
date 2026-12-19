@@ -11,8 +11,10 @@ import {
   resetPassword,
   setUserAccess,
   setUserStatus,
-  updateUser
+  updateUser,
+  whyNotAllowed
 } from './users/user-admin'
+import { assignPlan, deletePlan, listPlans, savePlan } from './users/plans'
 
 let mainWindow: BrowserWindow | null = null
 
@@ -385,6 +387,105 @@ async function smokeTestUserEdits(win: BrowserWindow): Promise<string[]> {
   return failures
 }
 
+/** Plans: create, validate, edit, assign with dates, expiry enforcement, delete/deactivate rules, UI. */
+async function smokeTestPlans(win: BrowserWindow): Promise<string[]> {
+  const failures: string[] = []
+  const call = (channel: string, req?: unknown): Promise<any> =>
+    win.webContents.executeJavaScript(`window.ddcc.invoke(${JSON.stringify(channel)}, ${JSON.stringify(req ?? null)})`)
+  const expect = (cond: boolean, msg: string): void => {
+    if (!cond) failures.push(msg)
+  }
+  const { getPrisma } = await import('./database/client')
+  const { hashPassword } = await import('./auth/password')
+  const prisma = getPrisma()
+  const id = async (username: string): Promise<string> =>
+    (await prisma.user.findUniqueOrThrow({ where: { username } })).id
+  const noLimits = { maxProjects: null, maxStorageMb: null, maxDevices: null, maxBuildsPerMonth: null }
+  const base = { tier: 'STARTER', description: '', currency: 'LKR', billingPeriod: 'MONTHLY', modules: ['projects'], limits: noLimits, isActive: true }
+
+  expect(!(await call('plans:list')).ok, 'plans:list allowed while signed out')
+  await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+
+  const starter = await call('plans:save', {
+    ...base, name: 'Starter', price: '2500', modules: ['projects', 'builds', 'not-a-module'], limits: { ...noLimits, maxProjects: 3 }
+  })
+  expect(starter.data?.ok === true, `create plan failed: ${JSON.stringify(starter)}`)
+  const free = await call('plans:save', { ...base, name: 'Free', tier: 'FREE', price: '0', billingPeriod: 'NONE' })
+  expect(free.data?.ok === true, 'create free plan failed')
+  const starterId: string = starter.data?.id
+  const saved = await prisma.plan.findUniqueOrThrow({ where: { id: starterId } })
+  expect(saved.price.toFixed(2) === '2500.00' && saved.maxProjects === 3, 'plan price/limits not saved')
+  expect(saved.modules.join() === 'projects,builds', `unknown module not dropped: ${saved.modules.join()}`)
+
+  const bad = async (patch: object, field: string, msg: string): Promise<void> => {
+    const r = await call('plans:save', { ...base, name: 'Bad plan', price: '100', ...patch })
+    expect(r.data?.ok === false && !!r.data.fieldErrors?.[field], msg)
+  }
+  await bad({ price: 'abc' }, 'price', 'non-numeric price accepted')
+  await bad({ price: '10.555' }, 'price', 'price with 3 decimals accepted')
+  await bad({ billingPeriod: 'NONE' }, 'billingPeriod', 'paid plan without billing period accepted')
+  await bad({ currency: 'rupees' }, 'currency', 'invalid currency accepted')
+  await bad({ limits: { ...noLimits, maxDevices: -1 } }, 'limits', 'negative limit accepted')
+  await bad({ name: 'starter' }, 'name', 'duplicate plan name (different case) accepted')
+
+  const edit = await call('plans:save', { ...base, id: starterId, name: 'Starter', price: '3000.50' })
+  expect(edit.data?.ok === true, 'edit plan failed')
+  const list = await call('plans:list')
+  expect(list.data?.find((p: any) => p.id === starterId)?.price === '3000.50', 'edited price not listed exactly')
+
+  // Assign with dates.
+  const personId = await id('person')
+  const assign = await call('users:assignPlan', { userId: personId, planId: starterId, startsAt: '2026-01-01', expiresAt: '2027-01-31' })
+  expect(assign.data?.ok === true, `assign plan failed: ${JSON.stringify(assign)}`)
+  const person = await prisma.user.findUniqueOrThrow({ where: { id: personId } })
+  expect(person.planId === starterId && person.accessExpiresAt?.getDate() === 31 && person.accessExpiresAt.getHours() === 23,
+    `plan/expiry not saved as end of day: ${person.accessExpiresAt?.toString()}`)
+  const backwards = await call('users:assignPlan', { userId: personId, planId: starterId, startsAt: '2027-01-01', expiresAt: '2026-01-01' })
+  expect(backwards.data?.ok === false, 'expiry before start accepted')
+  const toOwner = await call('users:assignPlan', { userId: await id('owner'), planId: starterId, startsAt: null, expiresAt: null })
+  expect(toOwner.data?.ok === false, 'plan assigned to the Owner')
+
+  // Plans in use cannot be deleted; inactive plans cannot be newly assigned.
+  const delUsed = await call('plans:delete', { id: starterId })
+  expect(delUsed.data?.ok === false && /Deactivate/.test(delUsed.data.error), 'plan in use was deleted')
+  await call('plans:save', { ...base, id: starterId, name: 'Starter', price: '3000.50', isActive: false })
+  const inactive = await call('users:assignPlan', { userId: await id('helper2'), planId: starterId, startsAt: null, expiresAt: null })
+  expect(inactive.data?.ok === false && /not active/.test(inactive.data.error), 'inactive plan assigned')
+  const delFree = await call('plans:delete', { id: free.data?.id })
+  expect(delFree.data?.ok === true && (await prisma.plan.count({ where: { name: 'Free' } })) === 0, 'unused plan not deleted')
+
+  // Expired access blocks sign-in.
+  await prisma.user.create({
+    data: { fullName: 'Expiring User', email: 'exp@example.com', username: 'expiring', passwordHash: await hashPassword('Us3r-Passw0rd!'), status: 'ACTIVE' }
+  })
+  const y = new Date(Date.now() - 86_400_000)
+  const yesterday = `${y.getFullYear()}-${String(y.getMonth() + 1).padStart(2, '0')}-${String(y.getDate()).padStart(2, '0')}`
+  await call('users:assignPlan', { userId: await id('expiring'), planId: null, startsAt: null, expiresAt: yesterday })
+
+  const actions = (await prisma.auditLog.findMany({ select: { action: true } })).map((a) => a.action)
+  for (const a of ['plan.created', 'plan.updated', 'plan.deleted', 'user.planAssigned']) expect(actions.includes(a), `audit log missing ${a}`)
+
+  // UI: Plans tab lists the plan.
+  await win.webContents.reload()
+  let shown = false
+  for (let i = 0; i < 60 && !shown; i++) {
+    await new Promise((r) => setTimeout(r, 250))
+    shown = await win.webContents.executeJavaScript(`(() => {
+      const tab = [...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'Plans');
+      if (tab) tab.click();
+      return !!document.querySelector('[data-testid="plan-row-Starter"]');
+    })()`)
+  }
+  expect(shown, 'Plans tab does not show the plan')
+  await call('auth:logout')
+
+  const expired = await call('auth:login', { mode: 'user', login: 'expiring', password: 'Us3r-Passw0rd!' })
+  expect(expired.data?.ok === false && /expired/.test(expired.data.error), `expired user signed in: ${JSON.stringify(expired)}`)
+
+  console.log(`SMOKE_PLANS ${failures.length ? 'issues' : 'ok'}`)
+  return failures
+}
+
 /** Database checks for the smoke test. Returns a list of failures (empty = pass). */
 async function smokeTestDatabase(win: BrowserWindow): Promise<string[]> {
   const failures: string[] = []
@@ -435,6 +536,7 @@ async function smokeTestDatabase(win: BrowserWindow): Promise<string[]> {
   if (restarted.state === 'running') failures.push(...(await smokeTestAuth(win)))
   if (restarted.state === 'running') failures.push(...(await smokeTestUsers(win)))
   if (restarted.state === 'running') failures.push(...(await smokeTestUserEdits(win)))
+  if (restarted.state === 'running') failures.push(...(await smokeTestPlans(win)))
 
   const stoppedAgain = await stopDatabase()
   if (stoppedAgain.state !== 'stopped') failures.push('database did not stop after restart')
@@ -519,6 +621,10 @@ function registerHandlers(): void {
   handle('users:resetPassword', (req, ctx) => resetPassword(ctx.actor!, req))
   handle('users:delete', (req, ctx) => deleteUser(ctx.actor!, req))
   handle('auth:changePassword', (req, ctx) => changePassword(ctx.actor!, req))
+  handle('plans:list', () => listPlans())
+  handle('plans:save', (req, ctx) => savePlan(ctx.actor!, req))
+  handle('plans:delete', (req, ctx) => deletePlan(ctx.actor!, req))
+  handle('users:assignPlan', (req, ctx) => assignPlan(ctx.actor!, req, whyNotAllowed))
 }
 
 // Stop PostgreSQL cleanly before DDCC exits.
