@@ -57,5 +57,9 @@ export const ACTION_LABELS: Record<string, string> = {
   'payment.recorded': 'Payment recorded',
   'payment.approved': 'Payment approved',
   'payment.rejected': 'Payment rejected',
-  'payment.refunded': 'Payment refunded'
+  'payment.refunded': 'Payment refunded',
+  'plan.created': 'Plan created',
+  'plan.updated': 'Plan changed',
+  'plan.deleted': 'Plan deleted',
+  'access.freePolicyUpdated': 'FREE access changed'
 }

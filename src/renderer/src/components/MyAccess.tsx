@@ -15,7 +15,7 @@ export default function MyAccess() {
   if (error) return <p className="text-sm text-red-400">{error}</p>
   if (!ent) return null
   return (
-    <div className="w-full max-w-xl rounded-lg border border-slate-700 bg-slate-800/60 p-4" data-testid="my-access">
+    <div className="w-full rounded-lg border border-slate-700 bg-slate-800/60 p-4" data-testid="my-access">
       <h2 className="mb-2 font-semibold">What you can use{ent.source === 'plan' && ent.planName ? ` (${ent.planName})` : ''}</h2>
       {ent.modules.length === 0 ? (
         <p className="mb-2 text-sm text-slate-400">No modules yet. Ask an administrator for access.</p>

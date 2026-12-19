@@ -22,11 +22,11 @@ const STATUS_STYLE: Record<AccountStatus, string> = {
 
 const fmtDate = (iso: string | null): string => (iso ? new Date(iso).toLocaleDateString() : '—')
 
-export default function UsersPanel() {
+export default function UsersPanel(props: { initialFilter?: AccountStatus; initialSearch?: string }) {
   const [users, setUsers] = useState<UserRow[] | null>(null)
   const [error, setError] = useState<string | null>(null)
-  const [filter, setFilter] = useState<Filter>('ALL')
-  const [search, setSearch] = useState('')
+  const [filter, setFilter] = useState<Filter>(props.initialFilter ?? 'ALL')
+  const [search, setSearch] = useState(props.initialSearch ?? '')
   const [pending, setPending] = useState<PendingAction | null>(null)
   const [busy, setBusy] = useState(false)
   const [editing, setEditing] = useState<UserRow | null>(null)

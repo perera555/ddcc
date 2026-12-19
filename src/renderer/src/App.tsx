@@ -1,8 +1,10 @@
 import { useEffect, useState } from 'react'
-import type { AppInfo, CurrentUser, DbStatus, SetupStatus } from '../../shared/ipc'
+import type { AccountStatus, AppInfo, CurrentUser, DbStatus, SetupStatus } from '../../shared/ipc'
+import type { AdminTab, IssueFix } from '../../shared/overview'
+import AdminOverview from './components/AdminOverview'
 import ChangePasswordScreen from './components/ChangePasswordScreen'
 import LoginScreen from './components/LoginScreen'
-import MyAccess from './components/MyAccess'
+import UserOverview from './components/UserOverview'
 import PaymentsPanel from './components/PaymentsPanel'
 import PlansPanel from './components/PlansPanel'
 import SetupWizard from './components/SetupWizard'
@@ -15,7 +17,14 @@ export default function App() {
   const [db, setDb] = useState<DbStatus | null>(null)
   const [setup, setSetup] = useState<SetupStatus | null>(null)
   const [user, setUser] = useState<CurrentUser | null>(null)
-  const [tab, setTab] = useState<'users' | 'plans' | 'payments'>('users')
+  const [tab, setTab] = useState<AdminTab>('overview')
+  /** Set by an overview "Fix" button: which users to show when the Users tab opens. */
+  const [usersView, setUsersView] = useState<{ filter?: AccountStatus; search?: string; n: number }>({ n: 0 })
+
+  function openFrom(fix: Extract<IssueFix, { kind: 'open' }>): void {
+    if (fix.tab === 'users') setUsersView((v) => ({ filter: fix.filter, search: fix.search, n: v.n + 1 }))
+    setTab(fix.tab)
+  }
 
   useEffect(() => {
     const refresh = (): void => {
@@ -89,28 +98,28 @@ export default function App() {
         {isAdmin ? (
           <main className="flex flex-1 flex-col items-center gap-6 overflow-y-auto p-6">
             <nav className="flex w-full max-w-6xl gap-2 border-b border-slate-700" data-testid="admin-tabs">
-              {(['users', 'plans', 'payments'] as const).map((t) => (
+              {(['overview', 'users', 'plans', 'payments'] as const).map((t) => (
                 <button
                   key={t}
-                  onClick={() => setTab(t)}
+                  onClick={() => {
+                    if (t === 'users') setUsersView((v) => ({ n: v.n + 1 }))
+                    setTab(t)
+                  }}
                   className={`-mb-px border-b-2 px-4 py-2 text-sm ${tab === t ? 'border-sky-500 text-white' : 'border-transparent text-slate-400 hover:text-slate-200'}`}
                 >
-                  {{ users: 'Users', plans: 'Plans', payments: 'Payments' }[t]}
+                  {{ overview: 'Overview', users: 'Users', plans: 'Plans', payments: 'Payments' }[t]}
                 </button>
               ))}
             </nav>
-            {tab === 'users' && <UsersPanel />}
+            {tab === 'overview' && <AdminOverview onOpen={openFrom} />}
+            {tab === 'users' && <UsersPanel key={usersView.n} initialFilter={usersView.filter} initialSearch={usersView.search} />}
             {tab === 'plans' && <PlansPanel />}
             {tab === 'payments' && <PaymentsPanel />}
             {status}
           </main>
         ) : (
-          <main className="flex flex-1 flex-col items-center justify-center gap-4 p-6">
-            <h1 className="text-2xl font-semibold">My dashboard</h1>
-            <p className="text-sm text-slate-400">
-              Access: <strong>{user.accessType}</strong>
-            </p>
-            <MyAccess />
+          <main className="flex flex-1 flex-col items-center gap-6 overflow-y-auto p-6">
+            <UserOverview />
             {status}
           </main>
         )}

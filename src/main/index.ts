@@ -18,6 +18,7 @@ import { assignPlan, deletePlan, listPlans, savePlan } from './users/plans'
 import { listPayments, openEvidence, recordPayment, refundPayment, reviewPayment } from './users/payments'
 import { getEntitlements, getFreePolicy, myProjects, saveFreePolicy, setPermissions } from './users/entitlements'
 import { getUserDetail } from './users/user-detail'
+import { adminOverview, markNotificationsRead, userOverview } from './users/overview'
 
 let mainWindow: BrowserWindow | null = null
 
@@ -301,9 +302,13 @@ async function smokeTestUsers(win: BrowserWindow): Promise<string[]> {
   await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
   await win.webContents.reload()
   let rowShown = false
-  for (let i = 0; i < 60 && !rowShown; i++) {
+  for (let i = 0; i < 120 && !rowShown; i++) {
     await new Promise((r) => setTimeout(r, 250))
-    rowShown = await win.webContents.executeJavaScript('!!document.querySelector("[data-testid=user-row-second]")')
+    rowShown = await win.webContents.executeJavaScript(`(() => {
+      const tab = [...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'Users');
+      if (tab && !document.querySelector('[data-testid=users-panel]')) tab.click();
+      return !!document.querySelector('[data-testid=user-row-second]');
+    })()`)
   }
   expect(rowShown, 'user management table not shown to the owner')
   await call('auth:logout')
@@ -833,6 +838,130 @@ async function smokeTestUserDetail(win: BrowserWindow): Promise<string[]> {
   return failures
 }
 
+/** Smoke test only: saves a picture of the window when DDCC_SCREENSHOT_DIR is set, to check layout by eye. */
+async function screenshot(win: BrowserWindow, name: string): Promise<void> {
+  const dir = process.env['DDCC_SCREENSHOT_DIR']
+  if (!dir) return
+  const { writeFileSync } = await import('node:fs')
+  await new Promise((r) => setTimeout(r, 500))
+  // Capturing can hang while the window is covered or minimised: give up after 5 s, never block the test.
+  const image = await Promise.race([
+    win.webContents.capturePage().catch(() => null),
+    new Promise<null>((r) => setTimeout(() => r(null), 5000))
+  ])
+  if (image) writeFileSync(join(dir, `${name}.png`), image.toPNG())
+  else console.log(`[smoke] screenshot ${name} skipped (window could not be captured)`)
+}
+
+/** Overview pages: admin numbers, coverage, problems with fixes, data coverage; the user's own dashboard. */
+async function smokeTestOverview(win: BrowserWindow): Promise<string[]> {
+  const failures: string[] = []
+  const call = (channel: string, req?: unknown): Promise<any> =>
+    win.webContents.executeJavaScript(`window.ddcc.invoke(${JSON.stringify(channel)}, ${JSON.stringify(req ?? null)})`)
+  const expect = (cond: boolean, msg: string): void => {
+    if (!cond) failures.push(msg)
+  }
+  const { getPrisma } = await import('./database/client')
+  const { paths } = await import('./core/paths')
+  const { renameSync } = await import('node:fs')
+  const prisma = getPrisma()
+  const asOwner = (): Promise<any> => call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+  const issueIds = (o: any): string[] => (o?.issues ?? []).map((i: any) => i.id)
+  const waitFor = async (script: string): Promise<boolean> => {
+    for (let i = 0; i < 60; i++) {
+      await new Promise((r) => setTimeout(r, 250))
+      if (await win.webContents.executeJavaScript(script)) return true
+    }
+    return false
+  }
+
+  expect(!(await call('overview:admin')).ok && !(await call('me:overview')).ok, 'overview allowed while signed out')
+
+  // The user's own dashboard.
+  await call('auth:login', { mode: 'user', login: 'expiring', password: 'Us3r-Passw0rd!' })
+  expect(!(await call('overview:admin')).ok, 'normal user opened the admin overview')
+  const me = (await call('me:overview')).data
+  expect(me?.accessType === 'PAID' && me.planName === 'Weekly' && typeof me.daysLeft === 'number', `user overview summary wrong: ${JSON.stringify(me)?.slice(0, 200)}`)
+  expect(me?.payments.length === 4 && me.payments.every((p: any) => !('reference' in p) && !('notes' in p)), 'user overview payments wrong or leak admin notes')
+  expect(me?.notifications.some((n: any) => !n.read), 'user has no unread notifications (approval messages expected)')
+  await call('me:markRead')
+  expect((await call('me:overview')).data?.notifications.every((n: any) => n.read), 'user notifications not marked read')
+  await win.webContents.reload()
+  expect(await waitFor(`(document.querySelector('[data-testid="user-overview"]')?.textContent ?? '').includes('Weekly')`), 'user dashboard not shown')
+  await screenshot(win, 'user-overview')
+  await call('auth:logout')
+
+  // Problems to fix.
+  await call('auth:register', { fullName: 'Waiting One', email: 'wait1@example.com', username: 'waiting1', password: 'Wa1ting-Pass!' })
+  const yesterday = new Date(Date.now() - 86_400_000)
+  const lapsed = await prisma.user.create({
+    data: { fullName: 'Lapsed User', email: 'lapsed@example.com', username: 'lapsed', passwordHash: 'x', status: 'ACTIVE', accessExpiresAt: yesterday }
+  })
+  const noPlan = await prisma.user.create({
+    data: { fullName: 'No Plan', email: 'noplan@example.com', username: 'noplan', passwordHash: 'x', status: 'ACTIVE', accessType: 'PAID' }
+  })
+  const waitingId = (await prisma.user.findUniqueOrThrow({ where: { username: 'waiting1' } })).id
+
+  await asOwner()
+  let o = (await call('overview:admin')).data
+  const customers = await prisma.user.count({ where: { role: 'USER' } })
+  expect(o?.users.total === (await prisma.user.count()) && o.users.customers === customers && o.users.free + o.users.paid === customers,
+    `user counts wrong: ${JSON.stringify(o?.users)}`)
+  expect(o?.users.pending === (await prisma.user.count({ where: { role: 'USER', status: 'PENDING' } })), 'pending count wrong')
+  const lkr = await prisma.payment.aggregate({ where: { status: 'APPROVED', currency: 'LKR' }, _sum: { amount: true } })
+  expect(o?.payments.approvedThisMonth.find((a: any) => a.currency === 'LKR')?.total === lkr._sum.amount?.toFixed(2), 'approved-this-month total wrong')
+  const ids = issueIds(o)
+  const pendingIssue = o?.issues.find((i: any) => i.id === `pending-${waitingId}`)
+  expect(pendingIssue?.fix?.kind === 'approveUser', 'pending registration not listed with an Approve fix')
+  expect(o?.issues.find((i: any) => i.id === `expired-${lapsed.id}`)?.level === 'error', 'ended access not listed as an error')
+  expect(o?.issues.find((i: any) => i.id === `expired-${lapsed.id}`)?.fix?.search === 'lapsed', 'ended access fix does not open the user')
+  expect(ids.includes(`noplan-${noPlan.id}`), 'PAID without plan not listed')
+  expect(ids.includes('payments-pending'), 'pending payments not listed')
+  expect(!ids.includes('free-policy'), 'FREE policy reported missing although it was saved')
+  expect(ids.some((i) => i.startsWith('failed-')), 'repeated failed sign-ins not listed')
+  expect(o?.issues[0]?.level === 'error', 'problems not sorted with errors first')
+  // Apply the fix: approve.
+  await call('users:setStatus', { userId: pendingIssue?.fix?.userId, status: 'ACTIVE' })
+  o = (await call('overview:admin')).data
+  expect(!issueIds(o).includes(`pending-${waitingId}`), 'approved user still listed as waiting')
+
+  // Data coverage.
+  const d = o?.data
+  expect(d?.databaseBytes > 0 && d.diskFreeBytes > 0 && d.diskTotalBytes >= d.diskFreeBytes, `database or disk size missing: ${JSON.stringify(d)?.slice(0, 200)}`)
+  expect(d?.evidenceFiles === 1 && d.evidence.withSlip === 1 && d.evidence.missingFile === 0 && d.evidence.total === (await prisma.payment.count()),
+    `bank slip coverage wrong: ${JSON.stringify(d?.evidence)} files=${d?.evidenceFiles}`)
+  expect(d?.records.find((r: any) => r.label === 'Users')?.count === (await prisma.user.count()), 'record counts wrong')
+  const slip = (await prisma.payment.findFirstOrThrow({ where: { evidencePath: { not: null } } })).evidencePath!
+  renameSync(join(paths.paymentEvidence, slip), join(paths.paymentEvidence, `${slip}.moved`))
+  o = (await call('overview:admin')).data
+  expect(o?.data.evidence.missingFile === 1 && issueIds(o).includes('evidence-missing'), 'missing bank slip file not reported')
+  renameSync(join(paths.paymentEvidence, `${slip}.moved`), join(paths.paymentEvidence, slip))
+
+  // Administrator notifications.
+  expect(o?.notifications.some((n: any) => !n.read && n.title === 'New registration'), 'registration notification missing')
+  await call('overview:markRead')
+  expect((await call('overview:admin')).data?.notifications.every((n: any) => n.read), 'admin notifications not marked read')
+
+  // UI: Overview is the first tab; a Fix button opens the right place.
+  await win.webContents.reload()
+  expect(await waitFor(`!!document.querySelector('[data-testid="admin-overview"] [data-testid="coverage"]') && !!document.querySelector('[data-testid="data-coverage"]')`),
+    'admin overview (coverage / data) not shown')
+  await screenshot(win, 'admin-overview')
+  if (process.env['DDCC_SCREENSHOT_DIR']) {
+    await win.webContents.executeJavaScript(`document.querySelector('[data-testid="data-coverage"]')?.scrollIntoView()`)
+    await screenshot(win, 'admin-overview-data')
+  }
+  expect(await waitFor(`(() => {
+    const btn = document.querySelector('[data-testid="issue-expired-${lapsed.id}"] button');
+    if (btn) btn.click();
+    return !!document.querySelector('[data-testid="user-row-lapsed"]') && !document.querySelector('[data-testid="user-row-noplan"]');
+  })()`), 'Fix button did not open the Users tab filtered to the user')
+  await call('auth:logout')
+
+  console.log(`SMOKE_OVERVIEW ${failures.length ? 'issues' : 'ok'}`)
+  return failures
+}
+
 /** Database checks for the smoke test. Returns a list of failures (empty = pass). */
 async function smokeTestDatabase(win: BrowserWindow): Promise<string[]> {
   const failures: string[] = []
@@ -887,6 +1016,7 @@ async function smokeTestDatabase(win: BrowserWindow): Promise<string[]> {
   if (restarted.state === 'running') failures.push(...(await smokeTestPayments(win)))
   if (restarted.state === 'running') failures.push(...(await smokeTestAccess(win)))
   if (restarted.state === 'running') failures.push(...(await smokeTestUserDetail(win)))
+  if (restarted.state === 'running') failures.push(...(await smokeTestOverview(win)))
 
   const stoppedAgain = await stopDatabase()
   if (stoppedAgain.state !== 'stopped') failures.push('database did not stop after restart')
@@ -916,7 +1046,7 @@ function runSmokeTest(win: BrowserWindow): void {
       )
       .catch((e: unknown) => `probe failed: ${String(e)}`)
     finish(false, `timeout; screen shows: ${JSON.stringify(body)}; probe: ${probe}`)
-  }, 200000)
+  }, 360000) // the full suite takes a few minutes on a 2-core PC
   win.webContents.once('did-finish-load', async () => {
     // Keep polling until the overall timeout; slow PCs can take a while on first launch.
     for (;;) {
@@ -987,6 +1117,10 @@ function registerHandlers(): void {
   handle('me:entitlements', (_req, { actor }) => getEntitlements(actor!.id))
   handle('projects:mine', (_req, { actor }) => myProjects(actor!))
   handle('users:detail', (req, { actor }) => getUserDetail(actor!, req))
+  handle('overview:admin', (_req, { actor }) => adminOverview(actor!))
+  handle('overview:markRead', (_req, { actor }) => markNotificationsRead(actor!, true))
+  handle('me:overview', (_req, { actor }) => userOverview(actor!))
+  handle('me:markRead', (_req, { actor }) => markNotificationsRead(actor!, false))
 }
 
 // Stop PostgreSQL cleanly before DDCC exits.

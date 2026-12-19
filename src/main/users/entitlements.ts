@@ -22,7 +22,7 @@ import { getPrisma } from '../database/client'
  * Then per-user exceptions (allow / deny a module) are applied.
  */
 
-const FREE_POLICY_KEY = 'access.free'
+export const FREE_POLICY_KEY = 'access.free'
 const ALL_MODULES = MODULES.map((m) => m.key) as ModuleKey[]
 
 export async function getFreePolicy(): Promise<FreeAccessPolicy> {

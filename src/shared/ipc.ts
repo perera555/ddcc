@@ -4,6 +4,7 @@ import type { PaymentErrors, PaymentRow, PaymentStatus, RecordPaymentInput } fro
 import type { Entitlements, FreeAccessPolicy, SetPermissionsRequest } from './access'
 import type { ModuleKey, PlanErrors, PlanInput, PlanRow } from './plans'
 import type { UserDetailResult } from './user-detail'
+import type { AdminOverview, UserOverview } from './overview'
 import type { AccountInput, FieldErrors, ProfileInput } from './validation'
 
 export interface AppInfo {
@@ -187,6 +188,10 @@ export interface IpcContract {
   'me:entitlements': { request: void; response: Entitlements | null }
   'projects:mine': { request: void; response: MyProject[] }
   'users:detail': { request: { userId: string }; response: UserDetailResult }
+  'overview:admin': { request: void; response: AdminOverview }
+  'overview:markRead': { request: void; response: ActionResult }
+  'me:overview': { request: void; response: UserOverview }
+  'me:markRead': { request: void; response: ActionResult }
 }
 
 /** Channels still allowed while a user must change their password. */
@@ -232,7 +237,11 @@ export const IPC_ACCESS: Readonly<Record<IpcChannel, Access>> = {
   'users:setPermissions': 'admin',
   'me:entitlements': 'signedIn',
   'projects:mine': { module: 'projects' },
-  'users:detail': 'admin'
+  'users:detail': 'admin',
+  'overview:admin': 'admin',
+  'overview:markRead': 'admin',
+  'me:overview': 'signedIn',
+  'me:markRead': 'signedIn'
 }
 
 export const IPC_CHANNELS = Object.keys(IPC_ACCESS) as IpcChannel[]
