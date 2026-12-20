@@ -31,6 +31,7 @@ import { alertCentre, markAlertsRead, saveAlertSettings, startScheduler, stopSch
 import { addWebsite, checkAllWebsites, checkWebsite, listWebsites, openWebsite, setWebsiteArchived, setWebsiteMode, updateWebsite, websiteHistory, websiteRepairPlan, zapScanWebsite } from './websites/websites'
 import { addProject, addProjectFromParts, listCloneJobs, listProjects, pickFolder, scanProject, startClone } from './projects/projects'
 import { approveCommands, projectDetail, rescanProject, updateApp, updateProject } from './projects/project-details'
+import { dataLoad, dataPreview, dataSources } from './projects/project-data'
 import { detectRuntimes, getFixPlan, listInstallJobs, openDownloadPage, startInstall } from './system/runtimes'
 import { inspectDatabases } from './database/inspector'
 import {
@@ -2348,6 +2349,146 @@ async function smokeTestSslDns(win: BrowserWindow): Promise<string[]> {
   return failures
 }
 
+/** Phase 4 step 4: loading project data (SQL files, Prisma migrations) with preview and approval. */
+async function smokeTestProjectData(win: BrowserWindow): Promise<string[]> {
+  const failures: string[] = []
+  const call = (channel: string, req?: unknown): Promise<any> =>
+    win.webContents.executeJavaScript(`window.ddcc.invoke(${JSON.stringify(channel)}, ${JSON.stringify(req ?? null)})`)
+  const expect = (cond: boolean, msg: string): void => {
+    if (!cond) failures.push(msg)
+  }
+  const fs = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { createHash } = await import('node:crypto')
+  const pgMod = (await import('pg')).default
+  const { connectionConfig } = await import('./database/postgres-manager')
+  const prisma = (await import('./database/client')).getPrisma()
+  const base = join(tmpdir(), `ddcc-data-${process.pid}`)
+  const put = (rel: string, content: string): void => {
+    const f = join(base, ...rel.split('/'))
+    fs.mkdirSync(join(f, '..'), { recursive: true })
+    fs.writeFileSync(f, content)
+  }
+  const bs = '\\'
+  put('shopdb/package.json', JSON.stringify({ name: 'shopdb', scripts: { dev: 'node index.js' }, dependencies: { pg: '8.0.0', '@prisma/client': '6.0.0', express: '5.0.0' } }))
+  put('shopdb/prisma/schema.prisma', 'datasource db {\n  provider = "postgresql"\n  url = env("DATABASE_URL")\n}\n')
+  const m1 = 'CREATE TABLE "Customer" (id SERIAL PRIMARY KEY, email TEXT NOT NULL UNIQUE);\n'
+  put('shopdb/prisma/migrations/20240101000000_init/migration.sql', m1)
+  put('shopdb/prisma/migrations/20240102000000_orders/migration.sql', '-- orders\nCREATE TABLE "Order" (id SERIAL PRIMARY KEY, "customerId" INT NOT NULL REFERENCES "Customer"(id), total NUMERIC(10,2));\n')
+  const dump = [
+    '--', '-- PostgreSQL database dump', '--', `${bs}restrict k3y`, 'SET statement_timeout = 0;', "SET client_encoding = 'UTF8';", "SELECT pg_catalog.set_config('search_path', '', false);",
+    "CREATE FUNCTION public.touch() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.note := coalesce(NEW.note, 'a;b'); RETURN NEW; END; $$;",
+    'CREATE TABLE public.items (id integer NOT NULL, name text, note text, "semi;col" text);',
+    'ALTER TABLE public.items OWNER TO someone_else;',
+    'COPY public.items (id, name, note, "semi;col") FROM stdin;',
+    `1\tApple\t${bs}N\tx`, `2\tTab${bs}there\tline${bs}nbreak\t${bs}N`, `3\tO'Brien\tquote\t;`, `${bs}.`,
+    "INSERT INTO public.items VALUES (4, E'it\\'s', 'four', NULL);",
+    'GRANT ALL ON TABLE public.items TO PUBLIC;', `${bs}unrestrict k3y`, ''
+  ].join('\n')
+  put('shopdb/db/dump.sql', dump)
+  put('shopdb/db/broken.sql', 'CREATE TABLE public.halfway (id int);\nINSERT INTO public.nowhere VALUES (1);\n')
+  put('shopdb/db/evil.sql', `CREATE TABLE public.x (id int);\n${bs}! calc.exe\nCOPY public.x FROM PROGRAM 'whoami';\nCREATE ROLE sneaky;\n`)
+  put('shopdb/db/mysql.sql', 'CREATE TABLE `users` (id int) ENGINE=InnoDB;\n')
+  put('shopdb/seeds/seed.js', 'console.log(1)\n')
+  put('outside.sql', 'CREATE TABLE public.outside (id int);\n')
+  const root = join(base, 'shopdb')
+
+  await call('auth:logout')
+  await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+  const added = (await call('projects:add', { path: root, name: 'Data Shop', createDatabase: true })).data
+  expect(added?.ok && !!added.database, `project or database not created: ${JSON.stringify(added)}`)
+  const projectId = added?.id as string
+  const dbName = added?.database as string
+  const v = (await call('projects:dataSources', { projectId })).data
+  const src = (label: string): any => v?.sources?.find((x: any) => x.label === label)
+  const prismaSrc = v?.sources?.find((x: any) => x.kind === 'prisma')
+  expect(src('db/dump.sql')?.loadable && src('seeds/seed.js')?.loadable === false && /seed script/.test(src('seeds/seed.js').reason) && /\(2\)/.test(prismaSrc?.label ?? '') && v.databases.length === 1 && v.canLoad,
+    `sources wrong: ${JSON.stringify(v)}`)
+  const databaseId = v?.databases?.[0]?.id as string
+  const preview = async (sourceId: string): Promise<any> => (await call('projects:dataPreview', { projectId, sourceId, databaseId })).data
+  const load = async (sourceId: string, sha256: string, confirm = true): Promise<any> => (await call('projects:dataLoad', { projectId, sourceId, databaseId, sha256, confirm })).data
+
+  // Who may do what.
+  await call('auth:logout')
+  expect(!(await call('projects:dataSources', { projectId })).ok && !(await call('projects:dataLoad', { projectId })).ok, 'data open while signed out')
+  await call('auth:login', { mode: 'user', login: 'expiring', password: 'Us3r-Passw0rd!' })
+  expect((await call('projects:dataSources', { projectId })).data === null && (await call('projects:dataPreview', { projectId, sourceId: 'file:db/dump.sql', databaseId })).data?.ok === false && !(await call('projects:dataLoad', { projectId, sourceId: 'file:db/dump.sql', databaseId, sha256: 'x', confirm: true })).ok,
+    "a user reached another person's project data")
+  await call('auth:logout')
+  await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+  expect((await call('projects:dataPreview', { projectId, sourceId: 'file:../outside.sql', databaseId })).data?.ok === false && (await call('projects:dataPreview', { projectId, sourceId: 'file:C:/Windows/win.ini', databaseId })).data?.ok === false, 'a file outside the project was accepted')
+
+  // Prisma migrations: applied in order and recorded as Prisma does; a second run has nothing to do.
+  const pm = await preview(prismaSrc?.id)
+  expect(pm?.ok && pm.canLoad && pm.migrations.map((m: any) => m.state).join() === 'pending,pending' && pm.database.tables === 0, `migration preview wrong: ${JSON.stringify(pm)}`)
+  const pl = await load(prismaSrc?.id, pm?.sha256)
+  expect(pl?.ok && pl.migrations === 2, `migrations not applied: ${JSON.stringify(pl)}`)
+  const pm2 = await preview(prismaSrc?.id)
+  expect(pm2?.ok && !pm2.canLoad && pm2.migrations.every((m: any) => m.state === 'applied') && pm2.warnings.some((w: string) => /already applied/.test(w)), `applied migrations not recognised: ${JSON.stringify(pm2)}`)
+  const admin = new pgMod.Client({ ...connectionConfig(dbName) })
+  await admin.connect()
+  const q = async (sql: string): Promise<any[]> => (await admin.query(sql)).rows
+  const recorded = await q('SELECT migration_name, checksum FROM public._prisma_migrations ORDER BY migration_name')
+  expect(recorded.length === 2 && recorded[0].checksum === createHash('sha256').update(m1).digest('hex') && recorded[1].migration_name === '20240102000000_orders', `migration records wrong: ${JSON.stringify(recorded)}`)
+
+  // A pg_dump-style file: preview, then load only with the box ticked and the same file.
+  const dp = await preview('file:db/dump.sql')
+  const items = dp?.tables?.find((t: any) => t.name === 'public.items')
+  expect(dp?.ok && dp.canLoad && dp.counts.copy === 1 && dp.counts.skip === 4 && items?.actions.join() === 'created,rows added' && items.rows === 4 && dp.skipped.some((x: any) => /ownership/.test(x.why)) && dp.blocked.length === 0 && dp.database.tables === 2 &&
+    dp.warnings.some((w: string) => /already has 2 table/.test(w)), `dump preview wrong: ${JSON.stringify(dp)}`)
+  expect((await load('file:db/dump.sql', dp?.sha256, false))?.ok === false, 'loaded without confirmation')
+  expect(/changed after the preview/.test((await load('file:db/dump.sql', 'f'.repeat(64)))?.error ?? ''), 'a different file version was loaded')
+  const dl = await load('file:db/dump.sql', dp?.sha256)
+  const rows = await q('SELECT id, name, note, "semi;col" AS s FROM public.items ORDER BY id')
+  const owner = (await q("SELECT tableowner FROM pg_tables WHERE tablename = 'items'"))[0]?.tableowner
+  expect(dl?.ok && dl.rows === 4 && dl.skipped === 4 && rows.length === 4 && rows[1].name === 'Tab\there' && rows[1].note === 'line\nbreak' && rows[1].s === null && rows[2].name === "O'Brien" && rows[3].name === "it's" && rows[0].note === null && owner !== 'someone_else' && owner !== 'postgres',
+    `dump not loaded right: ${JSON.stringify(dl)} ${JSON.stringify(rows)} owner=${owner}`)
+
+  // A failing file changes nothing; blocked and MySQL files cannot be loaded at all.
+  const bp = await preview('file:db/broken.sql')
+  const bl = await load('file:db/broken.sql', bp?.sha256)
+  expect(bl?.ok === false && bl.line === 2 && /Nothing was changed/.test(bl.error) && (await q("SELECT to_regclass('public.halfway')::text AS t"))[0].t === null, `failed load left changes: ${JSON.stringify(bl)}`)
+  const ep = await preview('file:db/evil.sql')
+  expect(ep?.ok && !ep.canLoad && ep.blocked.length === 3 && ep.blocked.some((b: any) => /psql command/.test(b.why)) && /not allowed/.test((await load('file:db/evil.sql', ep.sha256))?.error ?? '') && (await q("SELECT to_regclass('public.x')::text AS t"))[0].t === null,
+    `blocked file wrong: ${JSON.stringify(ep)}`)
+  const mp = await preview('file:db/mysql.sql')
+  expect(mp?.ok && !mp.canLoad && mp.warnings.some((w: string) => /MySQL/.test(w)), `MySQL dump not recognised: ${JSON.stringify(mp)}`)
+  // Changed after the preview.
+  const before = await preview('file:db/broken.sql')
+  put('shopdb/db/broken.sql', 'CREATE TABLE public.halfway (id int);\n')
+  expect(/changed after the preview/.test((await load('file:db/broken.sql', before?.sha256))?.error ?? ''), 'file changed after preview was loaded')
+  await admin.end()
+  expect((await prisma.auditLog.count({ where: { action: 'project.dataLoaded', targetId: projectId } })) === 2 && (await prisma.auditLog.count({ where: { action: 'project.dataLoadFailed', targetId: projectId } })) === 1, 'loads not audit-logged')
+  const hist = (await call('projects:dataSources', { projectId })).data?.history
+  expect(hist?.length === 3 && hist[0].ok === false && /line 2/.test(hist[0].summary), `history wrong: ${JSON.stringify(hist)}`)
+
+  // UI: the Data section in the project's Details window.
+  await win.webContents.reload()
+  let ui: any = null
+  for (let i = 0; i < 120 && !ui?.preview; i++) {
+    await new Promise((r) => setTimeout(r, 250))
+    ui = await win.webContents.executeJavaScript(`(() => {
+      const tab = [...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'Projects');
+      if (tab && !document.querySelector('[data-testid=projects-panel]')) tab.click();
+      const card = document.querySelector('[data-testid=project-row-data-shop]');
+      if (card && !document.querySelector('[data-testid=project-details]')) card.querySelector('[data-testid=project-open]')?.click();
+      const sec = document.querySelector('[data-testid=data-section]');
+      if (!sec) return null;
+      const radio = [...sec.querySelectorAll('[data-testid=data-sources] li')].find(li => li.textContent.includes('db/dump.sql'))?.querySelector('input');
+      if (radio && !radio.checked) { radio.click(); return { step: 'chose' }; }
+      const res = sec.querySelector('[data-testid=data-preview-result]');
+      if (!res) { const b = sec.querySelector('[data-testid=data-preview]'); if (b && !b.disabled) b.click(); return { step: 'preview' }; }
+      return { preview: true, text: res.textContent, history: sec.querySelectorAll('[data-testid=data-history] li').length, confirm: !!sec.querySelector('[data-testid=data-confirm]'), sources: sec.querySelectorAll('[data-testid=data-sources] li').length };
+    })()`)
+  }
+  expect(ui?.preview && /public\.items/.test(ui.text) && ui.history === 3 && ui.confirm && ui.sources >= 6, `data UI wrong: ${JSON.stringify(ui).slice(0, 400)}`)
+  await win.webContents.executeJavaScript(`document.querySelector('[data-testid=data-section]')?.scrollIntoView()`)
+  await screenshot(win, 'project-data')
+  await call('auth:logout')
+  console.log(`SMOKE_DATA ${failures.length ? 'issues' : 'ok'}`)
+  return failures
+}
+
 /** Phase 4 step 3: project details page – edit apps, read again, approve exactly which scripts may run. */
 async function smokeTestProjectDetails(win: BrowserWindow): Promise<string[]> {
   const failures: string[] = []
@@ -4380,6 +4521,7 @@ async function smokeTestDatabase(win: BrowserWindow): Promise<string[]> {
   if (restarted.state === 'running') failures.push(...(await smokeTestParts(win)).map((f) => `parts: ${f}`))
   if (restarted.state === 'running') failures.push(...(await smokeTestSync(win)).map((f) => `sync: ${f}`))
   if (restarted.state === 'running') failures.push(...(await smokeTestProjectDetails(win)).map((f) => `details: ${f}`))
+  if (restarted.state === 'running') failures.push(...(await smokeTestProjectData(win)).map((f) => `data: ${f}`))
 
   const stoppedAgain = await stopDatabase()
   if (stoppedAgain.state !== 'stopped') failures.push('database did not stop after restart')
@@ -4498,6 +4640,9 @@ function registerHandlers(): void {
   handle('projects:updateApp', (req, { actor }) => updateApp(actor!, req))
   handle('projects:rescan', (req, { actor }) => rescanProject(actor!, req))
   handle('projects:approveCommands', (req, { actor }) => approveCommands(actor!, req))
+  handle('projects:dataSources', (req, { actor }) => dataSources(actor!, req))
+  handle('projects:dataPreview', (req, { actor }) => dataPreview(actor!, req))
+  handle('projects:dataLoad', (req, { actor }) => dataLoad(actor!, req))
   handle('security:report', (_req, { actor }) => securityReport(actor!))
   handle('security:audit', (req) => auditLog(req))
   handle('security:endSession', (req, { actor }) => endSession(actor!, req))

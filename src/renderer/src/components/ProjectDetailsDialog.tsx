@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
 import { formatBytes } from '../../../shared/overview'
-import { APP_ROLES, APP_ROLE_LABELS, type AppRoleKey, type ProjectAppDetail, type ProjectDetail } from '../../../shared/projects'
+import { APP_ROLES, APP_ROLE_LABELS, type AppRoleKey, type DataPreview, type DataSourcesView, type ProjectAppDetail, type ProjectDetail } from '../../../shared/projects'
 import { callBackend } from '../lib/backend'
 
 const input = 'w-full rounded-md border border-slate-600 bg-slate-900 px-2 py-1.5 text-sm outline-none focus:border-sky-500'
@@ -147,10 +147,212 @@ export default function ProjectDetailsDialog(props: { id: string; onClose: () =>
                 ))}
               </div>
             </div>
+            <DataSection projectId={props.id} />
           </div>
         )}
       </div>
     </div>
+  )
+}
+
+/** Loading the project's own data (SQL files, Prisma migrations) into its database: preview, then approve. */
+function DataSection({ projectId }: { projectId: string }) {
+  const [view, setView] = useState<DataSourcesView | null>(null)
+  const [sourceId, setSourceId] = useState('')
+  const [databaseId, setDatabaseId] = useState('')
+  const [preview, setPreview] = useState<DataPreview | null>(null)
+  const [confirm, setConfirm] = useState(false)
+  const [busy, setBusy] = useState<'preview' | 'load' | null>(null)
+  const [result, setResult] = useState<{ ok: boolean; text: string } | null>(null)
+
+  const load = useCallback(async () => {
+    const r = await callBackend('projects:dataSources', { projectId })
+    if (r.ok && r.data) {
+      setView(r.data)
+      setSourceId((s) => s || r.data!.sources.find((x) => x.loadable)?.id || '')
+      setDatabaseId((d) => d || r.data!.databases[0]?.id || '')
+    }
+  }, [projectId])
+  useEffect(() => {
+    void load()
+  }, [load])
+
+  async function doPreview(): Promise<void> {
+    setBusy('preview')
+    setResult(null)
+    setConfirm(false)
+    const r = await callBackend('projects:dataPreview', { projectId, sourceId, databaseId: databaseId || null })
+    setBusy(null)
+    setPreview(r.ok ? r.data : { ok: false, error: r.error })
+  }
+  async function doLoad(): Promise<void> {
+    if (!preview?.ok) return
+    setBusy('load')
+    const r = await callBackend('projects:dataLoad', { projectId, sourceId, databaseId, sha256: preview.sha256, confirm })
+    setBusy(null)
+    const res = r.ok ? r.data : { ok: false as const, error: r.error }
+    setResult(
+      res.ok
+        ? { ok: true, text: res.migrations ? `${res.migrations} migration(s) applied in ${(res.ms / 1000).toFixed(1)} s.` : `Loaded: ${res.statements} statement(s), ${res.rows} row(s), ${res.skipped} skipped, in ${(res.ms / 1000).toFixed(1)} s.` }
+        : { ok: false, text: res.error }
+    )
+    setPreview(null)
+    setConfirm(false)
+    void load()
+  }
+
+  if (!view) return null
+  const src = view.sources.find((x) => x.id === sourceId)
+  const p = preview?.ok ? preview : null
+  return (
+    <section className="rounded-lg border border-slate-700 p-4" data-testid="data-section">
+      <h4 className="text-sm font-semibold">Project data</h4>
+      <p className="mb-3 text-xs text-slate-400">
+        Load the project's own SQL files or Prisma migrations into its database. Preview first; an administrator approves. It runs with the project's own
+        database login in one step: if anything fails, nothing is changed. Seed scripts (project code) are not run here.
+      </p>
+      {view.sources.length === 0 ? (
+        <p className="text-xs text-slate-500">No data files or migrations were found in this project.</p>
+      ) : (
+        <ul className="mb-3 space-y-1 text-xs" data-testid="data-sources">
+          {view.sources.map((x) => (
+            <li key={x.id} className="flex flex-wrap items-center gap-2">
+              <label className={`flex items-center gap-2 ${x.loadable ? '' : 'text-slate-500'}`}>
+                <input type="radio" name="data-source" disabled={!x.loadable} checked={sourceId === x.id} onChange={() => { setSourceId(x.id); setPreview(null) }} />
+                <span className="font-mono">{x.label}</span>
+              </label>
+              {x.size !== null && <span className="text-slate-500">{formatBytes(x.size)}</span>}
+              {x.reason && <span className="text-slate-500">– {x.reason}</span>}
+            </li>
+          ))}
+        </ul>
+      )}
+      {view.sources.some((x) => x.loadable) && (
+        <div className="flex flex-wrap items-end gap-2">
+          <label className="text-xs text-slate-400">
+            Into database
+            <select className={input} value={databaseId} onChange={(e) => { setDatabaseId(e.target.value); setPreview(null) }} data-testid="data-database">
+              {view.databases.length === 0 && <option value="">No database yet (create one on the Databases tab)</option>}
+              {view.databases.map((d) => (
+                <option key={d.id} value={d.id}>
+                  {d.database} ({d.label})
+                </option>
+              ))}
+            </select>
+          </label>
+          <button className="btn-secondary text-xs" onClick={() => void doPreview()} disabled={!src?.loadable || busy !== null} data-testid="data-preview">
+            {busy === 'preview' ? 'Reading…' : 'Preview'}
+          </button>
+        </div>
+      )}
+      {preview && !preview.ok && (
+        <p className="mt-3 text-sm text-red-300" role="alert" data-testid="data-error">
+          {preview.error}
+        </p>
+      )}
+      {p && (
+        <div className="mt-3 space-y-2 rounded-md border border-slate-700 bg-slate-900/50 p-3 text-xs" data-testid="data-preview-result">
+          <div className="flex flex-wrap gap-x-4 gap-y-1 text-slate-300">
+            <span>{p.statements} statement(s)</span>
+            {Object.entries(p.counts).map(([k, v]) => (
+              <span key={k}>
+                {k}: {v}
+              </span>
+            ))}
+            <span className="text-slate-500">{formatBytes(p.size)}</span>
+            {p.database && (
+              <span>
+                into {p.database.name} (now {p.database.tables} table(s))
+              </span>
+            )}
+          </div>
+          {p.migrations && (
+            <ul className="flex flex-wrap gap-2" data-testid="data-migrations">
+              {p.migrations.map((m) => (
+                <li key={m.name} className={`rounded-full border px-2 py-0.5 ${m.state === 'pending' ? 'border-sky-500/40 text-sky-300' : m.state === 'applied' ? 'border-emerald-500/40 text-emerald-300' : 'border-amber-500/40 text-amber-300'}`}>
+                  {m.name} · {m.state === 'pending' ? 'to apply' : m.state === 'applied' ? 'applied' : 'changed since applied'}
+                </li>
+              ))}
+            </ul>
+          )}
+          {p.warnings.map((w) => (
+            <p key={w} className="text-amber-300">
+              ! {w}
+            </p>
+          ))}
+          {p.blocked.length > 0 && (
+            <div className="text-red-300" data-testid="data-blocked">
+              <p className="font-medium">Cannot be loaded – not allowed:</p>
+              <ul className="list-disc pl-5">
+                {p.blocked.slice(0, 20).map((b) => (
+                  <li key={`${b.line}-${b.text}`}>
+                    line {b.line}: <code>{b.text}</code> – {b.why}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+          {p.tables.length > 0 && (
+            <table className="w-full text-left" data-testid="data-tables">
+              <thead className="text-slate-500 uppercase">
+                <tr>
+                  <th className="py-1 pr-3">Table</th>
+                  <th className="py-1 pr-3">What happens</th>
+                  <th className="py-1 pr-3">Rows</th>
+                </tr>
+              </thead>
+              <tbody>
+                {p.tables.map((t) => (
+                  <tr key={t.name} className="border-t border-slate-800">
+                    <td className="py-0.5 pr-3 font-mono">{t.name}</td>
+                    <td className={`py-0.5 pr-3 ${t.actions.some((a) => /REMOVED|emptied|removed/.test(a)) ? 'text-red-300' : ''}`}>{t.actions.join(', ')}</td>
+                    <td className="py-0.5 pr-3">{t.rows || ''}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+          {p.skipped.length > 0 && (
+            <details>
+              <summary className="cursor-pointer text-slate-400">{p.skipped.length} statement(s) skipped</summary>
+              <ul className="mt-1 list-disc pl-5 text-slate-400">
+                {p.skipped.map((x) => (
+                  <li key={`${x.line}-${x.text}`}>
+                    line {x.line}: <code>{x.text}</code> – {x.why}
+                  </li>
+                ))}
+              </ul>
+            </details>
+          )}
+          {p.canLoad ? (
+            <div className="flex flex-wrap items-center gap-3 border-t border-slate-700 pt-2">
+              <label className="flex items-center gap-2 text-slate-200">
+                <input type="checkbox" checked={confirm} onChange={(e) => setConfirm(e.target.checked)} data-testid="data-confirm" />I approve loading this into {p.database?.name}
+              </label>
+              <button className="btn-primary text-xs" disabled={!confirm || busy !== null} onClick={() => void doLoad()} data-testid="data-load">
+                {busy === 'load' ? 'Loading…' : 'Load'}
+              </button>
+            </div>
+          ) : (
+            !view.canLoad && <p className="text-slate-400">Ask an administrator to approve and load it.</p>
+          )}
+        </div>
+      )}
+      {result && (
+        <p className={`mt-3 rounded-md border p-2 text-sm ${result.ok ? 'border-emerald-500/40 bg-emerald-500/10' : 'border-red-500/40 bg-red-500/10 text-red-300'}`} role="status" data-testid="data-result">
+          {result.text}
+        </p>
+      )}
+      {view.history.length > 0 && (
+        <ul className="mt-3 space-y-0.5 text-xs text-slate-400" data-testid="data-history">
+          {view.history.map((h) => (
+            <li key={h.at}>
+              <span className={h.ok ? 'text-emerald-300' : 'text-red-300'}>{h.ok ? '✓' : '✗'}</span> {new Date(h.at).toLocaleString()} · {h.by} · {h.source} → {h.database} · {h.summary}
+            </li>
+          ))}
+        </ul>
+      )}
+    </section>
   )
 }
 

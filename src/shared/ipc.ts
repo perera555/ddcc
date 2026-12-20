@@ -7,7 +7,7 @@ import type { UserDetailResult } from './user-detail'
 import type { AdminOverview, UserOverview } from './overview'
 import type { FixPlan, InstallJob, InstallRequest, RuntimeReport, StartInstallResult } from './runtimes'
 import type { AuditPage, AuditQuery, FindingRow, ProjectScanRow, ScanRunResult, ScanSecretsResult, SecurityReport } from './security'
-import type { AddPartsInput, AddProjectInput, AddProjectResult, CloneJob, CloneRequest, ProjectDetail, ProjectRow, RescanResult, ScanResult, StartCloneResult, UpdateAppInput, UpdateProjectInput } from './projects'
+import type { AddPartsInput, AddProjectInput, AddProjectResult, CloneJob, CloneRequest, DataLoadInput, DataLoadResult, DataPreview, DataSourcesView, ProjectDetail, ProjectRow, RescanResult, ScanResult, StartCloneResult, UpdateAppInput, UpdateProjectInput } from './projects'
 import type { DatabaseCentreResult } from './databases'
 import type { AlertCentre, AlertSettings } from './alerts'
 import type { ReportRequest, ReportResult } from './reports'
@@ -224,6 +224,9 @@ export interface IpcContract {
   'projects:updateApp': { request: UpdateAppInput; response: ActionResult }
   'projects:rescan': { request: { id: string }; response: RescanResult }
   'projects:approveCommands': { request: { id: string; approve: boolean }; response: ActionResult }
+  'projects:dataSources': { request: { projectId: string }; response: DataSourcesView | null }
+  'projects:dataPreview': { request: { projectId: string; sourceId: string; databaseId: string | null }; response: DataPreview }
+  'projects:dataLoad': { request: DataLoadInput; response: DataLoadResult }
   'security:report': { request: void; response: SecurityReport }
   'security:audit': { request: AuditQuery; response: AuditPage }
   'security:endSession': { request: { sessionId: string }; response: ActionResult }
@@ -349,6 +352,9 @@ export const IPC_ACCESS: Readonly<Record<IpcChannel, Access>> = {
   'projects:updateApp': { module: 'projects' },
   'projects:rescan': { module: 'projects' },
   'projects:approveCommands': 'admin',
+  'projects:dataSources': { module: 'projects' },
+  'projects:dataPreview': { module: 'projects' },
+  'projects:dataLoad': 'admin',
   'security:report': 'admin',
   'security:audit': 'admin',
   'security:endSession': 'admin',

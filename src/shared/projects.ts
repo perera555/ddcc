@@ -228,6 +228,81 @@ export interface UpdateAppInput {
 
 export type RescanResult = { ok: true; changes: string[] } | { ok: false; error: string }
 
+// ── Loading project data into its database (Phase 4 step 4) ─────────────────
+
+export interface DataSource {
+  /** Server-side id ("file:<path in the project>" or "prisma:<app id>"); paths are never taken from the screen. */
+  id: string
+  label: string
+  kind: 'sql' | 'prisma' | 'other'
+  loadable: boolean
+  /** Why it cannot be loaded here (seed scripts, SQLite files …). */
+  reason: string | null
+  size: number | null
+}
+
+export interface DataTarget {
+  id: string
+  label: string
+  database: string
+}
+
+export interface DataSourcesView {
+  sources: DataSource[]
+  /** The project's databases on DDCC's PostgreSQL (the only ones data can be loaded into). */
+  databases: DataTarget[]
+  /** Loading needs an administrator's approval. */
+  canLoad: boolean
+  /** Last loads, newest first. */
+  history: Array<{ at: string; by: string; source: string; database: string; ok: boolean; summary: string }>
+}
+
+export interface DataPreviewTable {
+  name: string
+  /** created / rows added / changed / emptied / removed … */
+  actions: string[]
+  rows: number
+}
+
+export interface DataPreviewLine {
+  line: number
+  text: string
+  why: string
+}
+
+export type DataPreview =
+  | {
+      ok: true
+      sourceId: string
+      label: string
+      /** SHA-256 of what was read: loading refuses a file that changed after the preview. */
+      sha256: string
+      size: number
+      statements: number
+      counts: Record<string, number>
+      tables: DataPreviewTable[]
+      skipped: DataPreviewLine[]
+      blocked: DataPreviewLine[]
+      warnings: string[]
+      /** Prisma migrations: each with its state in the chosen database. */
+      migrations: Array<{ name: string; state: 'pending' | 'applied' | 'changed' }> | null
+      database: { id: string; name: string; tables: number } | null
+      canLoad: boolean
+    }
+  | { ok: false; error: string }
+
+export interface DataLoadInput {
+  projectId: string
+  sourceId: string
+  databaseId: string
+  sha256: string
+  confirm: boolean
+}
+
+export type DataLoadResult =
+  | { ok: true; statements: number; rows: number; skipped: number; migrations: number; ms: number }
+  | { ok: false; error: string; line?: number }
+
 // ── Import from GitHub (and GitLab / Bitbucket) ─────────────────────────────
 
 export const GIT_HOSTS = ['github.com', 'gitlab.com', 'bitbucket.org'] as const
