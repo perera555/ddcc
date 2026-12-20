@@ -5,7 +5,7 @@ import type { Entitlements, FreeAccessPolicy, SetPermissionsRequest } from './ac
 import type { ModuleKey, PlanErrors, PlanInput, PlanRow } from './plans'
 import type { UserDetailResult } from './user-detail'
 import type { AdminOverview, UserOverview } from './overview'
-import type { RuntimeReport } from './runtimes'
+import type { FixPlan, InstallJob, InstallRequest, RuntimeReport, StartInstallResult } from './runtimes'
 import type { DatabaseCentreResult } from './databases'
 import type {
   AddExternalResult,
@@ -204,6 +204,10 @@ export interface IpcContract {
   'me:overview': { request: void; response: UserOverview }
   'me:markRead': { request: void; response: ActionResult }
   'system:runtimes': { request: void; response: RuntimeReport }
+  'runtimes:fixPlan': { request: { key: string }; response: { ok: true; plan: FixPlan } | { ok: false; error: string } }
+  'runtimes:install': { request: InstallRequest; response: StartInstallResult }
+  'runtimes:jobs': { request: void; response: InstallJob[] }
+  'runtimes:openDownload': { request: { key: string }; response: { ok: true; url: string } | { ok: false; error: string } }
   'db:centre': { request: void; response: DatabaseCentreResult }
   'dbs:list': { request: void; response: ProjectDatabaseRow[] }
   'dbs:create': { request: CreateDatabaseInput; response: CreateDatabaseResult }
@@ -262,6 +266,10 @@ export const IPC_ACCESS: Readonly<Record<IpcChannel, Access>> = {
   'me:overview': 'signedIn',
   'me:markRead': 'signedIn',
   'system:runtimes': 'admin',
+  'runtimes:fixPlan': 'admin',
+  'runtimes:install': 'admin',
+  'runtimes:jobs': 'admin',
+  'runtimes:openDownload': 'admin',
   'db:centre': 'admin',
   'dbs:list': 'admin',
   'dbs:create': 'admin',

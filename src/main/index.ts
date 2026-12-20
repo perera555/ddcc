@@ -19,7 +19,7 @@ import { listPayments, openEvidence, recordPayment, refundPayment, reviewPayment
 import { getEntitlements, getFreePolicy, myProjects, saveFreePolicy, setPermissions } from './users/entitlements'
 import { getUserDetail } from './users/user-detail'
 import { adminOverview, markNotificationsRead, userOverview } from './users/overview'
-import { detectRuntimes } from './system/runtimes'
+import { detectRuntimes, getFixPlan, listInstallJobs, openDownloadPage, startInstall } from './system/runtimes'
 import { inspectDatabases } from './database/inspector'
 import {
   addExternalDatabase,
@@ -1032,6 +1032,125 @@ async function smokeTestRuntimes(win: BrowserWindow): Promise<string[]> {
   await screenshot(win, 'system-runtimes')
   await call('auth:logout')
 
+  // ── Step 5: health and guided fixes. Nothing is really installed and no browser opens (test doubles). ──
+  const { compareVersions, setRuntimeTestHooks } = await import('./system/runtimes')
+  const { findOnPath } = await import('./core/safe-exec')
+  const prisma = (await import('./database/client')).getPrisma()
+  expect(compareVersions('20.11.1', '22.0') < 0 && compareVersions('2.49.0', '2.40') > 0 && compareVersions('3.10', '3.10.0') === 0, 'version comparison wrong')
+  expect(rt?.runtimes.every((r: any) => ['ok', 'old', 'broken', 'missing'].includes(r.status) && r.fixable === (r.status !== 'ok')), 'runtime status or fixable flag wrong')
+  expect(['node', 'npm', 'git'].every((k) => byKey(k)?.required === true) && byKey('docker')?.required === false, 'required flags wrong')
+  // winget.exe is an app execution alias (stat() refuses it); it must still be found.
+  const wingetPath = findOnPath('winget')
+  expect(typeof rt?.winget?.available === 'boolean' && !!rt.winget.note && (!wingetPath || rt.winget.available), `winget not detected: ${JSON.stringify(rt?.winget)} path=${wingetPath}`)
+
+  const opened: string[] = []
+  type FakeResult = { ok: boolean; exitCode: number | null; outputTail: string; error: string | null }
+  let nextResult: FakeResult = { ok: true, exitCode: 0, outputTail: 'Successfully installed', error: null }
+  const installsRun: string[] = []
+  let fakeSeconds = 4 // long enough to try a second install while the first runs
+  setRuntimeTestHooks({
+    runInstall: async (id) => {
+      installsRun.push(id)
+      await new Promise((r) => setTimeout(r, fakeSeconds * 1000))
+      return nextResult
+    },
+    openUrl: async (url) => {
+      opened.push(url)
+    }
+  })
+
+  expect(!(await call('runtimes:fixPlan', { key: 'node' })).ok, 'fix plan allowed while signed out')
+  await call('auth:login', { mode: 'user', login: 'expiring', password: 'Us3r-Passw0rd!' })
+  expect(!(await call('runtimes:fixPlan', { key: 'node' })).ok && !(await call('runtimes:install', { key: 'pnpm', confirmToken: 'x', acceptLicence: true })).ok,
+    'normal user can plan or start an install')
+  await call('auth:logout')
+
+  await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+  expect((await call('runtimes:fixPlan', { key: 'cmd' })).data?.ok === false, 'unknown runtime accepted')
+  const nodePlan = (await call('runtimes:fixPlan', { key: 'node' })).data
+  expect(nodePlan?.ok && nodePlan.plan.status === 'ok' && nodePlan.plan.install === null && /installed and working/.test(nodePlan.plan.problem), `plan for a working tool wrong: ${JSON.stringify(nodePlan)}`)
+
+  const target = rt?.runtimes.find((r: any) => r.status !== 'ok' && ['pnpm', 'docker', 'dotnet', 'java', 'python', 'git'].includes(r.key))
+  const plan = target ? (await call('runtimes:fixPlan', { key: target.key })).data?.plan : null
+  const canInstall = !!plan?.install?.confirmToken
+  if (!target || !plan?.install || plan.install.unavailableReason) {
+    console.log(`[smoke] guided install not exercised: ${target ? plan?.install?.unavailableReason ?? 'no install offered' : 'every tool is installed'}`)
+  }
+  if (plan) {
+    expect(plan.steps.length > 0 && plan.downloadUrl.startsWith('https://') && plan.problem.length > 10, `fix plan incomplete: ${JSON.stringify(plan)}`)
+  }
+  if (canInstall) {
+    const token = plan.install.confirmToken
+    expect(/^winget install --id \S+ --exact --source winget /.test(plan.install.command), `install command wrong: ${plan.install.command}`)
+    expect(!(await call('runtimes:install', { key: target.key, confirmToken: 'made-up', acceptLicence: true })).data?.ok, 'install ran with a made-up confirmation')
+    expect(!(await call('runtimes:install', { key: target.key, confirmToken: token, acceptLicence: false })).data?.ok, 'install ran without licence acceptance')
+    expect(!(await call('runtimes:install', { key: 'node', confirmToken: token, acceptLicence: true })).data?.ok, 'confirmation for one tool installed another')
+    expect(installsRun.length === 0, 'something was run before a valid confirmation')
+    const started = (await call('runtimes:install', { key: target.key, confirmToken: token, acceptLicence: true })).data
+    expect(started?.ok === true && started.job.state === 'running' && started.job.packageId === plan.install.packageId, `install did not start: ${JSON.stringify(started)}`)
+    expect(!(await call('runtimes:install', { key: target.key, confirmToken: token, acceptLicence: true })).data?.ok, 'confirmation used twice')
+    const second = (await call('runtimes:fixPlan', { key: target.key })).data?.plan
+    expect(/Another installation/.test((await call('runtimes:install', { key: target.key, confirmToken: second?.install?.confirmToken, acceptLicence: true })).data?.error ?? ''),
+      'two installs allowed at once')
+    let job: any = null
+    for (let i = 0; i < 100 && job?.state !== 'succeeded'; i++) {
+      await new Promise((r) => setTimeout(r, 100))
+      job = (await call('runtimes:jobs')).data?.[0]
+    }
+    expect(job?.state === 'succeeded' && /close and reopen DDCC/.test(job.message), `install job did not finish: ${JSON.stringify(job)}`)
+    expect(installsRun.length === 1 && installsRun[0] === `install.${target.key}`, `wrong installs run: ${installsRun.join()}`)
+    expect((await prisma.auditLog.count({ where: { action: 'runtime.installStarted', targetId: target.key } })) === 1 &&
+      (await prisma.auditLog.count({ where: { action: 'runtime.installFinished', targetId: target.key } })) === 1, 'install not audit-logged')
+
+    fakeSeconds = 0.2
+    const runOnce = async (result: FakeResult): Promise<any> => {
+      nextResult = result
+      const p = (await call('runtimes:fixPlan', { key: target.key })).data?.plan
+      await call('runtimes:install', { key: target.key, confirmToken: p?.install?.confirmToken, acceptLicence: true })
+      let j: any = null
+      for (let i = 0; i < 40 && (!j || j.state === 'running'); i++) {
+        await new Promise((r) => setTimeout(r, 100))
+        j = (await call('runtimes:jobs')).data?.[0]
+      }
+      return j
+    }
+    const already = await runOnce({ ok: false, exitCode: 0x8a15002b, outputTail: 'No available upgrade found.', error: 'winget finished with code 2316632107.' })
+    expect(already?.state === 'succeeded' && /already installed/.test(already.message), `"already installed" not recognised: ${JSON.stringify(already)}`)
+    const failed = await runOnce({ ok: false, exitCode: 1, outputTail: 'Installer failed', error: 'winget finished with code 1.' })
+    expect(failed?.state === 'failed' && /did not finish/.test(failed.message) && failed.outputTail === 'Installer failed', `failed install not reported: ${JSON.stringify(failed)}`)
+    nextResult = { ok: true, exitCode: 0, outputTail: 'Successfully installed', error: null }
+  }
+
+  expect((await call('runtimes:openDownload', { key: '../etc' })).data?.ok === false, 'download page opened for an unknown key')
+  const page = (await call('runtimes:openDownload', { key: 'git' })).data
+  expect(page?.ok && page.url === 'https://git-scm.com/downloads/win' && opened.at(-1) === page.url, 'official download page not opened')
+
+  if (target) {
+    await win.webContents.reload()
+    let dialog: any = null
+    for (let i = 0; i < 120 && !dialog?.command; i++) {
+      await new Promise((r) => setTimeout(r, 250))
+      dialog = await win.webContents.executeJavaScript(`(() => {
+        const tab = [...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'System');
+        if (tab && !document.querySelector('[data-testid=system-panel]')) tab.click();
+        if (!document.querySelector('[data-testid=fix-dialog]')) document.querySelector('[data-testid="fix-${target.key}"]')?.click();
+        const d = document.querySelector('[data-testid=fix-dialog]');
+        return d ? { problem: document.querySelector('[data-testid=fix-problem]')?.textContent ?? '',
+          command: document.querySelector('[data-testid=fix-command]')?.textContent ?? (document.querySelector('[data-testid=fix-problem]') ? 'n/a' : ''),
+          runDisabled: document.querySelector('[data-testid=fix-run]')?.disabled ?? null,
+          jobs: !!document.querySelector('[data-testid=install-jobs]') } : null;
+      })()`)
+    }
+    expect(!!dialog?.problem, `How to fix dialog did not open: ${JSON.stringify(dialog)}`)
+    if (canInstall) {
+      expect(/winget install --id/.test(dialog?.command ?? '') && dialog.runDisabled === true, 'install command not shown, or Install enabled before the licence box is ticked')
+      expect(dialog?.jobs === true, 'install results not listed on the System tab')
+    }
+    await screenshot(win, 'runtime-fix')
+  }
+  await call('auth:logout')
+  setRuntimeTestHooks({})
+
   console.log(`SMOKE_RUNTIMES ${failures.length ? 'issues' : 'ok'} (${seconds.toFixed(1)} s)`)
   return failures
 }
@@ -1420,6 +1539,10 @@ function registerHandlers(): void {
   handle('me:overview', (_req, { actor }) => userOverview(actor!))
   handle('me:markRead', (_req, { actor }) => markNotificationsRead(actor!, false))
   handle('system:runtimes', () => detectRuntimes())
+  handle('runtimes:fixPlan', (req, { actor }) => getFixPlan(actor!, req))
+  handle('runtimes:install', (req, { actor }) => startInstall(actor!, req))
+  handle('runtimes:jobs', () => listInstallJobs())
+  handle('runtimes:openDownload', (req) => openDownloadPage(req))
   handle('db:centre', () => inspectDatabases())
   handle('dbs:list', () => listProjectDatabases())
   handle('dbs:create', (req, { actor }) => createLocalDatabase(actor!, req))
@@ -1441,6 +1564,9 @@ app.on('before-quit', (event) => {
 // Tests use their own throwaway data folder so they never touch real data or clash with an open DDCC.
 if (process.env['DDCC_SMOKE_TEST'] === '1') {
   app.setPath('userData', join(app.getPath('temp'), `ddcc-smoke-${process.pid}`))
+  // Keep painting the test window when other windows cover it, so screenshots are reliable.
+  app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion')
+  app.commandLine.appendSwitch('disable-renderer-backgrounding')
 }
 
 // Only one DDCC window per computer (per data folder).

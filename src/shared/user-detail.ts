@@ -41,6 +41,10 @@ export type UserDetailResult = { ok: true; detail: UserDetail } | { ok: false; e
 /** Plain-language names for audit actions. Unknown actions are shown as they are. */
 export const ACTION_LABELS: Record<string, string> = {
   'setup.ownerCreated': 'Owner account created',
+  'database.created': 'Created a project database',
+  'database.externalAdded': 'Connected an external database',
+  'runtime.installStarted': 'Started installing a tool',
+  'runtime.installFinished': 'Tool installation finished',
   'auth.login': 'Signed in',
   'auth.loginFailed': 'Failed sign-in attempt',
   'auth.registered': 'Registered',
