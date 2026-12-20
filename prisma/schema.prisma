@@ -229,15 +229,17 @@ enum SourceType {
 
 /// A master project. A simple project has one App; a multi-app project has several.
 model Project {
-  id          String   @id @default(cuid())
-  name        String
-  slug        String   @unique
-  description String?
-  ownerId     String
-  owner       User     @relation(fields: [ownerId], references: [id])
-  rootPath    String? // optional master folder; apps may live anywhere
-  createdAt   DateTime @default(now())
-  updatedAt   DateTime @updatedAt
+  id             String    @id @default(cuid())
+  name           String
+  slug           String    @unique
+  description    String?
+  ownerId        String
+  owner          User      @relation(fields: [ownerId], references: [id])
+  rootPath       String? // optional master folder; apps may live anywhere
+  analysis       Json? // last import analysis (details, git, env names, data files); never secret values
+  lastAnalyzedAt DateTime?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
 
   apps      AppUnit[]
   databases ProjectDatabase[]

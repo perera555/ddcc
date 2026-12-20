@@ -19,6 +19,7 @@ import { listPayments, openEvidence, recordPayment, refundPayment, reviewPayment
 import { getEntitlements, getFreePolicy, myProjects, saveFreePolicy, setPermissions } from './users/entitlements'
 import { getUserDetail } from './users/user-detail'
 import { adminOverview, markNotificationsRead, userOverview } from './users/overview'
+import { addProject, listProjects, pickFolder, scanProject } from './projects/projects'
 import { detectRuntimes, getFixPlan, listInstallJobs, openDownloadPage, startInstall } from './system/runtimes'
 import { inspectDatabases } from './database/inspector'
 import {
@@ -1212,6 +1213,180 @@ async function smokeTestDatabaseCentre(win: BrowserWindow): Promise<string[]> {
   return failures
 }
 
+/** Phase 4 step 1: add an existing project folder (read-only scan, details and database filled in automatically). */
+async function smokeTestProjects(win: BrowserWindow): Promise<string[]> {
+  const failures: string[] = []
+  const call = (channel: string, req?: unknown): Promise<any> =>
+    win.webContents.executeJavaScript(`window.ddcc.invoke(${JSON.stringify(channel)}, ${JSON.stringify(req ?? null)})`)
+  const expect = (cond: boolean, msg: string): void => {
+    if (!cond) failures.push(msg)
+  }
+  const fs = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const prisma = (await import('./database/client')).getPrisma()
+
+  // Sample projects on disk.
+  const base = join(tmpdir(), `ddcc-fixtures-${process.pid}`)
+  const put = (rel: string, content: string): void => {
+    const p = join(base, ...rel.split('/'))
+    fs.mkdirSync(join(p, '..'), { recursive: true })
+    fs.writeFileSync(p, content)
+  }
+  const json = (o: unknown): string => JSON.stringify(o, null, 2)
+  put('shop/package.json', json({ name: 'acme-shop', version: '2.3.0', description: 'Online shop with admin panel and API', license: 'MIT', author: 'Acme Ltd <dev@acme.test>', private: true, workspaces: ['apps/*'], devDependencies: { turbo: '2.0.0' } }))
+  put('shop/pnpm-lock.yaml', 'lockfileVersion: 9\n')
+  put('shop/README.md', '# Acme shop\n\nThe readme text.\n')
+  put('shop/.env', 'DATABASE_URL=postgres://u:supersecret123@localhost/x\nJWT_SECRET=supersecret123\n')
+  put('shop/.env.example', 'DATABASE_URL=postgres://user:pass@localhost/shop\nJWT_SECRET=\n# comment\n')
+  put('shop/Dockerfile', 'FROM node:22\n')
+  put('shop/.git/HEAD', 'ref: refs/heads/main\n')
+  put('shop/.git/config', '[core]\n\tbare = false\n[remote "origin"]\n\turl = https://dev:ghp_tok3nvalue@github.com/acme/shop.git\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n')
+  put('shop/apps/web/package.json', json({ name: '@acme/web', scripts: { dev: 'next dev -p 3001', build: 'next build', start: 'next start' }, dependencies: { next: '15.0.0', react: '19.0.0' }, devDependencies: { typescript: '5.6.0' } }))
+  put('shop/apps/admin/package.json', json({ name: 'admin', scripts: { dev: 'vite --port 5174', build: 'vite build' }, dependencies: { react: '19.0.0' }, devDependencies: { vite: '6.0.0' } }))
+  put('shop/apps/api/package.json', json({ name: 'api', scripts: { dev: 'node src/index.js', postinstall: 'prisma generate' }, dependencies: { express: '5.0.0', pg: '8.0.0', '@prisma/client': '6.0.0' } }))
+  put('shop/apps/api/prisma/schema.prisma', 'datasource db {\n  provider = "postgresql"\n  url = env("DATABASE_URL")\n}\n')
+  put('shop/apps/api/prisma/migrations/001_init/migration.sql', 'CREATE TABLE a (id int);\n')
+  put('shop/apps/api/prisma/seed.ts', 'console.log("seed")\n')
+  put('shop/db/dump.sql', 'INSERT INTO a VALUES (1);\n')
+  put('shop/node_modules/evil/package.json', json({ name: 'evil', dependencies: { next: '1' } }))
+  put('laravel/composer.json', json({ name: 'acme/blog', description: 'Blog', require: { 'laravel/framework': '^11.0' } }))
+  put('laravel/artisan', '#!/usr/bin/env php\n')
+  put('laravel/package.json', json({ devDependencies: { vite: '6.0.0' } }))
+  put('django/manage.py', 'print(1)\n')
+  put('django/requirements.txt', 'Django==5.0\npsycopg[binary]==3.2\n')
+  put('mongo/package.json', json({ name: 'mongo-api', dependencies: { express: '5.0.0', mongoose: '8.0.0' } }))
+  put('plain/notes.txt', 'hello\n')
+
+  // Fingerprint of every file (including .git, node_modules and .env) to prove the scan changes nothing.
+  const fingerprint = (dir: string): string => {
+    const out: string[] = []
+    const walk = (d: string): void => {
+      for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+        const p = join(d, e.name)
+        if (e.isDirectory()) walk(p)
+        else {
+          const s = fs.statSync(p)
+          out.push(`${p}|${s.size}|${s.mtimeMs}`)
+        }
+      }
+    }
+    walk(dir)
+    return out.sort().join('\n')
+  }
+  const before = fingerprint(base)
+
+  expect(!(await call('projects:scan', { path: join(base, 'shop') })).ok, 'scan allowed while signed out')
+  await call('auth:login', { mode: 'user', login: 'freebie', password: 'Fr33-Us3r-Pass!' })
+  const freeScan = await call('projects:scan', { path: join(base, 'shop') })
+  expect(!freeScan.ok && /does not include Projects/.test(freeScan.error ?? ''), `user without Projects could scan: ${JSON.stringify(freeScan).slice(0, 200)}`)
+  await call('auth:logout')
+
+  await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+  for (const bad of ['relative\\folder', join(base, 'missing'), join(base, 'plain', 'notes.txt'), 'C:\\', process.env['SystemRoot'] ?? 'C:\\Windows', app.getPath('userData')]) {
+    const r = (await call('projects:scan', { path: bad })).data
+    expect(r?.ok === false && typeof r.error === 'string', `unsafe or invalid folder accepted: ${bad}`)
+  }
+
+  const shopRes = (await call('projects:scan', { path: join(base, 'shop') })).data
+  const a = shopRes?.analysis
+  expect(shopRes?.ok === true, `scan failed: ${JSON.stringify(shopRes).slice(0, 300)}`)
+  const raw = JSON.stringify(shopRes)
+  expect(!raw.includes('supersecret123') && !raw.includes('ghp_tok3nvalue'), 'a secret from .env or the Git address leaked into the scan')
+  const app_ = (rel: string): any => a?.apps.find((x: any) => x.relPath === rel)
+  expect(JSON.stringify(a?.apps.map((x: any) => x.relPath).sort()) === '["apps/admin","apps/api","apps/web"]', `apps wrong: ${JSON.stringify(a?.apps.map((x: any) => x.relPath))}`)
+  expect(app_('apps/web')?.frameworkKey === 'nextjs' && app_('apps/web').language === 'TypeScript' && app_('apps/web').packageManager === 'pnpm' && app_('apps/web').port === 3001 &&
+    app_('apps/web').startScript === 'dev' && app_('apps/web').name === 'web' && app_('apps/web').role === 'USER', `web app wrong: ${JSON.stringify(app_('apps/web'))}`)
+  expect(app_('apps/admin')?.frameworkKey === 'vite-react' && app_('apps/admin').role === 'ADMIN' && app_('apps/admin').port === 5174, `admin app wrong: ${JSON.stringify(app_('apps/admin'))}`)
+  const api = app_('apps/api')
+  expect(api?.frameworkKey === 'express' && api.role === 'API' && api.databases.includes('Prisma (postgresql)') && api.databases.includes('PostgreSQL (pg)') &&
+    api.installScripts.some((s: any) => s.name === 'postinstall'), `api app wrong: ${JSON.stringify(api)}`)
+  expect(a?.details.name === 'acme-shop' && a.details.version === '2.3.0' && a.details.license === 'MIT' && a.details.author === 'Acme Ltd' &&
+    a.details.description === 'Online shop with admin panel and API' && a.details.repository === 'https://github.com/acme/shop.git', `details not filled: ${JSON.stringify(a?.details)}`)
+  expect(a?.suggestedName === 'Acme Shop' && a.git?.branch === 'main' && a.git.remote === 'https://github.com/acme/shop.git', `name or git wrong: ${a?.suggestedName} ${JSON.stringify(a?.git)}`)
+  expect(JSON.stringify(a?.envFiles) === '[".env"]' && JSON.stringify(a?.envExampleKeys) === '["DATABASE_URL","JWT_SECRET"]' && a.hasDocker === true, 'env names or Docker wrong')
+  expect(a?.databasePlan.engine === 'postgresql' && a.databasePlan.canCreate === true && a.databasePlan.suggestedName === 'acme_shop', `database plan wrong: ${JSON.stringify(a?.databasePlan)}`)
+  expect(a?.dataFiles.includes('db/dump.sql') && a.dataFiles.includes('apps/api/prisma/seed.ts') && !a.dataFiles.some((f: string) => f.includes('migrations')), `data files wrong: ${JSON.stringify(a?.dataFiles)}`)
+  expect(a?.warnings.some((w: string) => /\.env/.test(w) && /did not open/.test(w)) && a.warnings.some((w: string) => /postinstall/.test(w)), 'warnings missing')
+  expect(!a?.apps.some((x: any) => x.relPath.includes('node_modules')) && a.fileCount < 20, 'node_modules was scanned')
+
+  const lara = (await call('projects:scan', { path: join(base, 'laravel') })).data?.analysis
+  expect(lara?.apps.length === 1 && lara.apps[0].frameworkKey === 'laravel' && lara.apps[0].packageManager === 'composer' && lara.details.description === 'Blog' && lara.apps[0].role === 'USER' && lara.apps[0].name === 'blog', `laravel wrong: ${JSON.stringify(lara?.apps)}`)
+  const dj = (await call('projects:scan', { path: join(base, 'django') })).data?.analysis
+  expect(dj?.apps[0]?.frameworkKey === 'django' && dj.databasePlan.engine === 'postgresql', `django wrong: ${JSON.stringify(dj?.apps)}`)
+  const mongo = (await call('projects:scan', { path: join(base, 'mongo') })).data?.analysis
+  expect(mongo?.databasePlan.engine === 'mongodb' && !mongo.databasePlan.canCreate && mongo.apps[0].notes.some((n: string) => /MongoDB/.test(n)), 'MongoDB not explained')
+  const plain = (await call('projects:scan', { path: join(base, 'plain') })).data?.analysis
+  expect(plain?.apps.length === 0 && plain.warnings.some((w: string) => /No known project type/.test(w)), 'plain folder not explained')
+  expect(fingerprint(base) === before, 'the scan changed files in the project folder')
+
+  // Add: details stored, apps created, scripts not approved, database created and linked automatically.
+  expect((await call('projects:add', { path: join(base, 'shop'), name: 'x' })).data?.ok === false, 'one-letter project name accepted')
+  const added = (await call('projects:add', { path: join(base, 'shop'), name: 'Acme Shop', description: '', createDatabase: true })).data
+  expect(added?.ok === true && added.apps === 3 && added.database === 'acme_shop' && added.databaseNote === null, `add failed: ${JSON.stringify(added)}`)
+  const proj = await prisma.project.findUnique({ where: { id: added?.id ?? '' }, include: { apps: true, databases: true } })
+  expect(proj?.description === 'Online shop with admin panel and API' && proj.rootPath === join(base, 'shop') && !!proj.lastAnalyzedAt, 'project details not saved')
+  expect(proj?.apps.length === 3 && proj.apps.every((x) => !x.commandsApproved && x.sourceType === 'LOCAL'), 'apps not saved or scripts approved automatically')
+  const webApp = proj?.apps.find((x) => x.name === 'web')
+  expect(webApp?.startCommand === 'pnpm run dev' && webApp.buildCommand === 'pnpm run build' && webApp.port === 3001 && webApp.path === join(base, 'shop', 'apps', 'web') &&
+    webApp.branch === 'main' && webApp.repoUrl === 'https://github.com/acme/shop.git', `web app row wrong: ${JSON.stringify(webApp)}`)
+  expect(proj?.databases.length === 1 && proj.databases[0]!.database === 'acme_shop' && proj.databases[0]!.username === 'acme_shop_user', 'database not created and linked')
+  expect(!JSON.stringify(proj).includes('supersecret123') && !JSON.stringify(proj).includes('ghp_tok3nvalue'), 'secret stored with the project')
+  expect((await prisma.auditLog.count({ where: { action: 'project.added', targetId: added?.id } })) === 1, 'project add not audit-logged')
+  const again = await call('projects:add', { path: join(base, 'shop') + '\\', name: 'Again' })
+  expect(/already the project/.test(again.data?.error ?? ''), `same folder added twice: ${JSON.stringify(again)}`)
+  const mongoAdd = (await call('projects:add', { path: join(base, 'mongo'), name: 'Mongo API', createDatabase: true })).data
+  expect(mongoAdd?.ok === true && mongoAdd.database === null && /MongoDB/.test(mongoAdd.databaseNote ?? ''), `MongoDB project database note wrong: ${JSON.stringify(mongoAdd)}`)
+  expect(fingerprint(base) === before, 'adding a project changed files in the project folder')
+
+  // A user with the Projects module: own projects only, no database creation.
+  await call('auth:logout')
+  await call('auth:login', { mode: 'user', login: 'expiring', password: 'Us3r-Passw0rd!' })
+  const userAdd = (await call('projects:add', { path: join(base, 'django'), name: 'Django Site', createDatabase: true })).data
+  expect(userAdd?.ok === true && userAdd.database === null && /Only administrators/.test(userAdd.databaseNote ?? ''), `user add wrong: ${JSON.stringify(userAdd)}`)
+  const userList = (await call('projects:list')).data
+  expect(userList?.length === 1 && userList[0].name === 'Django Site', `user sees other people's projects: ${JSON.stringify(userList?.map((p: any) => p.name))}`)
+  await call('auth:logout')
+
+  await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+  const list = (await call('projects:list')).data
+  const shopRow = list?.find((p: any) => p.slug === 'acme-shop')
+  expect(list?.some((p: any) => p.name === 'Django Site') && shopRow?.folderFound === true && shopRow.apps.length === 3 && shopRow.databases === 1 &&
+    shopRow.details?.version === '2.3.0' && shopRow.dataFiles.length >= 2, `admin list wrong: ${JSON.stringify(shopRow)}`)
+  fs.renameSync(join(base, 'mongo'), join(base, 'mongo-moved'))
+  expect((await call('projects:list')).data?.find((p: any) => p.name === 'Mongo API')?.folderFound === false, 'moved folder not reported')
+
+  // UI: Projects tab lists the project; the Add dialog reads a typed folder and fills in the details.
+  await win.webContents.reload()
+  let ui: any = null
+  for (let i = 0; i < 120 && !ui?.filled; i++) {
+    await new Promise((r) => setTimeout(r, 250))
+    ui = await win.webContents.executeJavaScript(`(() => {
+      const tab = [...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'Projects');
+      if (tab && !document.querySelector('[data-testid=projects-panel]')) tab.click();
+      const listed = (document.querySelector('[data-testid="project-row-acme-shop"]')?.textContent ?? '').includes('pnpm run dev');
+      if (listed && !document.querySelector('[data-testid=add-project-dialog]')) document.querySelector('[data-testid=add-project]')?.click();
+      const input = document.querySelector('[data-testid=project-path]');
+      if (input && !input.value) {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, ${JSON.stringify(join(base, 'laravel'))});
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      } else if (input && !document.querySelector('[data-testid=project-analysis]') && !window.__scanClicked) {
+        window.__scanClicked = true;
+        document.querySelector('[data-testid=project-scan]')?.click();
+      }
+      const nameInput = document.querySelector('#f-project-name');
+      return { listed, filled: !!document.querySelector('[data-testid="scan-app-root"]') && nameInput?.value === 'Blog' };
+    })()`)
+  }
+  expect(ui?.listed === true, 'Projects tab does not list the added project')
+  expect(ui?.filled === true, `Add dialog did not fill in the details: ${JSON.stringify(ui)}`)
+  await screenshot(win, 'project-add')
+  await call('auth:logout')
+  fs.rmSync(base, { recursive: true, force: true })
+
+  console.log(`SMOKE_PROJECTS ${failures.length ? 'issues' : 'ok'}`)
+  return failures
+}
+
 /** Phase 3 step 3: per-project databases with their own login, isolated from DDCC's data. */
 async function smokeTestProjectDatabases(win: BrowserWindow): Promise<string[]> {
   const failures: string[] = []
@@ -1434,6 +1609,7 @@ async function smokeTestDatabase(win: BrowserWindow): Promise<string[]> {
   if (restarted.state === 'running') failures.push(...(await smokeTestRuntimes(win)))
   if (restarted.state === 'running') failures.push(...(await smokeTestDatabaseCentre(win)))
   if (restarted.state === 'running') failures.push(...(await smokeTestProjectDatabases(win)))
+  if (restarted.state === 'running') failures.push(...(await smokeTestProjects(win)))
 
   const stoppedAgain = await stopDatabase()
   if (stoppedAgain.state !== 'stopped') failures.push('database did not stop after restart')
@@ -1539,6 +1715,10 @@ function registerHandlers(): void {
   handle('me:overview', (_req, { actor }) => userOverview(actor!))
   handle('me:markRead', (_req, { actor }) => markNotificationsRead(actor!, false))
   handle('system:runtimes', () => detectRuntimes())
+  handle('projects:pickFolder', (_req, { event }) => pickFolder(event.sender))
+  handle('projects:scan', (req) => scanProject(req))
+  handle('projects:add', (req, { actor }) => addProject(actor!, req))
+  handle('projects:list', (_req, { actor }) => listProjects(actor!))
   handle('runtimes:fixPlan', (req, { actor }) => getFixPlan(actor!, req))
   handle('runtimes:install', (req, { actor }) => startInstall(actor!, req))
   handle('runtimes:jobs', () => listInstallJobs())
