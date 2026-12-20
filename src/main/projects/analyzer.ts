@@ -12,7 +12,7 @@ import type { AppRoleKey, DatabasePlan, DetectedApp, ProjectAnalysis, ProjectDet
  *  - does not follow links, skips dependency and build folders, stops at a file and time limit.
  */
 
-const SKIP_DIRS = new Set([
+export const SKIP_DIRS = new Set([
   'node_modules', '.git', '.hg', '.svn', 'dist', 'build', 'out', '.next', '.nuxt', '.svelte-kit', '.output', '.turbo', '.cache',
   'coverage', 'vendor', 'venv', '.venv', 'env', '__pycache__', '.pytest_cache', '.mypy_cache', 'target', 'bin', 'obj', '.gradle',
   '.idea', '.vs', 'Pods', '.expo', '.parcel-cache', 'tmp', 'temp', 'logs'

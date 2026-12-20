@@ -6,7 +6,7 @@ import type { ModuleKey, PlanErrors, PlanInput, PlanRow } from './plans'
 import type { UserDetailResult } from './user-detail'
 import type { AdminOverview, UserOverview } from './overview'
 import type { FixPlan, InstallJob, InstallRequest, RuntimeReport, StartInstallResult } from './runtimes'
-import type { AuditPage, AuditQuery, SecurityReport } from './security'
+import type { AuditPage, AuditQuery, FindingRow, ProjectScanRow, ScanSecretsResult, SecurityReport } from './security'
 import type { AddProjectInput, AddProjectResult, CloneJob, CloneRequest, ProjectRow, ScanResult, StartCloneResult } from './projects'
 import type { DatabaseCentreResult } from './databases'
 import type {
@@ -216,6 +216,9 @@ export interface IpcContract {
   'security:audit': { request: AuditQuery; response: AuditPage }
   'security:endSession': { request: { sessionId: string }; response: ActionResult }
   'security:unlock': { request: { login: string }; response: ActionResult }
+  'security:projectScans': { request: void; response: ProjectScanRow[] }
+  'security:scanSecrets': { request: { projectId: string }; response: ScanSecretsResult }
+  'security:findings': { request: { scanId: string }; response: FindingRow[] }
   'runtimes:fixPlan': { request: { key: string }; response: { ok: true; plan: FixPlan } | { ok: false; error: string } }
   'runtimes:install': { request: InstallRequest; response: StartInstallResult }
   'runtimes:jobs': { request: void; response: InstallJob[] }
@@ -288,6 +291,9 @@ export const IPC_ACCESS: Readonly<Record<IpcChannel, Access>> = {
   'security:audit': 'admin',
   'security:endSession': 'admin',
   'security:unlock': 'admin',
+  'security:projectScans': 'admin',
+  'security:scanSecrets': 'admin',
+  'security:findings': 'admin',
   'runtimes:fixPlan': 'admin',
   'runtimes:install': 'admin',
   'runtimes:jobs': 'admin',

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
-import type { AuditRow, CheckStatus, SecurityReport } from '../../../shared/security'
+import { SEVERITIES } from '../../../shared/security'
+import type { AuditRow, CheckStatus, FindingRow, ProjectScanRow, ScanSummary, SecurityReport, SeverityKey } from '../../../shared/security'
 import { callBackend } from '../lib/backend'
 
 const STATUS: Record<CheckStatus, { icon: string; word: string; cls: string }> = {
@@ -121,10 +122,147 @@ export default function SecurityPanel() {
             </div>
           )}
 
+          <ProjectScans onScanned={() => void load()} />
+
           <AuditLog />
         </>
       )}
     </section>
+  )
+}
+
+const SEV_CLS: Record<SeverityKey, string> = {
+  CRITICAL: 'border-red-500/60 bg-red-500/15 text-red-200',
+  HIGH: 'border-orange-500/60 bg-orange-500/15 text-orange-200',
+  MEDIUM: 'border-amber-500/60 bg-amber-500/15 text-amber-200',
+  LOW: 'border-sky-500/60 bg-sky-500/15 text-sky-200',
+  INFO: 'border-slate-500/60 bg-slate-500/15 text-slate-300'
+}
+
+function SeverityBadge({ s }: { s: SeverityKey }) {
+  return <span className={`inline-block rounded border px-1.5 py-0.5 text-[11px] font-medium ${SEV_CLS[s]}`}>{SEVERITIES.find((x) => x.key === s)!.label}</span>
+}
+
+/** Secrets scan per project: read-only, values always masked. */
+function ProjectScans({ onScanned }: { onScanned: () => void }) {
+  const [rows, setRows] = useState<ProjectScanRow[]>([])
+  const [busy, setBusy] = useState<string | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  const [open, setOpen] = useState<{ projectId: string; summary: ScanSummary | null; findings: FindingRow[] } | null>(null)
+
+  const load = useCallback(async () => {
+    const r = await callBackend('security:projectScans')
+    if (r.ok) setRows(r.data)
+  }, [])
+  useEffect(() => {
+    void load()
+  }, [load])
+
+  const scan = async (projectId: string): Promise<void> => {
+    setBusy(projectId)
+    setError(null)
+    const r = await callBackend('security:scanSecrets', { projectId })
+    setBusy(null)
+    if (!r.ok) setError(r.error)
+    else if (!r.data.ok) setError(r.data.error)
+    else setOpen({ projectId, summary: r.data.summary, findings: r.data.findings })
+    void load()
+    onScanned()
+  }
+
+  const show = async (row: ProjectScanRow): Promise<void> => {
+    if (!row.lastScan) return
+    if (open?.projectId === row.projectId) return setOpen(null)
+    const r = await callBackend('security:findings', { scanId: row.lastScan.id })
+    if (r.ok) setOpen({ projectId: row.projectId, summary: row.lastScan.summary, findings: r.data })
+  }
+
+  return (
+    <div data-testid="project-scans">
+      <h3 className="mb-1 font-semibold">Secrets in project files</h3>
+      <p className="mb-2 text-xs text-slate-400">
+        Looks for passwords, API keys and private keys written into project files, and checks that .env files are kept out of Git. It only reads files and
+        never opens .env files. Values are always shown masked.
+      </p>
+      {error && <p className="mb-2 text-sm text-red-400">{error}</p>}
+      {rows.length === 0 && <p className="text-sm text-slate-400">No projects yet. Add one in Projects first.</p>}
+      <div className="space-y-2">
+        {rows.map((p) => {
+          const s = p.lastScan?.summary
+          const total = s ? Object.values(s.counts).reduce((a, b) => a + b, 0) : 0
+          return (
+            <div key={p.projectId} className="rounded-lg border border-slate-700 bg-slate-800/60 p-3" data-testid={`scan-project-${p.projectId}`}>
+              <div className="flex flex-wrap items-center gap-2 text-sm">
+                <span className="font-medium">{p.projectName}</span>
+                {!p.folderFound && <span className="text-xs text-amber-300">folder not found</span>}
+                <span className="mr-auto text-xs text-slate-400">
+                  {p.lastScan ? `Last scan ${new Date(p.lastScan.at).toLocaleString()} · ${s?.filesChecked ?? 0} files` : 'Never scanned'}
+                </span>
+                {s &&
+                  SEVERITIES.filter((x) => s.counts[x.key] > 0).map((x) => (
+                    <span key={x.key} className={`rounded border px-1.5 py-0.5 text-[11px] ${SEV_CLS[x.key]}`}>
+                      {s.counts[x.key]} {x.label}
+                    </span>
+                  ))}
+                {s && total === 0 && <span className="text-xs text-emerald-300">✓ nothing found</span>}
+                {p.lastScan && total > 0 && (
+                  <button className="btn-secondary text-xs" onClick={() => void show(p)} data-testid="scan-show">
+                    {open?.projectId === p.projectId ? 'Hide' : 'Show findings'}
+                  </button>
+                )}
+                <button className="btn-primary text-xs" disabled={busy !== null || !p.folderFound} onClick={() => void scan(p.projectId)} data-testid="scan-run">
+                  {busy === p.projectId ? 'Scanning…' : p.lastScan ? 'Scan again' : 'Scan'}
+                </button>
+              </div>
+              {s && (s.newCount > 0 || s.resolvedCount > 0) && p.lastScan && (
+                <p className="mt-1 text-xs text-slate-400">
+                  Since the scan before: {s.newCount} new, {s.resolvedCount} fixed.
+                </p>
+              )}
+              {s?.truncated && <p className="mt-1 text-xs text-amber-300">The scan stopped at its file or time limit, so some files were not checked.</p>}
+              {open?.projectId === p.projectId && <Findings findings={open.findings} />}
+            </div>
+          )
+        })}
+      </div>
+    </div>
+  )
+}
+
+function Findings({ findings }: { findings: FindingRow[] }) {
+  if (!findings.length) return <p className="mt-2 text-sm text-emerald-300">✓ Nothing found.</p>
+  return (
+    <div className="mt-3 overflow-x-auto rounded-lg border border-slate-700">
+      <table className="w-full text-left text-sm" data-testid="scan-findings">
+        <thead className="bg-slate-800 text-xs text-slate-400 uppercase">
+          <tr>
+            <th className="px-3 py-2">Severity</th>
+            <th className="px-3 py-2">What</th>
+            <th className="px-3 py-2">Where</th>
+            <th className="px-3 py-2">How to fix</th>
+          </tr>
+        </thead>
+        <tbody>
+          {findings.map((f) => (
+            <tr key={f.id} className="border-t border-slate-700 align-top" data-testid="finding-row">
+              <td className="px-3 py-2 whitespace-nowrap">
+                <SeverityBadge s={f.severity} />
+                {f.isNew && <span className="ml-1 text-[11px] text-sky-300">new</span>}
+              </td>
+              <td className="px-3 py-2">
+                {f.title}
+                {f.evidence && <div className="font-mono text-xs text-slate-400">{f.evidence}</div>}
+              </td>
+              <td className="px-3 py-2 font-mono text-xs text-slate-300">
+                {f.file}
+                {f.line ? `:${f.line}` : ''}
+              </td>
+              <td className="max-w-md px-3 py-2 text-xs text-slate-300">{f.recommendation}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
   )
 }
 

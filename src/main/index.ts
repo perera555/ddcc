@@ -20,6 +20,7 @@ import { getEntitlements, getFreePolicy, myProjects, saveFreePolicy, setPermissi
 import { getUserDetail } from './users/user-detail'
 import { adminOverview, markNotificationsRead, userOverview } from './users/overview'
 import { auditLog, endSession, recordWindowPreferences, securityReport, unlockSignIn } from './security/security'
+import { projectScans, scanFindings, scanProjectSecrets } from './security/scans'
 import { addProject, listCloneJobs, listProjects, pickFolder, scanProject, startClone } from './projects/projects'
 import { detectRuntimes, getFixPlan, listInstallJobs, openDownloadPage, startInstall } from './system/runtimes'
 import { inspectDatabases } from './database/inspector'
@@ -1621,6 +1622,165 @@ async function smokeTestSecurity(win: BrowserWindow): Promise<string[]> {
   return failures
 }
 
+/** Phase 12 step 2: secrets in project files and .env protection. Read-only, values masked. */
+async function smokeTestSecretScan(win: BrowserWindow): Promise<string[]> {
+  const failures: string[] = []
+  const call = (channel: string, req?: unknown): Promise<any> =>
+    win.webContents.executeJavaScript(`window.ddcc.invoke(${JSON.stringify(channel)}, ${JSON.stringify(req ?? null)})`)
+  const expect = (cond: boolean, msg: string): void => {
+    if (!cond) failures.push(msg)
+  }
+  const fs = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { randomBytes } = await import('node:crypto')
+  const { execFileSync } = await import('node:child_process')
+  const prisma = (await import('./database/client')).getPrisma()
+
+  // Fake keys are made at run time, so no key-shaped text is stored in this repository.
+  const rand = (n: number, chars: string): string => [...randomBytes(n)].map((b) => chars[b % chars.length]).join('')
+  const UP = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567'
+  const MIX = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789'
+  const gh = 'gh' + 'p_' + rand(36, MIX)
+  const aws = 'AK' + 'IA' + rand(16, UP)
+  const stripe = 'sk' + '_live_' + rand(24, MIX)
+  const dbPw = rand(16, MIX)
+  const generic = rand(24, MIX)
+  const generic2 = rand(24, MIX)
+  const generic3 = rand(24, MIX)
+  const envSecret = 'gh' + 'p_' + rand(36, MIX)
+  const secrets = [gh, aws, stripe, dbPw, generic, generic2, generic3, envSecret]
+
+  const base = fs.mkdtempSync(join(tmpdir(), 'ddcc-secrets-'))
+  const write = (rel: string, text: string): void => {
+    fs.mkdirSync(join(base, rel, '..'), { recursive: true })
+    fs.writeFileSync(join(base, rel), text)
+  }
+  const config = (withStripe: boolean): string =>
+    [
+      `const token = "${gh}"`,
+      `const aws = '${aws}'`,
+      withStripe ? `const pay = '${stripe}'` : `const pay = process.env.STRIPE_KEY`,
+      `const db = "postgres://app:${dbPw}@db.internal:5432/app"`,
+      `const apiKey = "${generic}"`,
+      // Placeholders and safe forms: never reported.
+      `const password = "changeme"`,
+      `const settings = { apiKey: "your-api-key-here", secret: process.env.SECRET }`,
+      `const local = "postgres://user:password@localhost/db"`,
+      `const docs = "AKIAIOSFODNN7EXAMPLE"`,
+      `const pwd = "aaaaaaaaaaaa"`
+    ].join('\n')
+  write('src/config.js', config(true))
+  write('keys/server.pem', ['-----BEGIN ' + 'RSA PRIVATE KEY-----', rand(64, MIX), '-----END ' + 'RSA PRIVATE KEY-----'].join('\n'))
+  write('tests/api.test.js', `const apiKey = "${generic2}"`)
+  write('node_modules/lib/index.js', `const token = "${gh}x"`)
+  write('.env', `GITHUB_TOKEN=${envSecret}\n`)
+  write('.env.local', `API_KEY=${envSecret}\n`)
+  write('.env.example', 'API_KEY=your-key-here\n')
+  write('.gitignore', 'node_modules\n')
+  try {
+    execFileSync('git', ['init', '-q'], { cwd: base })
+    execFileSync('git', ['add', '.env'], { cwd: base })
+  } catch (e) {
+    failures.push(`could not prepare the test Git repository: ${String(e)}`)
+  }
+  const owner = await prisma.user.findUniqueOrThrow({ where: { username: 'owner' } })
+  const project = await prisma.project.create({ data: { name: 'Secrets test', slug: `secrets-test-${Date.now()}`, ownerId: owner.id, rootPath: base } })
+  const gone = await prisma.project.create({ data: { name: 'Moved away', slug: `moved-away-${Date.now()}`, ownerId: owner.id, rootPath: join(base, 'no-such-folder') } })
+
+  // Only administrators can scan.
+  expect(!(await call('security:scanSecrets', { projectId: project.id })).ok && !(await call('security:projectScans')).ok, 'secret scan allowed while signed out')
+  await call('auth:login', { mode: 'user', login: 'expiring', password: 'Us3r-Passw0rd!' })
+  expect(!(await call('security:scanSecrets', { projectId: project.id })).ok && !(await call('security:findings', { scanId: 'x' })).ok, 'normal user ran a secret scan')
+  await call('auth:logout')
+
+  await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+  const before = (await call('security:report')).data?.checks.find((c: any) => c.key === 'secret-scan')
+  expect(before?.status === 'info' && /not been scanned|None of the/.test(before.detail), `secret-scan check before scanning wrong: ${JSON.stringify(before)}`)
+  expect((await call('security:scanSecrets', { projectId: gone.id })).data?.ok === false, 'scanned a missing folder')
+  expect((await call('security:scanSecrets', { projectId: 'nope' })).data?.ok === false, 'scanned an unknown project')
+
+  const first = (await call('security:scanSecrets', { projectId: project.id })).data
+  const found = (rule: string, file: string): any => first?.findings?.find((f: any) => f.rule === rule && f.file === file)
+  expect(first?.ok === true, `scan failed: ${JSON.stringify(first)}`)
+  if (first?.ok) {
+    const c = first.summary.counts
+    expect(c.CRITICAL === 5 && c.HIGH === 2 && c.MEDIUM === 1 && c.LOW === 1 && c.INFO === 0,
+      `wrong counts ${JSON.stringify(c)}: ${first.findings.map((f: any) => `${f.severity} ${f.rule} ${f.file}:${f.line}`).join('; ')}`)
+    expect(found('github-token', 'src/config.js')?.line === 1 && found('aws-access-key', 'src/config.js')?.line === 2 && found('stripe-live', 'src/config.js')?.line === 3, 'keys in code not found on the right lines')
+    expect(found('connection-string', 'src/config.js')?.severity === 'HIGH' && found('generic-secret', 'src/config.js')?.line === 5, 'database password or generic key not found')
+    expect(found('private-key', 'keys/server.pem')?.severity === 'CRITICAL', 'private key not found')
+    expect(found('generic-secret', 'tests/api.test.js')?.severity === 'LOW', 'secret in a test file not lowered')
+    expect(found('env-committed', '.env')?.severity === 'CRITICAL', '.env committed to Git not reported')
+    expect(found('env-not-ignored', '.env.local')?.severity === 'HIGH', '.env.local without .gitignore rule not reported')
+    expect(!first.findings.some((f: any) => /node_modules/.test(f.file ?? '') || ((f.line ?? 0) >= 6 && f.file === 'src/config.js')), 'placeholder or node_modules reported')
+    expect(!first.findings.some((f: any) => /^\.env/.test(f.file ?? '') && !/^env-/.test(f.rule)), '.env file contents were read')
+    expect(first.summary.envFiles.includes('.env') && first.summary.envFiles.includes('.env.local') && !first.summary.envFiles.includes('.env.example'), `env files listed wrong: ${first.summary.envFiles}`)
+    expect(first.findings[0]?.severity === 'CRITICAL' && first.findings.every((f: any) => f.isNew), 'findings not sorted or not marked new')
+    expect(/…/.test(found('github-token', 'src/config.js')?.evidence ?? '') && /36|40/.test(found('github-token', 'src/config.js').evidence), 'evidence not masked')
+  }
+
+  // A second scan after a fix: one fixed, one new.
+  write('src/config.js', config(false))
+  write('src/more.js', `export const clientSecret = "${generic3}"`)
+  const second = (await call('security:scanSecrets', { projectId: project.id })).data
+  expect(second?.ok === true && second.summary.resolvedCount === 1 && second.summary.newCount === 1, `rescan new/fixed wrong: ${JSON.stringify(second?.summary)}`)
+  expect(second?.findings?.filter((f: any) => f.isNew).map((f: any) => f.file).join() === 'src/more.js', 'wrong finding marked new')
+  const listed = (await call('security:projectScans')).data?.find((p: any) => p.projectId === project.id)
+  expect(listed?.lastScan?.id === second?.scanId && listed.folderFound === true, 'project list does not show the latest scan')
+  expect((await call('security:projectScans')).data?.find((p: any) => p.projectId === gone.id)?.folderFound === false, 'missing folder not shown')
+  const old = (await call('security:findings', { scanId: first?.scanId })).data
+  expect(old?.length === 9 && old.every((f: any) => f.isNew), 'first scan history wrong')
+  const after = (await call('security:report')).data?.checks.find((c: any) => c.key === 'secret-scan')
+  expect(after?.status === 'problem' && /critical/.test(after.detail), `secret-scan check after scanning wrong: ${JSON.stringify(after)}`)
+
+  // No secret value anywhere: screen data, saved findings, audit log. Files unchanged.
+  const savedFindings = JSON.stringify(await prisma.securityFinding.findMany({ where: { scan: { projectId: project.id } } }))
+  const savedScans = JSON.stringify(await prisma.securityScan.findMany({ where: { projectId: project.id } }))
+  const audits = await prisma.auditLog.findMany({ where: { action: 'security.secretScan', targetId: project.id } })
+  const everything = JSON.stringify([first, second, old, listed]) + savedFindings + savedScans + JSON.stringify(audits)
+  const leaked = secrets.filter((s) => everything.includes(s))
+  expect(leaked.length === 0, `${leaked.length} secret value(s) leaked into results or the database`)
+  expect(audits.length === 2, 'secret scans not audit-logged')
+  expect(fs.readFileSync(join(base, '.env'), 'utf8') === `GITHUB_TOKEN=${envSecret}\n` && fs.readFileSync(join(base, '.gitignore'), 'utf8') === 'node_modules\n', 'project files were changed')
+
+  // UI: the Security tab lists the project and shows findings.
+  await win.webContents.reload()
+  let shown: any = null
+  for (let i = 0; i < 120 && !(shown?.rows > 0); i++) {
+    await new Promise((r) => setTimeout(r, 250))
+    shown = await win.webContents.executeJavaScript(`(() => {
+      const tab = [...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'Security');
+      if (tab && !document.querySelector('[data-testid=security-panel]')) tab.click();
+      const card = document.querySelector('[data-testid="scan-project-${project.id}"]');
+      const btn = card?.querySelector('[data-testid=scan-show]');
+      if (btn && !card.querySelector('[data-testid=scan-findings]')) btn.click();
+      return { card: card?.textContent ?? '', rows: card?.querySelectorAll('[data-testid=finding-row]').length ?? 0 };
+    })()`)
+  }
+  expect(shown?.rows === 9 && /4 Critical/.test(shown.card) && /1 new, 1 fixed/.test(shown.card), `scan results not shown: ${JSON.stringify(shown).slice(0, 300)}`)
+  expect(!secrets.some((s) => shown?.card.includes(s)), 'secret value shown on screen')
+  await win.webContents.executeJavaScript(`document.querySelector('[data-testid="scan-project-${project.id}"]')?.scrollIntoView()`)
+  await screenshot(win, 'secret-scan')
+  await call('auth:logout')
+
+  await prisma.project.deleteMany({ where: { id: { in: [project.id, gone.id] } } })
+  try {
+    const clear = (d: string): void => {
+      for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+        if (e.isDirectory()) clear(join(d, e.name))
+        else fs.chmodSync(join(d, e.name), 0o666)
+      }
+    }
+    clear(base)
+    fs.rmSync(base, { recursive: true, force: true, maxRetries: 3 })
+  } catch (e) {
+    console.log(`[smoke] could not remove test folder ${base}: ${String(e)}`)
+  }
+
+  console.log(`SMOKE_SECRETS ${failures.length ? 'issues' : 'ok'}`)
+  return failures
+}
+
 /** Phase 3 step 3: per-project databases with their own login, isolated from DDCC's data. */
 async function smokeTestProjectDatabases(win: BrowserWindow): Promise<string[]> {
   const failures: string[] = []
@@ -1845,6 +2005,7 @@ async function smokeTestDatabase(win: BrowserWindow): Promise<string[]> {
   if (restarted.state === 'running') failures.push(...(await smokeTestProjectDatabases(win)))
   if (restarted.state === 'running') failures.push(...(await smokeTestProjects(win)))
   if (restarted.state === 'running') failures.push(...(await smokeTestSecurity(win)))
+  if (restarted.state === 'running') failures.push(...(await smokeTestSecretScan(win)))
 
   const stoppedAgain = await stopDatabase()
   if (stoppedAgain.state !== 'stopped') failures.push('database did not stop after restart')
@@ -1961,6 +2122,9 @@ function registerHandlers(): void {
   handle('security:audit', (req) => auditLog(req))
   handle('security:endSession', (req, { actor }) => endSession(actor!, req))
   handle('security:unlock', (req, { actor }) => unlockSignIn(actor!, req))
+  handle('security:projectScans', () => projectScans())
+  handle('security:scanSecrets', (req, { actor }) => scanProjectSecrets(actor!, req))
+  handle('security:findings', (req) => scanFindings(req))
   handle('runtimes:fixPlan', (req, { actor }) => getFixPlan(actor!, req))
   handle('runtimes:install', (req, { actor }) => startInstall(actor!, req))
   handle('runtimes:jobs', () => listInstallJobs())

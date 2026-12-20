@@ -6,6 +6,7 @@ import { AUTH_RULES, lockedLogins, unlockLogin, type Actor } from '../auth/auth-
 import { allowlistSummary } from '../core/safe-exec'
 import { getPrisma } from '../database/client'
 import { getDbStatus } from '../database/postgres-manager'
+import { secretScanStatus } from './scans'
 
 const LOCAL = new Set(['127.0.0.1', 'localhost', '::1'])
 
@@ -46,7 +47,8 @@ export async function securityReport(actor: Actor): Promise<SecurityReport> {
   const repeated = [...counts.entries()].filter(([, n]) => n >= AUTH_RULES.maxFailures).map(([l]) => l)
   const locked = lockedLogins()
   const db = getDbStatus()
-  const windowSafe = windowPrefs.length > 0 && windowPrefs.every((p) => p.contextIsolation === true && p.sandbox === true && !p.nodeIntegration && p.webSecurity !== false)
+  const secretStatus = await secretScanStatus()
+  const windowSafe =windowPrefs.length > 0 && windowPrefs.every((p) => p.contextIsolation === true && p.sandbox === true && !p.nodeIntegration && p.webSecurity !== false)
   const allow = allowlistSummary()
 
   const checks: SecurityCheck[] = [
@@ -127,8 +129,12 @@ export async function securityReport(actor: Actor): Promise<SecurityReport> {
     {
       key: 'secret-scan',
       label: 'Secrets in project code',
-      status: 'info',
-      detail: 'Scanning project files for passwords and keys written into the code comes in the next step.'
+      status: !secretStatus.scanned ? 'info' : secretStatus.critical ? 'problem' : secretStatus.high || secretStatus.other ? 'warning' : 'ok',
+      detail: !secretStatus.projects
+        ? 'No projects yet. Add a project, then scan it below.'
+        : !secretStatus.scanned
+          ? `None of the ${secretStatus.projects} project(s) has been scanned yet. Use "Scan" below.`
+          : `${secretStatus.scanned} of ${secretStatus.projects} project(s) scanned. Latest results: ${secretStatus.critical} critical, ${secretStatus.high} high, ${secretStatus.other} medium/low.`
     },
     {
       key: 'dependencies',

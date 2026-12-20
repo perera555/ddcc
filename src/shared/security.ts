@@ -63,6 +63,51 @@ export interface AuditPage {
   nextCursor: string | null
 }
 
+// ── Scans and findings ──────────────────────────────────────────────────────
+
+export type SeverityKey = 'CRITICAL' | 'HIGH' | 'MEDIUM' | 'LOW' | 'INFO'
+export const SEVERITIES: Array<{ key: SeverityKey; label: string }> = [
+  { key: 'CRITICAL', label: 'Critical' },
+  { key: 'HIGH', label: 'High' },
+  { key: 'MEDIUM', label: 'Medium' },
+  { key: 'LOW', label: 'Low' },
+  { key: 'INFO', label: 'Informational' }
+]
+
+export interface FindingRow {
+  id: string
+  severity: SeverityKey
+  rule: string
+  title: string
+  file: string | null
+  line: number | null
+  /** Masked, never the full secret. */
+  evidence: string | null
+  recommendation: string
+  /** Not in the previous scan of this project. */
+  isNew: boolean
+}
+
+export interface ScanSummary {
+  counts: Record<SeverityKey, number>
+  filesChecked: number
+  /** True when the file or time limit stopped the scan early. */
+  truncated: boolean
+  newCount: number
+  resolvedCount: number
+  envFiles: string[]
+}
+
+export interface ProjectScanRow {
+  projectId: string
+  projectName: string
+  rootPath: string | null
+  folderFound: boolean
+  lastScan: { id: string; at: string; ok: boolean; summary: ScanSummary | null; error: string | null } | null
+}
+
+export type ScanSecretsResult = { ok: true; scanId: string; summary: ScanSummary; findings: FindingRow[] } | { ok: false; error: string }
+
 /** Removes values whose key looks secret, at any depth. */
 export function redact(value: unknown, depth = 0): unknown {
   if (depth > 6) return '…'
