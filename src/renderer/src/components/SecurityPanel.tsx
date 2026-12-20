@@ -3,6 +3,7 @@ import { SCAN_KINDS, SEVERITIES } from '../../../shared/security'
 import type { AuditRow, CheckStatus, FindingRow, ProjectScanRow, ScanInfo, ScanKind, SecurityReport } from '../../../shared/security'
 import { FindingsTable, SEV_CLS } from './FindingsTable'
 import { ALERT_RULES, PROJECT_INTERVALS, WEBSITE_INTERVALS, intervalLabel, type AlertCentre, type AlertSettings } from '../../../shared/alerts'
+import { REPORT_FORMATS, type ReportFormat, type ReportScope } from '../../../shared/reports'
 import { callBackend } from '../lib/backend'
 
 const STATUS: Record<CheckStatus, { icon: string; word: string; cls: string }> = {
@@ -126,12 +127,75 @@ export default function SecurityPanel() {
 
           <AlertsSection />
 
+          <ReportsSection />
+
           <ProjectScans onScanned={() => void load()} />
 
           <AuditLog />
         </>
       )}
     </section>
+  )
+}
+
+/** Save the latest results as a PDF, HTML or CSV report. */
+function ReportsSection() {
+  const [targets, setTargets] = useState<Array<{ value: string; label: string }>>([])
+  const [target, setTarget] = useState('all')
+  const [busy, setBusy] = useState<ReportFormat | null>(null)
+  const [done, setDone] = useState<{ text: string; path?: string; error?: boolean } | null>(null)
+  useEffect(() => {
+    void (async () => {
+      const [w, p] = await Promise.all([callBackend('websites:list', { archived: false }), callBackend('security:projectScans')])
+      setTargets([
+        ...(w.ok ? w.data.map((s) => ({ value: `website:${s.id}`, label: `Website: ${s.name}` })) : []),
+        ...(p.ok ? p.data.map((x) => ({ value: `project:${x.projectId}`, label: `Project: ${x.projectName}` })) : [])
+      ])
+    })()
+  }, [])
+  const save = async (format: ReportFormat): Promise<void> => {
+    setBusy(format)
+    setDone(null)
+    const [scope, id] = target === 'all' ? ['all', undefined] : (target.split(':') as [ReportScope, string])
+    const r = await callBackend('reports:export', { scope: scope as ReportScope, id, format })
+    setBusy(null)
+    if (!r.ok) setDone({ text: r.error, error: true })
+    else if (!r.data.ok) setDone(r.data.cancelled ? null : { text: r.data.error, error: true })
+    else setDone({ text: `Saved ${r.data.path} (${r.data.findings} finding(s), ${Math.max(1, Math.round(r.data.bytes / 1024))} KB).`, path: r.data.path })
+  }
+  return (
+    <div data-testid="reports-section">
+      <h3 className="mb-1 font-semibold">Reports</h3>
+      <p className="mb-2 text-xs text-slate-400">
+        The latest saved results of website checks and project scans, with what to do for each finding. Secret values are never included (masked hints only).
+        You choose where the file is saved.
+      </p>
+      <div className="flex flex-wrap items-center gap-2 text-sm">
+        <select className="rounded-md border border-slate-600 bg-slate-900 px-2 py-1 text-sm" value={target} onChange={(e) => setTarget(e.target.value)} data-testid="report-target">
+          <option value="all">All websites and projects</option>
+          {targets.map((t) => (
+            <option key={t.value} value={t.value}>
+              {t.label}
+            </option>
+          ))}
+        </select>
+        {REPORT_FORMATS.map((f) => (
+          <button key={f.key} className="btn-secondary text-sm" title={f.detail} disabled={busy !== null} onClick={() => void save(f.key)} data-testid={`report-save-${f.key}`}>
+            {busy === f.key ? 'Saving…' : `Save ${f.label}`}
+          </button>
+        ))}
+      </div>
+      {done && (
+        <p className={`mt-2 text-sm ${done.error ? 'text-red-400' : 'text-emerald-300'}`} data-testid="report-result">
+          {done.text}
+          {done.path && (
+            <button className="btn-secondary ml-2 text-xs" onClick={() => void callBackend('reports:show', { path: done.path! })}>
+              Show in folder
+            </button>
+          )}
+        </p>
+      )}
+    </div>
   )
 }
 

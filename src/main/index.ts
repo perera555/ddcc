@@ -21,6 +21,7 @@ import { getUserDetail } from './users/user-detail'
 import { adminOverview, markNotificationsRead, userOverview } from './users/overview'
 import { auditLog, endSession, recordWindowPreferences, securityReport, unlockSignIn } from './security/security'
 import { projectScans, scanFindings, scanProjectPackages, scanProjectSecrets } from './security/scans'
+import { exportReport, showReport } from './security/reports'
 import { alertCentre, markAlertsRead, saveAlertSettings, startScheduler, stopScheduler } from './security/alerts'
 import { addWebsite, checkAllWebsites, checkWebsite, listWebsites, openWebsite, setWebsiteArchived, updateWebsite, websiteHistory } from './websites/websites'
 import { addProject, listCloneJobs, listProjects, pickFolder, scanProject, startClone } from './projects/projects'
@@ -2341,6 +2342,84 @@ async function smokeTestSslDns(win: BrowserWindow): Promise<string[]> {
   return failures
 }
 
+/** Phase 12 step 8: security reports (HTML, CSV, PDF) from saved results. */
+async function smokeTestReports(win: BrowserWindow): Promise<string[]> {
+  const failures: string[] = []
+  const call = (channel: string, req?: unknown): Promise<any> =>
+    win.webContents.executeJavaScript(`window.ddcc.invoke(${JSON.stringify(channel)}, ${JSON.stringify(req ?? null)})`)
+  const expect = (cond: boolean, msg: string): void => {
+    if (!cond) failures.push(msg)
+  }
+  const fs = await import('node:fs/promises')
+  const prisma = (await import('./database/client')).getPrisma()
+  const rp = await import('./security/reports')
+  const dir = join(app.getPath('temp'), `ddcc-reports-${process.pid}`)
+  await fs.mkdir(dir, { recursive: true })
+  rp.setReportTestDir(dir)
+
+  // A website with a saved check (no network needed), including text that must not run in HTML or as a spreadsheet formula.
+  const owner = await prisma.user.findUniqueOrThrow({ where: { username: 'owner' } })
+  const site = await prisma.website.create({ data: { name: 'Report <Shop>', url: 'https://report.test', domain: 'report.test', ownershipConfirmedAt: new Date(), ownershipConfirmedById: owner.id } })
+  const summary = { counts: { CRITICAL: 0, HIGH: 1, MEDIUM: 1, LOW: 0, INFO: 0 }, filesChecked: 0, truncated: false, newCount: 2, resolvedCount: 0,
+    site: { status: 'up', statusCode: 200, responseMs: 120, totalMs: 130, finalUrl: 'https://report.test/', redirects: [], https: 'ok', httpsDetail: null, headers: [{ name: 'HSTS', present: true, ok: true, value: null }, { name: 'CSP', present: false, ok: false, value: null }], cookies: 0, error: null,
+      ssl: { valid: true, error: null, subject: 'report.test', issuer: 'R11', validFrom: null, validTo: '2027-03-01T00:00:00.000Z', daysLeft: 70, altNames: [], protocol: 'TLSv1.3' } } }
+  await prisma.securityScan.create({ data: { kind: 'website', websiteId: site.id, ok: true, summary: summary as never, findings: { create: [
+    { severity: 'HIGH', rule: 'x-test', title: '=HYPERLINK("http://evil")', file: 'https://report.test/', evidence: '<script>alert(1)</script>', recommendation: 'Fix it', fingerprint: 'r1' },
+    { severity: 'MEDIUM', rule: 'csp-missing', title: 'No Content-Security-Policy', file: null, evidence: null, recommendation: 'Add a CSP', fingerprint: 'r2' }
+  ] } } })
+
+  // Permissions.
+  expect(!(await call('reports:export', { scope: 'all', format: 'html' })).ok, 'report saved while signed out')
+  await call('auth:login', { mode: 'user', login: 'expiring', password: 'Us3r-Passw0rd!' })
+  expect(!(await call('reports:export', { scope: 'all', format: 'html' })).ok, 'normal user saved a report')
+  await call('auth:logout')
+  await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+
+  expect(!(await call('reports:export', { scope: 'all', format: 'docx' })).data?.ok && !(await call('reports:export', { scope: 'website', id: 'nope', format: 'html' })).data?.ok &&
+    !(await call('reports:export', { scope: 'project', format: 'csv' })).data?.ok, 'bad report request accepted')
+
+  const html = (await call('reports:export', { scope: 'website', id: site.id, format: 'html' })).data
+  const htmlText = html?.ok ? await fs.readFile(html.path, 'utf8') : ''
+  expect(html?.ok && html.findings === 2 && html.path.startsWith(dir) && /Report &lt;Shop&gt;/.test(htmlText) && /&lt;script&gt;alert\(1\)&lt;\/script&gt;/.test(htmlText) && !/<script/i.test(htmlText) &&
+    /default-src 'none'/.test(htmlText) && /70 days left/.test(htmlText) && /1 of 2 in place/.test(htmlText) && /2 open finding/.test(htmlText),
+    `HTML report wrong: ${JSON.stringify(html)} ${htmlText.slice(0, 200)}`)
+  const csv = (await call('reports:export', { scope: 'website', id: site.id, format: 'csv' })).data
+  const csvText = csv?.ok ? await fs.readFile(csv.path, 'utf8') : ''
+  const lines = csvText.replace(/^\ufeff/, '').trim().split('\r\n')
+  expect(csv?.ok && csvText.startsWith('\ufeff') && lines.length === 3 && /^"Type","Name","Severity"/.test(lines[0]!) && lines[1]!.includes(`"'=HYPERLINK(""http://evil"")"`) && /"High"/.test(lines[1]!) && /"Medium"/.test(lines[2]!),
+    `CSV report wrong: ${csvText.slice(0, 400)}`)
+  const pdf = (await call('reports:export', { scope: 'all', format: 'pdf' })).data
+  const pdfBytes = pdf?.ok ? await fs.readFile(pdf.path) : Buffer.alloc(0)
+  expect(pdf?.ok && pdfBytes.subarray(0, 5).toString() === '%PDF-' && pdfBytes.length > 5000 && pdf.findings >= 2, `PDF report wrong: ${JSON.stringify(pdf)} ${pdfBytes.length}`)
+  expect((await prisma.auditLog.count({ where: { action: 'security.reportExported' } })) === 3, 'reports not audit-logged')
+  expect((await call('reports:show', { path: html.path })).data?.ok && !(await call('reports:show', { path: 'C:\\Windows\\notepad.exe' })).data?.ok, 'show-in-folder check wrong')
+
+  // UI: Security tab › Reports › Save HTML.
+  await win.webContents.reload()
+  let result = ''
+  for (let i = 0; i < 120 && !/Saved/.test(result); i++) {
+    await new Promise((res) => setTimeout(res, 250))
+    result = await win.webContents.executeJavaScript(`(() => {
+      const tab = [...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'Security');
+      if (tab && !document.querySelector('[data-testid=security-panel]')) tab.click();
+      const btn = document.querySelector('[data-testid=report-save-html]');
+      const out = document.querySelector('[data-testid=report-result]')?.textContent ?? '';
+      if (btn && !out && !btn.disabled && !window.__reportClicked) { window.__reportClicked = true; btn.click(); }
+      return out;
+    })()`)
+  }
+  expect(/Saved .*\.html \(\d+ finding/.test(result), `report UI wrong: ${result}`)
+  await win.webContents.executeJavaScript(`document.querySelector('[data-testid=reports-section]')?.scrollIntoView()`)
+  await screenshot(win, 'reports')
+  await call('auth:logout')
+
+  rp.setReportTestDir(null)
+  await fs.rm(dir, { recursive: true, force: true })
+  await prisma.website.deleteMany({})
+  console.log(`SMOKE_REPORTS ${failures.length ? 'issues' : 'ok'}`)
+  return failures
+}
+
 /** Phase 12 step 7: alerts (no repeats, rule switches) and the automatic check schedule. */
 async function smokeTestAlerts(win: BrowserWindow): Promise<string[]> {
   const failures: string[] = []
@@ -2926,6 +3005,7 @@ async function smokeTestDatabase(win: BrowserWindow): Promise<string[]> {
   if (restarted.state === 'running') failures.push(...(await smokeTestSiteChecks(win)).map((f) => `site checks: ${f}`))
   if (restarted.state === 'running') failures.push(...(await smokeTestSslDns(win)).map((f) => `ssl/dns: ${f}`))
   if (restarted.state === 'running') failures.push(...(await smokeTestAlerts(win)).map((f) => `alerts: ${f}`))
+  if (restarted.state === 'running') failures.push(...(await smokeTestReports(win)).map((f) => `reports: ${f}`))
 
   const stoppedAgain = await stopDatabase()
   if (stoppedAgain.state !== 'stopped') failures.push('database did not stop after restart')
@@ -3057,6 +3137,8 @@ function registerHandlers(): void {
   handle('alerts:centre', () => alertCentre())
   handle('alerts:saveSettings', (req, { actor }) => saveAlertSettings(actor!, req))
   handle('alerts:markRead', (req) => markAlertsRead(req))
+  handle('reports:export', (req, { actor }) => exportReport(actor!, req))
+  handle('reports:show', (req) => showReport(req))
   handle('runtimes:fixPlan', (req, { actor }) => getFixPlan(actor!, req))
   handle('runtimes:install', (req, { actor }) => startInstall(actor!, req))
   handle('runtimes:jobs', () => listInstallJobs())

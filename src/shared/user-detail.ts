@@ -54,6 +54,7 @@ export const ACTION_LABELS: Record<string, string> = {
   'website.restored': 'Restored a website',
   'website.checked': 'Checked a website',
   'security.alertSettings': 'Changed alert and schedule settings',
+  'security.reportExported': 'Saved a security report',
   'database.created': 'Created a project database',
   'database.externalAdded': 'Connected an external database',
   'runtime.installStarted': 'Started installing a tool',
