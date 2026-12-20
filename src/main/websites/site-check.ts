@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto'
 import type { SeverityKey } from '../../shared/security'
-import type { HeaderResult, SiteCheckSummary, SiteStatus } from '../../shared/websites'
+import type { DnsSummary, HeaderResult, SiteCheckSummary, SiteStatus } from '../../shared/websites'
 import type { SecretHit } from '../security/secret-scan'
+import { checkDns, checkDomain, checkSsl } from './ssl-dns'
 
 /**
  * Website check: one ordinary visit, like a browser (GET, follows redirects), plus one visit to the
@@ -164,7 +165,7 @@ export interface SiteCheck {
 }
 
 /** Runs the check for one website address. Never throws: network problems become a "down" result. */
-export async function checkSite(url: string, hosting: string | null): Promise<SiteCheck> {
+export async function checkSite(url: string, hosting: string | null, previousDns: DnsSummary | null = null): Promise<SiteCheck> {
   const u = new URL(url)
   const hits: Hit[] = []
   const site: SiteCheckSummary = {
@@ -256,6 +257,23 @@ export async function checkSite(url: string, hosting: string | null): Promise<Si
         site.httpsDetail = `The http:// check failed: ${msg}`
       }
     }
+  }
+
+  // Certificate, DNS and domain registration (public information; skipped for local addresses).
+  if (!isLocalHost(u.hostname)) {
+    const [ssl, dns, domain] = await Promise.all([
+      u.protocol === 'https:' ? checkSsl(u.hostname) : Promise.resolve(null),
+      checkDns(u.hostname, previousDns),
+      checkDomain(u.hostname)
+    ])
+    site.ssl = ssl?.ssl ?? null
+    site.dns = dns.dns
+    site.domain = domain.domain
+    hits.push(...(ssl?.hits ?? []), ...dns.hits, ...domain.hits)
+  } else {
+    site.ssl = null
+    site.dns = null
+    site.domain = null
   }
 
   const fp = (h: Hit): string => createHash('sha256').update(`website|${u.origin}${u.pathname}|${h.rule}`).digest('hex')

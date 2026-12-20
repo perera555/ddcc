@@ -93,6 +93,14 @@ export default function WebsitesPanel({ onOpenSecurity }: { onOpenSecurity: () =
     { key: 'production', label: 'Production', value: active.filter((s) => s.environment === 'PRODUCTION').length },
     { key: 'up', label: 'Up at last check', value: active.filter((s) => s.lastCheck && s.lastCheck.site.status !== 'down').length },
     { key: 'down', label: 'Down at last check', value: active.filter((s) => s.lastCheck?.site.status === 'down').length },
+    {
+      key: 'expiring',
+      label: 'SSL or domain problem / ≤ 30 days',
+      value: active.filter((s) => {
+        const c = s.lastCheck?.site
+        return !!c && ((c.ssl && (!c.ssl.valid || (c.ssl.daysLeft ?? 99) <= 30)) || (c.domain?.daysLeft ?? 99) <= 30)
+      }).length
+    },
     { key: 'linked', label: 'Linked to a project', value: active.filter((s) => s.projectId).length },
     { key: 'issues', label: 'Critical / high (sites + projects)', value: active.reduce((n, s) => n + serious(s), 0) }
   ]
@@ -150,8 +158,8 @@ export default function WebsitesPanel({ onOpenSecurity }: { onOpenSecurity: () =
       </div>
       <p className="text-xs text-slate-400">
         The sites you manage and protect. Only add sites you own or have permission to test. "Check now" visits the site like a browser: is it up, how fast
-        it answers, does http:// move to https://, and which security headers it sends (no attack tests, nothing is changed). SSL, DNS and domain checks and
-        automatic checks on a schedule come in the next steps.
+        it answers, does http:// move to https://, which security headers it sends, the SSL certificate, DNS records (with change detection) and the
+        domain's expiry from the public registry (no attack tests, nothing is changed). Automatic checks on a schedule come with alerts in the next step.
       </p>
       {message && (
         <p className="text-sm text-slate-300" role="status" data-testid="websites-message">
@@ -159,7 +167,7 @@ export default function WebsitesPanel({ onOpenSecurity }: { onOpenSecurity: () =
         </p>
       )}
 
-      <div className="grid grid-cols-2 gap-3 md:grid-cols-3 lg:grid-cols-6" data-testid="website-tiles">
+      <div className="grid grid-cols-2 gap-3 md:grid-cols-4 lg:grid-cols-7" data-testid="website-tiles">
         {tiles.map((t) => (
           <div key={t.key} className="rounded-lg border border-slate-700 bg-slate-800/60 p-3" data-testid={`website-tile-${t.key}`}>
             <div className="text-2xl font-semibold">{t.value}</div>
@@ -342,6 +350,7 @@ function SiteDetails({ s, findings, onClose }: { s: WebsiteRow; findings: Findin
               />
             </div>
             {c.site.error && <p className="mt-3 text-sm text-red-300">{c.site.error}</p>}
+            <SslDnsDomain c={c.site} />
             {c.site.redirects.length > 0 && (
               <p className="mt-3 text-xs break-all text-slate-400" data-testid="website-redirects">
                 Redirects: {c.site.redirects.map((h) => `${h.url} (${h.status})`).join(' → ')} → {c.site.finalUrl}
@@ -401,6 +410,83 @@ function SiteDetails({ s, findings, onClose }: { s: WebsiteRow; findings: Findin
   )
 }
 
+function ExpiryText({ label, valid, days }: { label: string; valid: boolean; days: number | null }) {
+  const cls = !valid || (days !== null && days < 0) ? 'text-red-300' : days !== null && days <= 14 ? 'text-orange-300' : days !== null && days <= 30 ? 'text-amber-300' : 'text-slate-300'
+  const text = !valid ? 'not valid' : days === null ? 'no date' : days < 0 ? `expired ${-days} d ago` : `${days} days left`
+  return (
+    <span className={cls}>
+      {label}: {text}
+    </span>
+  )
+}
+
+function SslDnsDomain({ c }: { c: NonNullable<WebsiteRow['lastCheck']>['site'] }) {
+  if (!c.ssl && !c.dns && !c.domain) return null
+  const row = (k: string, v: React.ReactNode): React.ReactNode => (
+    <div className="flex gap-2 text-xs">
+      <span className="w-24 shrink-0 text-slate-400">{k}</span>
+      <span className="min-w-0 break-all text-slate-200">{v}</span>
+    </div>
+  )
+  return (
+    <div className="mt-4 grid gap-3 md:grid-cols-3">
+      <div className="rounded-lg border border-slate-700 bg-slate-900/40 p-3" data-testid="website-ssl">
+        <h4 className="mb-1 text-sm font-semibold">SSL certificate</h4>
+        {!c.ssl ? (
+          <p className="text-xs text-slate-400">Not checked (http or local address).</p>
+        ) : (
+          <>
+            {row('Status', c.ssl.valid ? <span className="text-emerald-300">✓ Valid</span> : <span className="text-red-300">✕ {c.ssl.error ?? 'Not valid'}</span>)}
+            {row('Expires', c.ssl.validTo ? <ExpiryText label={c.ssl.validTo.slice(0, 10)} valid={c.ssl.valid} days={c.ssl.daysLeft} /> : '—')}
+            {row('Issuer', c.ssl.issuer ?? '—')}
+            {row('Protocol', c.ssl.protocol ?? '—')}
+            {row('Names', c.ssl.altNames.slice(0, 6).join(', ') || c.ssl.subject || '—')}
+          </>
+        )}
+      </div>
+      <div className="rounded-lg border border-slate-700 bg-slate-900/40 p-3" data-testid="website-domain">
+        <h4 className="mb-1 text-sm font-semibold">Domain</h4>
+        {!c.domain ? (
+          <p className="text-xs text-slate-400">Not checked (local address).</p>
+        ) : (
+          <>
+            {row('Domain', c.domain.domain)}
+            {c.domain.available ? (
+              <>
+                {row('Expires', c.domain.expires ? <ExpiryText label={c.domain.expires.slice(0, 10)} valid days={c.domain.daysLeft} /> : '—')}
+                {row('Registrar', c.domain.registrar ?? '—')}
+                {row('Lock', c.domain.status.some((x) => /transfer prohibited/.test(x)) ? <span className="text-emerald-300">✓ Transfer lock on</span> : <span className="text-amber-300">! Off or unknown</span>)}
+              </>
+            ) : null}
+            {c.domain.note && <p className="mt-1 text-xs text-slate-400">{c.domain.note}</p>}
+          </>
+        )}
+      </div>
+      <div className="rounded-lg border border-slate-700 bg-slate-900/40 p-3" data-testid="website-dns">
+        <h4 className="mb-1 text-sm font-semibold">DNS</h4>
+        {!c.dns ? (
+          <p className="text-xs text-slate-400">Not checked (local address).</p>
+        ) : c.dns.error ? (
+          <p className="text-xs text-amber-300">{c.dns.error}</p>
+        ) : (
+          <>
+            {(['A', 'AAAA', 'CNAME', 'NS', 'MX'] as const).map((t) => c.dns!.records[t].length > 0 && <div key={t}>{row(t, c.dns!.records[t].slice(0, 4).join(', '))}</div>)}
+            {row('SPF', c.dns.spf ? <span className="text-emerald-300">✓</span> : <span className="text-amber-300">none</span>)}
+            {row('DMARC', c.dns.dmarc ? <span className="text-emerald-300">✓ {/p=(\w+)/.exec(c.dns.dmarc)?.[1] ?? ''}</span> : <span className="text-amber-300">none</span>)}
+            {row('CAA', c.dns.records.CAA.length ? '✓' : 'none')}
+            {c.dns.changes.length > 0 && (
+              <p className="mt-1 text-xs text-amber-300" data-testid="website-dns-changes">
+                ! Changed since the check before: {c.dns.changes.map((x) => x.type).join(', ')}
+              </p>
+            )}
+            {c.dns.via && <p className="mt-1 text-[11px] text-slate-500">Read through {c.dns.via}.</p>}
+          </>
+        )}
+      </div>
+    </div>
+  )
+}
+
 function Tile({ label, value, sub }: { label: string; value: React.ReactNode; sub?: string }) {
   return (
     <div className="rounded-lg border border-slate-700 bg-slate-900/50 p-3">
@@ -444,6 +530,13 @@ function SiteCard(props: {
         <div>
           <StatusLine s={s} />
         </div>
+        {s.lastCheck && (s.lastCheck.site.ssl || s.lastCheck.site.domain) && (
+          <div className="text-slate-300" data-testid="website-expiry">
+            {s.lastCheck.site.ssl && <ExpiryText label="SSL" valid={s.lastCheck.site.ssl.valid} days={s.lastCheck.site.ssl.daysLeft} />}
+            {s.lastCheck.site.ssl && s.lastCheck.site.domain && ' · '}
+            {s.lastCheck.site.domain && (s.lastCheck.site.domain.available ? <ExpiryText label="Domain" valid days={s.lastCheck.site.domain.daysLeft} /> : <span className="text-slate-500">Domain: expiry not public</span>)}
+          </div>
+        )}
         {s.lastCheck && (
           <div className="flex flex-wrap items-center gap-1 text-slate-300" data-testid="website-check-counts">
             Site check:{' '}

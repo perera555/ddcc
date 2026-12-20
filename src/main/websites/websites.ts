@@ -210,7 +210,10 @@ export async function checkWebsite(actor: Actor, req: { id?: unknown } | undefin
   checking.add(site.id)
   try {
     const started = new Date()
-    const r = await checkSite(site.url, site.hosting)
+    // DNS changes are found by comparing with the last check that read DNS successfully.
+    const recent = await prisma.securityScan.findMany({ where: { websiteId: site.id, kind: 'website', ok: true }, orderBy: { startedAt: 'desc' }, take: 20, select: { summary: true } })
+    const previousDns = recent.map((x) => (x.summary as ScanSummary | null)?.site?.dns).find((d) => d && !d.error) ?? null
+    const r = await checkSite(site.url, site.hosting, previousDns)
     const saved = await saveScan(
       actor,
       { id: site.id, name: site.name, type: 'Website' },

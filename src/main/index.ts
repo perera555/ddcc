@@ -2169,6 +2169,177 @@ async function smokeTestWebsites(win: BrowserWindow): Promise<string[]> {
   return failures
 }
 
+/** A DNS stand-in with a healthy set of records (SPF, DMARC, CAA, name servers); the A records can change between calls. */
+function goodDnsFake(a: () => string[]): any {
+  return {
+    resolve4: async () => a(),
+    resolve6: async () => [],
+    resolveCname: async () => [],
+    resolveMx: async () => [],
+    resolveNs: async () => ['ns1.example.net', 'ns2.example.net'],
+    resolveTxt: async (name: string) => (name.startsWith('_dmarc.') ? [['v=DMARC1; p=reject']] : [['v=spf1 -all']]),
+    resolveCaa: async () => [{ critical: 0, issue: 'letsencrypt.org' }]
+  }
+}
+
+/** Phase 12 step 6: SSL certificate, DNS (with change detection) and domain expiry (RDAP). */
+async function smokeTestSslDns(win: BrowserWindow): Promise<string[]> {
+  const failures: string[] = []
+  const call = (channel: string, req?: unknown): Promise<any> =>
+    win.webContents.executeJavaScript(`window.ddcc.invoke(${JSON.stringify(channel)}, ${JSON.stringify(req ?? null)})`)
+  const expect = (cond: boolean, msg: string): void => {
+    if (!cond) failures.push(msg)
+  }
+  const http = await import('node:http')
+  const prisma = (await import('./database/client')).getPrisma()
+  const sd = await import('./websites/ssl-dns')
+  const sc = await import('./websites/site-check')
+  const day = 86400000
+  const rulesOf = (hits: Array<{ severity: string; rule: string }>): string => hits.map((h) => `${h.severity}:${h.rule}`).sort().join(',')
+
+  // Certificates.
+  const cert = (o: Partial<import('./websites/ssl-dns').CertInfo> & { days?: number }): import('./websites/ssl-dns').CertInfo => ({
+    authorized: true, authError: null, identityError: null, subject: 'shop.example.com', issuer: 'R11', validFrom: new Date(Date.now() - 30 * day).toISOString(),
+    validTo: new Date(Date.now() + (o.days ?? 80) * day + 3600000).toISOString(), altNames: ['shop.example.com'], protocol: 'TLSv1.3', ...o
+  })
+  const c = (o: Parameters<typeof cert>[0]): string => rulesOf(sd.analyseCert(cert(o), 'shop.example.com').hits)
+  expect(c({}) === '' && sd.analyseCert(cert({}), 'x').ssl.valid && sd.analyseCert(cert({ days: 80 }), 'x').ssl.daysLeft === 80, `valid certificate flagged: ${c({})}`)
+  expect(c({ authorized: false, authError: 'CERT_HAS_EXPIRED', days: -3 }) === 'CRITICAL:ssl-cert_has_expired', `expired: ${c({ authorized: false, authError: 'CERT_HAS_EXPIRED', days: -3 })}`)
+  expect(c({ days: 5 }) === 'HIGH:ssl-expiring' && c({ days: 10 }) === 'MEDIUM:ssl-expiring' && c({ days: 20 }) === 'LOW:ssl-expiring' && c({ days: 25 }) === '', 'expiry levels wrong')
+  expect(c({ authorized: false, authError: 'DEPTH_ZERO_SELF_SIGNED_CERT' }) === 'HIGH:ssl-depth_zero_self_signed_cert', 'self-signed wrong')
+  expect(c({ authorized: false, authError: 'UNABLE_TO_VERIFY_LEAF_SIGNATURE' }) === 'MEDIUM:ssl-unable_to_verify_leaf_signature', 'incomplete chain wrong')
+  expect(c({ authorized: false, authError: 'ERR_TLS_CERT_ALTNAME_INVALID' }) === 'HIGH:ssl-name-mismatch' && c({ identityError: "Host: x. is not in the cert's altnames" }) === 'HIGH:ssl-name-mismatch', 'name mismatch wrong')
+  expect(c({ protocol: 'TLSv1.1' }) === 'HIGH:tls-old' && c({ authorized: false, authError: 'SOMETHING_ELSE' }) === 'HIGH:ssl-invalid', 'old protocol or unknown error wrong')
+
+  // DNS.
+  const recs = (o: Partial<Record<import('../shared/websites').DnsRecordType, string[]>>): Record<import('../shared/websites').DnsRecordType, string[]> =>
+    ({ A: ['192.0.2.1'], AAAA: [], CNAME: [], MX: [], NS: ['ns1.x.net'], TXT: ['v=spf1 -all'], CAA: ['issue letsencrypt.org'], ...o })
+  const d = (r: ReturnType<typeof recs>, dmarc: string | null = 'v=DMARC1; p=reject', prev: any = null): string => rulesOf(sd.analyseDns({ domain: 'example.com', records: r, dmarc }, prev).hits)
+  expect(d(recs({})) === '', `healthy DNS flagged: ${d(recs({}))}`)
+  expect(d(recs({ A: [] })) === 'HIGH:dns-no-address', 'missing address not found')
+  expect(d(recs({ MX: ['10 mx.example.com'], TXT: [], CAA: [] }), null) === 'INFO:caa-missing,LOW:dmarc-missing,LOW:spf-missing', `mail domain without SPF/DMARC: ${d(recs({ MX: ['10 mx.example.com'], TXT: [], CAA: [] }), null)}`)
+  expect(d(recs({ TXT: [] }), null) === 'INFO:dmarc-missing,INFO:spf-missing', 'non-mail domain levels wrong')
+  expect(d(recs({ TXT: ['v=spf1 +all'] })) === 'HIGH:spf-plus-all' && d(recs({ TXT: ['v=spf1 ?all'] })) === 'LOW:spf-neutral' && d(recs({}), 'v=DMARC1; p=none') === 'INFO:dmarc-none', 'SPF/DMARC rules wrong')
+  const prev = sd.analyseDns({ domain: 'example.com', records: recs({}), dmarc: 'v=DMARC1; p=reject' }, null).dns
+  const changed = sd.analyseDns({ domain: 'example.com', records: recs({ A: ['203.0.113.9'], TXT: ['v=spf1 -all', 'google-site-verification=abc'] }), dmarc: 'v=DMARC1; p=reject' }, prev)
+  expect(rulesOf(changed.hits) === 'LOW:dns-changed-txt,MEDIUM:dns-changed-a' && /added 203\.0\.113\.9; removed 192\.0\.2\.1/.test(changed.hits.find((h) => h.rule === 'dns-changed-a')!.evidence),
+    `DNS change detection wrong: ${rulesOf(changed.hits)}`)
+  expect(rulesOf(sd.analyseDns({ domain: 'example.com', records: recs({ A: ['203.0.113.9'] }), dmarc: 'v=DMARC1; p=reject' }, { ...prev, error: 'failed' }).hits) === '', 'change reported against a failed lookup')
+  expect(sd.registrableDomain('shop.example.co.uk') === 'example.co.uk' && sd.registrableDomain('www.abc.lk') === 'abc.lk' && sd.registrableDomain('a.b.shop.com.lk') === 'shop.com.lk' && sd.registrableDomain('Example.COM.') === 'example.com',
+    'registrable domain rule wrong')
+
+  // Domain registration (RDAP).
+  const rdap = (days: number | null, status = ['client transfer prohibited']): any => ({
+    events: [{ eventAction: 'registration', eventDate: '2015-01-01T00:00:00Z' }, ...(days === null ? [] : [{ eventAction: 'expiration', eventDate: new Date(Date.now() + days * day + 3600000).toISOString() }])],
+    status, entities: [{ roles: ['registrar'], vcardArray: ['vcard', [['version', {}, 'text', '4.0'], ['fn', {}, 'text', 'Example Registrar Ltd']]] }]
+  })
+  const r = (days: number | null, status?: string[]): string => rulesOf(sd.analyseRdap('example.com', rdap(days, status)).hits)
+  expect(r(200) === '' && sd.analyseRdap('example.com', rdap(200)).domain.registrar === 'Example Registrar Ltd' && sd.analyseRdap('example.com', rdap(200)).domain.daysLeft === 200, 'healthy domain wrong')
+  expect(r(45) === 'LOW:domain-expiring' && r(20) === 'MEDIUM:domain-expiring' && r(10) === 'HIGH:domain-expiring' && r(-2) === 'CRITICAL:domain-expired', 'domain expiry levels wrong')
+  expect(r(200, ['active']) === 'LOW:domain-unlocked' && r(200, ['redemption period']).startsWith('CRITICAL:domain-redemption'), 'lock or redemption wrong')
+  expect(sd.analyseRdap('example.com', rdap(null)).domain.note !== null && r(null) === '', 'missing expiry date not explained')
+
+  // Local registry stand-ins: IANA list + an RDAP server for ".test".
+  let rdapCalls = 0
+  let shopExpiry = 20
+  const rdapServer = http.createServer((req, res) => {
+    rdapCalls++
+    res.setHeader('content-type', 'application/rdap+json')
+    if (req.url === '/dns.json') return res.end(JSON.stringify({ services: [[['test'], [`http://127.0.0.1:${(rdapServer.address() as { port: number }).port}/rdap/`]]] }))
+    if (req.url === '/rdap/domain/shop.test') return res.end(JSON.stringify(rdap(shopExpiry, ['active'])))
+    if (req.url === '/rdap/domain/ok.test') return res.end(JSON.stringify(rdap(300)))
+    res.statusCode = 404
+    res.end('{}')
+  })
+  await new Promise<void>((ok) => rdapServer.listen(0, '127.0.0.1', () => ok()))
+  const rdapPort = (rdapServer.address() as { port: number }).port
+  let aRecords = ['192.0.2.1']
+  let tlsDays = 10
+  sd.setNetworkTestFakes({
+    tls: async (host) => cert({ days: tlsDays, subject: host, altNames: [host] }),
+    dns: goodDnsFake(() => aRecords),
+    rdapBootstrap: `http://127.0.0.1:${rdapPort}/dns.json`
+  })
+  const ok = await sd.checkDomain('www.ok.test')
+  expect(ok.domain.available && ok.domain.domain === 'ok.test' && ok.domain.daysLeft === 300 && ok.hits.length === 0, `RDAP lookup wrong: ${JSON.stringify(ok.domain)}`)
+  const before = rdapCalls
+  await sd.checkDomain('ok.test')
+  expect(rdapCalls === before, 'RDAP answer not cached')
+  const missing = await sd.checkDomain('missing.test')
+  expect(!missing.domain.available && /not found/.test(missing.domain.note ?? ''), 'unknown domain not explained')
+  const noRdap = await sd.checkDomain('site.zz')
+  expect(!noRdap.domain.available && /no public RDAP/.test(noRdap.domain.note ?? '') && noRdap.hits.length === 0, 'TLD without RDAP not explained')
+
+  // Through the app: a site with a certificate and domain close to expiry, then a DNS change.
+  const shop = http.createServer((_req, res) => {
+    res.writeHead(200, { 'strict-transport-security': 'max-age=31536000', 'content-security-policy': "default-src 'self'; frame-ancestors 'self'", 'x-content-type-options': 'nosniff',
+      'referrer-policy': 'no-referrer', 'permissions-policy': 'camera=()' })
+    res.end('shop')
+  })
+  const shopHttp = http.createServer((req, res) => {
+    res.writeHead(301, { location: `https://shop.test${req.url}` })
+    res.end()
+  })
+  await Promise.all([shop, shopHttp].map((s) => new Promise<void>((ok2) => s.listen(0, '127.0.0.1', () => ok2()))))
+  const portOf = (s: import('node:http').Server): number => (s.address() as { port: number }).port
+  sc.setSiteCheckTestRoutes({ 'https://shop.test': `http://127.0.0.1:${portOf(shop)}`, 'http://shop.test': `http://127.0.0.1:${portOf(shopHttp)}` })
+  const owner = await prisma.user.findUniqueOrThrow({ where: { username: 'owner' } })
+  const site = await prisma.website.create({ data: { name: 'Shop', url: 'https://shop.test', domain: 'shop.test', ownershipConfirmedAt: new Date(), ownershipConfirmedById: owner.id } })
+
+  await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+  const first = (await call('websites:check', { id: site.id })).data
+  const s1 = first?.website?.lastCheck?.site
+  expect(first?.ok && rulesOf(first.findings) === 'LOW:domain-unlocked,MEDIUM:domain-expiring,MEDIUM:ssl-expiring', `first check findings: ${first?.ok ? rulesOf(first.findings) : JSON.stringify(first)}`)
+  expect(s1?.ssl?.valid && s1.ssl.daysLeft === 10 && s1.ssl.protocol === 'TLSv1.3' && s1.domain?.registrar === 'Example Registrar Ltd' && s1.domain.daysLeft === 20 && s1.dns?.records.A.join() === '192.0.2.1' && s1.dns.changes.length === 0,
+    `first check details: ${JSON.stringify({ ssl: s1?.ssl, domain: s1?.domain, dns: s1?.dns })}`)
+  aRecords = ['203.0.113.50']
+  const second = (await call('websites:check', { id: site.id })).data
+  const changeHit = second?.findings?.find((f: any) => f.rule === 'dns-changed-a')
+  expect(second?.ok && changeHit?.severity === 'MEDIUM' && changeHit.isNew && second.website.lastCheck.newCount === 1 && second.website.lastCheck.site.dns.changes[0].type === 'A',
+    `DNS change not detected: ${JSON.stringify(second?.website?.lastCheck?.site?.dns?.changes)} ${second?.ok ? rulesOf(second.findings) : ''}`)
+  // Renewed certificate and domain, DNS settled: those findings are fixed.
+  tlsDays = 89
+  shopExpiry = 380
+  sd.setNetworkTestFakes({ tls: async (host) => cert({ days: tlsDays, subject: host, altNames: [host] }), dns: goodDnsFake(() => aRecords), rdapBootstrap: `http://127.0.0.1:${rdapPort}/dns.json` })
+  const third = (await call('websites:check', { id: site.id })).data
+  expect(third?.ok && rulesOf(third.findings) === 'LOW:domain-unlocked' && third.website.lastCheck.resolvedCount === 3 && third.website.lastCheck.site.ssl.daysLeft === 89,
+    `after renewal: ${third?.ok ? rulesOf(third.findings) : JSON.stringify(third)} resolved=${third?.website?.lastCheck?.resolvedCount}`)
+
+  // UI: card expiry line, tile and the three detail sections. Show the second check (with the DNS change) by checking again with a new address.
+  aRecords = ['203.0.113.77']
+  tlsDays = 10
+  shopExpiry = 20
+  sd.setNetworkTestFakes({ tls: async (host) => cert({ days: tlsDays, subject: host, altNames: [host] }), dns: goodDnsFake(() => aRecords), rdapBootstrap: `http://127.0.0.1:${rdapPort}/dns.json` })
+  await call('websites:check', { id: site.id })
+  await win.webContents.reload()
+  let shown: any = null
+  for (let i = 0; i < 120 && !(shown?.ssl && shown.dns); i++) {
+    await new Promise((res) => setTimeout(res, 250))
+    shown = await win.webContents.executeJavaScript(`(() => {
+      const tab = [...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'Websites');
+      if (tab && !document.querySelector('[data-testid=websites-panel]')) tab.click();
+      const card = document.querySelector('[data-testid="website-card-shop.test"]');
+      const expiry = card?.querySelector('[data-testid=website-expiry]')?.textContent ?? '';
+      if (card && !document.querySelector('[data-testid=website-details]')) card.querySelector('[data-testid=website-details-open]')?.click();
+      const q = (id) => document.querySelector('[data-testid=' + id + ']')?.textContent ?? '';
+      return { expiry, tile: q('website-tile-expiring'), ssl: q('website-ssl'), domain: q('website-domain'), dns: q('website-dns'), changes: q('website-dns-changes') };
+    })()`)
+  }
+  expect(/SSL: 10 days left/.test(shown?.expiry) && /Domain: 20 days left/.test(shown.expiry) && /^1/.test(shown.tile), `card expiry or tile wrong: ${JSON.stringify(shown)}`)
+  expect(/Valid/.test(shown?.ssl) && /TLSv1\.3/.test(shown.ssl) && /Example Registrar Ltd/.test(shown.domain) && /Off or unknown/.test(shown.domain) && /203\.0\.113\.77/.test(shown.dns) && /A/.test(shown.changes),
+    `details sections wrong: ${JSON.stringify(shown)}`)
+  await screenshot(win, 'website-ssl-dns')
+  await win.webContents.executeJavaScript(`[...document.querySelectorAll('[data-testid=website-details] button')].find(b => b.textContent === 'Close')?.click()`)
+  await call('auth:logout')
+
+  sc.setSiteCheckTestRoutes(null)
+  sd.setNetworkTestFakes(null)
+  for (const s of [shop, shopHttp, rdapServer]) await new Promise<void>((done) => { s.closeAllConnections(); s.close(() => done()) })
+  await prisma.website.deleteMany({})
+  console.log(`SMOKE_SSLDNS ${failures.length ? 'issues' : 'ok'}`)
+  return failures
+}
+
 /** Phase 12 step 5: website checks (status, timing, http→https, security headers, cookies) with history. */
 async function smokeTestSiteChecks(win: BrowserWindow): Promise<string[]> {
   const failures: string[] = []
@@ -2263,6 +2434,14 @@ async function smokeTestSiteChecks(win: BrowserWindow): Promise<string[]> {
     'https://gone.test': closedUrl, 'http://gone.test': closedUrl,
     'https://private.test': at(privateSite), 'http://private.test': closedUrl,
     'http://plain.test': at(plainSite), 'https://plain.test': closedUrl
+  })
+  // Certificate, DNS and registry stand-ins that are all fine (step 6 parts are tested in their own test).
+  const sd = await import('./websites/ssl-dns')
+  sd.setNetworkTestFakes({
+    tls: async () => ({ authorized: true, authError: null, identityError: null, subject: 'site', issuer: 'Test CA', validFrom: new Date().toISOString(),
+      validTo: new Date(Date.now() + 90 * 86400000).toISOString(), altNames: [], protocol: 'TLSv1.3' }),
+    dns: goodDnsFake(() => ['192.0.2.10']),
+    rdapBootstrap: closedUrl
   })
 
   const owner = await prisma.user.findUniqueOrThrow({ where: { username: 'owner' } })
@@ -2366,6 +2545,7 @@ async function smokeTestSiteChecks(win: BrowserWindow): Promise<string[]> {
 
   // Optional live check of a real site (manual runs: DDCC_SITE_LIVE=https://example.com).
   sc.setSiteCheckTestRoutes(null)
+  sd.setNetworkTestFakes(null)
   const live = process.env['DDCC_SITE_LIVE']
   if (live) {
     for (const url of live.split(',')) {
@@ -2608,6 +2788,7 @@ async function smokeTestDatabase(win: BrowserWindow): Promise<string[]> {
   if (restarted.state === 'running') failures.push(...(await smokeTestPackageScan(win)).map((f) => `packages: ${f}`))
   if (restarted.state === 'running') failures.push(...(await smokeTestWebsites(win)).map((f) => `websites: ${f}`))
   if (restarted.state === 'running') failures.push(...(await smokeTestSiteChecks(win)).map((f) => `site checks: ${f}`))
+  if (restarted.state === 'running') failures.push(...(await smokeTestSslDns(win)).map((f) => `ssl/dns: ${f}`))
 
   const stoppedAgain = await stopDatabase()
   if (stoppedAgain.state !== 'stopped') failures.push('database did not stop after restart')

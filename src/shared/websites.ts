@@ -63,6 +63,45 @@ export interface HeaderResult {
   value: string | null
 }
 
+export interface SslSummary {
+  valid: boolean
+  error: string | null
+  subject: string | null
+  issuer: string | null
+  validFrom: string | null
+  validTo: string | null
+  daysLeft: number | null
+  altNames: string[]
+  protocol: string | null
+}
+
+export type DnsRecordType = 'A' | 'AAAA' | 'CNAME' | 'MX' | 'NS' | 'TXT' | 'CAA'
+
+export interface DnsSummary {
+  /** Registrable domain used for NS, MX, TXT, CAA and DMARC. */
+  domain: string
+  records: Record<DnsRecordType, string[]>
+  spf: string | null
+  dmarc: string | null
+  /** Compared with the previous check. */
+  changes: Array<{ type: DnsRecordType; added: string[]; removed: string[] }>
+  error: string | null
+  /** Set when public resolvers were used instead of the computer's own DNS setting. */
+  via: string | null
+}
+
+export interface DomainSummary {
+  domain: string
+  /** False when the registry offers no RDAP data for this domain. */
+  available: boolean
+  registrar: string | null
+  created: string | null
+  expires: string | null
+  daysLeft: number | null
+  status: string[]
+  note: string | null
+}
+
 /** What one website check saw. Stored in the scan summary. */
 export interface SiteCheckSummary {
   status: SiteStatus
@@ -78,6 +117,10 @@ export interface SiteCheckSummary {
   headers: HeaderResult[]
   cookies: number
   error: string | null
+  /** Step 6 additions (absent in older checks; null when skipped, e.g. local or http-only sites). */
+  ssl?: SslSummary | null
+  dns?: DnsSummary | null
+  domain?: DomainSummary | null
 }
 
 export interface WebsiteHistoryRow {
