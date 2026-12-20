@@ -47,6 +47,7 @@ export const ACTION_LABELS: Record<string, string> = {
   'security.sessionEnded': "Ended someone's session",
   'security.signInUnlocked': 'Lifted a sign-in lock',
   'security.secretScan': 'Scanned a project for secrets',
+  'security.packageScan': 'Checked project packages for vulnerabilities',
   'database.created': 'Created a project database',
   'database.externalAdded': 'Connected an external database',
   'runtime.installStarted': 'Started installing a tool',

@@ -2,9 +2,11 @@ import { createHash } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import type { FindingRow, ProjectScanRow, ScanSecretsResult, ScanSummary, SeverityKey } from '../../shared/security'
+import { SCAN_KINDS } from '../../shared/security'
+import type { FindingRow, ProjectScanRow, ScanKind, ScanRunResult, ScanSummary, SeverityKey } from '../../shared/security'
 import type { Actor } from '../auth/auth-service'
 import { getPrisma } from '../database/client'
+import { checkWithOsv, collectPackages } from './package-scan'
 import { gitIgnores, scanFolder, trackedByGit, type SecretHit } from './secret-scan'
 
 const ORDER: SeverityKey[] = ['CRITICAL', 'HIGH', 'MEDIUM', 'LOW', 'INFO']
@@ -49,23 +51,91 @@ async function envProtection(root: string, envFiles: string[]): Promise<SecretHi
   return out
 }
 
+type ProjectRecord = { id: string; name: string; rootPath: string | null }
+
+async function projectFolder(req: { projectId?: unknown } | undefined): Promise<{ project: ProjectRecord; root: string } | { error: string }> {
+  const project = await getPrisma().project.findUnique({ where: { id: String(req?.projectId ?? '') } })
+  if (!project) return { error: 'Project not found.' }
+  if (!project.rootPath || !existsSync(project.rootPath)) return { error: 'The project folder cannot be found (moved, renamed or drive removed).' }
+  return { project, root: project.rootPath }
+}
+
+/** One scan at a time per project and kind (a double click must not run it twice). */
+const running = new Set<string>()
+
 /**
  * Scans a project for secrets written in its files and for unprotected .env files. Read-only.
  * The result is saved as a scan with findings (masked hints and fingerprints only).
  */
-export async function scanProjectSecrets(actor: Actor, req: { projectId?: unknown } | undefined): Promise<ScanSecretsResult> {
+export async function scanProjectSecrets(actor: Actor, req: { projectId?: unknown } | undefined): Promise<ScanRunResult> {
+  const p = await projectFolder(req)
+  if ('error' in p) return { ok: false, error: p.error }
+  const key = `secrets|${p.project.id}`
+  if (running.has(key)) return { ok: false, error: 'This project is already being scanned.' }
+  running.add(key)
+  try {
+    const started = new Date()
+    const folder = await scanFolder(p.root)
+    const hits = [...(await envProtection(p.root, folder.envFiles)), ...folder.hits]
+    return await saveScan(actor, p.project, 'secrets', started, hits, { filesChecked: folder.filesChecked, truncated: folder.truncated, envFiles: folder.envFiles }, 'security.secretScan', {
+      files: folder.filesChecked
+    })
+  } finally {
+    running.delete(key)
+  }
+}
+
+/**
+ * Checks a project's packages (exact versions from its lock files) against the OSV.dev database.
+ * Reads lock files only; runs nothing in the project. Needs the internet.
+ */
+export async function scanProjectPackages(actor: Actor, req: { projectId?: unknown } | undefined): Promise<ScanRunResult> {
+  const p = await projectFolder(req)
+  if ('error' in p) return { ok: false, error: p.error }
+  const key = `packages|${p.project.id}`
+  if (running.has(key)) return { ok: false, error: 'The packages of this project are already being checked.' }
+  running.add(key)
+  try {
+    const started = new Date()
+    const list = await collectPackages(p.root)
+    if (!list.locks.length) {
+      return { ok: false, error: `No lock file found (package-lock.json, pnpm-lock.yaml, yarn.lock, composer.lock, poetry.lock or requirements.txt), so there are no exact package versions to check.${list.notes.length ? ' ' + list.notes.join(' ') : ''}` }
+    }
+    let result: Awaited<ReturnType<typeof checkWithOsv>>
+    try {
+      result = list.pkgs.length ? await checkWithOsv(list.pkgs) : { hits: [], advisories: 0, notes: [] }
+    } catch (e) {
+      return { ok: false, error: `Could not reach the OSV.dev vulnerability database (${e instanceof Error ? e.message : String(e)}). Check the internet connection and try again. Nothing was saved.` }
+    }
+    return await saveScan(
+      actor,
+      p.project,
+      'packages',
+      started,
+      result.hits,
+      { filesChecked: list.locks.length, truncated: false, packages: list.pkgs.length, lockFiles: list.locks, advisories: result.advisories, notes: [...list.notes, ...result.notes] },
+      'security.packageScan',
+      { packages: list.pkgs.length, lockFiles: list.locks.length }
+    )
+  } finally {
+    running.delete(key)
+  }
+}
+
+async function saveScan(
+  actor: Actor,
+  project: ProjectRecord,
+  kind: ScanKind,
+  started: Date,
+  hits: SecretHit[],
+  extra: Omit<ScanSummary, 'counts' | 'newCount' | 'resolvedCount'>,
+  auditAction: string,
+  auditDetails: Record<string, unknown>
+): Promise<ScanRunResult> {
   const prisma = getPrisma()
-  const project = await prisma.project.findUnique({ where: { id: String(req?.projectId ?? '') } })
-  if (!project) return { ok: false, error: 'Project not found.' }
-  if (!project.rootPath || !existsSync(project.rootPath)) return { ok: false, error: 'The project folder cannot be found (moved, renamed or drive removed).' }
-
-  const started = new Date()
-  const folder = await scanFolder(project.rootPath)
-  const hits = [...(await envProtection(project.rootPath, folder.envFiles)), ...folder.hits]
-  hits.sort((a, b) => ORDER.indexOf(a.severity) - ORDER.indexOf(b.severity) || a.file.localeCompare(b.file) || a.line - b.line)
-
+  hits.sort((a, b) => ORDER.indexOf(a.severity) - ORDER.indexOf(b.severity) || a.file.localeCompare(b.file) || a.line - b.line || a.rule.localeCompare(b.rule))
   const previous = await prisma.securityScan.findFirst({
-    where: { projectId: project.id, kind: 'secrets', ok: true },
+    where: { projectId: project.id, kind, ok: true },
     orderBy: { startedAt: 'desc' },
     include: { findings: { select: { fingerprint: true } } }
   })
@@ -75,16 +145,14 @@ export async function scanProjectSecrets(actor: Actor, req: { projectId?: unknow
   for (const h of hits) counts[h.severity]++
   const summary: ScanSummary = {
     counts,
-    filesChecked: folder.filesChecked,
-    truncated: folder.truncated,
     newCount: previous ? hits.filter((h) => !before.has(h.fingerprint)).length : hits.length,
     resolvedCount: [...before].filter((f) => !now.has(f)).length,
-    envFiles: folder.envFiles
+    ...extra
   }
 
   const scan = await prisma.$transaction(async (tx) => {
     const s = await tx.securityScan.create({
-      data: { kind: 'secrets', projectId: project.id, createdById: actor.id, startedAt: started, finishedAt: new Date(), ok: true, summary: summary as never }
+      data: { kind, projectId: project.id, createdById: actor.id, startedAt: started, finishedAt: new Date(), ok: true, summary: summary as never }
     })
     if (hits.length) {
       await tx.securityFinding.createMany({
@@ -102,7 +170,7 @@ export async function scanProjectSecrets(actor: Actor, req: { projectId?: unknow
       })
     }
     await tx.auditLog.create({
-      data: { actorId: actor.id, action: 'security.secretScan', targetType: 'Project', targetId: project.id, details: { project: project.name, counts, files: folder.filesChecked } }
+      data: { actorId: actor.id, action: auditAction, targetType: 'Project', targetId: project.id, details: { project: project.name, counts, ...auditDetails } as never }
     })
     return s
   })
@@ -111,7 +179,7 @@ export async function scanProjectSecrets(actor: Actor, req: { projectId?: unknow
 
 async function findingsOf(scanId: string, before: Set<string> | null): Promise<FindingRow[]> {
   const rows = await getPrisma().securityFinding.findMany({ where: { scanId }, take: 1000 })
-  rows.sort((a, b) => ORDER.indexOf(a.severity) - ORDER.indexOf(b.severity) || (a.file ?? '').localeCompare(b.file ?? '') || (a.line ?? 0) - (b.line ?? 0))
+  rows.sort((a, b) => ORDER.indexOf(a.severity) - ORDER.indexOf(b.severity) || (a.file ?? '').localeCompare(b.file ?? '') || (a.line ?? 0) - (b.line ?? 0) || a.rule.localeCompare(b.rule))
   return rows.map((f) => ({
     id: f.id,
     severity: f.severity,
@@ -138,34 +206,39 @@ export async function scanFindings(req: { scanId?: unknown } | undefined): Promi
   return findingsOf(scan.id, prev ? new Set(prev.findings.map((f) => f.fingerprint)) : null)
 }
 
-/** Every project with its latest secrets scan. */
+/** Every project with its latest scan of each kind. */
 export async function projectScans(): Promise<ProjectScanRow[]> {
-  const projects = await getPrisma().project.findMany({
-    orderBy: { name: 'asc' },
-    take: 500,
-    include: { securityScans: { where: { kind: 'secrets' }, orderBy: { startedAt: 'desc' }, take: 1 } }
-  })
+  const prisma = getPrisma()
+  const projects = await prisma.project.findMany({ orderBy: { name: 'asc' }, take: 500, select: { id: true, name: true, rootPath: true } })
+  const latest = await Promise.all(
+    SCAN_KINDS.map(({ key }) =>
+      prisma.securityScan.findMany({
+        where: { kind: key, ok: true, projectId: { in: projects.map((p) => p.id) } },
+        orderBy: { startedAt: 'desc' },
+        distinct: ['projectId'],
+        select: { id: true, projectId: true, startedAt: true, summary: true }
+      })
+    )
+  )
   return projects.map((p) => {
-    const s = p.securityScans[0]
-    return {
-      projectId: p.id,
-      projectName: p.name,
-      rootPath: p.rootPath,
-      folderFound: p.rootPath ? existsSync(p.rootPath) : false,
-      lastScan: s ? { id: s.id, at: s.startedAt.toISOString(), ok: s.ok, summary: (s.summary ?? null) as ScanSummary | null, error: null } : null
-    }
+    const last: ProjectScanRow['last'] = {}
+    SCAN_KINDS.forEach(({ key }, i) => {
+      const s = latest[i]!.find((x) => x.projectId === p.id)
+      if (s) last[key] = { id: s.id, at: s.startedAt.toISOString(), summary: (s.summary ?? null) as ScanSummary | null }
+    })
+    return { projectId: p.id, projectName: p.name, rootPath: p.rootPath, folderFound: p.rootPath ? existsSync(p.rootPath) : false, last }
   })
 }
 
-/** For the security centre check: latest secrets scan per project. */
-export async function secretScanStatus(): Promise<{ projects: number; scanned: number; critical: number; high: number; other: number }> {
+/** For the security centre checks: latest scan of one kind per project. */
+export async function scanStatus(kind: ScanKind): Promise<{ projects: number; scanned: number; critical: number; high: number; other: number }> {
   const rows = await projectScans()
   let critical = 0
   let high = 0
   let other = 0
   let scanned = 0
   for (const r of rows) {
-    const c = r.lastScan?.summary?.counts
+    const c = r.last[kind]?.summary?.counts
     if (!c) continue
     scanned++
     critical += c.CRITICAL

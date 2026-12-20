@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
-import { SEVERITIES } from '../../../shared/security'
-import type { AuditRow, CheckStatus, FindingRow, ProjectScanRow, ScanSummary, SecurityReport, SeverityKey } from '../../../shared/security'
+import { SCAN_KINDS, SEVERITIES } from '../../../shared/security'
+import type { AuditRow, CheckStatus, FindingRow, ProjectScanRow, ScanInfo, ScanKind, SecurityReport, SeverityKey } from '../../../shared/security'
 import { callBackend } from '../lib/backend'
 
 const STATUS: Record<CheckStatus, { icon: string; word: string; cls: string }> = {
@@ -143,12 +143,12 @@ function SeverityBadge({ s }: { s: SeverityKey }) {
   return <span className={`inline-block rounded border px-1.5 py-0.5 text-[11px] font-medium ${SEV_CLS[s]}`}>{SEVERITIES.find((x) => x.key === s)!.label}</span>
 }
 
-/** Secrets scan per project: read-only, values always masked. */
+/** Per-project scans (secrets, packages): read-only, secret values always masked. */
 function ProjectScans({ onScanned }: { onScanned: () => void }) {
   const [rows, setRows] = useState<ProjectScanRow[]>([])
   const [busy, setBusy] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
-  const [open, setOpen] = useState<{ projectId: string; summary: ScanSummary | null; findings: FindingRow[] } | null>(null)
+  const [open, setOpen] = useState<{ key: string; findings: FindingRow[] } | null>(null)
 
   const load = useCallback(async () => {
     const r = await callBackend('security:projectScans')
@@ -158,72 +158,94 @@ function ProjectScans({ onScanned }: { onScanned: () => void }) {
     void load()
   }, [load])
 
-  const scan = async (projectId: string): Promise<void> => {
-    setBusy(projectId)
+  const scan = async (projectId: string, kind: ScanKind): Promise<void> => {
+    const key = `${projectId}|${kind}`
+    setBusy(key)
     setError(null)
-    const r = await callBackend('security:scanSecrets', { projectId })
+    const r = await callBackend(kind === 'secrets' ? 'security:scanSecrets' : 'security:scanPackages', { projectId })
     setBusy(null)
     if (!r.ok) setError(r.error)
     else if (!r.data.ok) setError(r.data.error)
-    else setOpen({ projectId, summary: r.data.summary, findings: r.data.findings })
+    else setOpen({ key, findings: r.data.findings })
     void load()
     onScanned()
   }
 
-  const show = async (row: ProjectScanRow): Promise<void> => {
-    if (!row.lastScan) return
-    if (open?.projectId === row.projectId) return setOpen(null)
-    const r = await callBackend('security:findings', { scanId: row.lastScan.id })
-    if (r.ok) setOpen({ projectId: row.projectId, summary: row.lastScan.summary, findings: r.data })
+  const show = async (projectId: string, kind: ScanKind, info: ScanInfo): Promise<void> => {
+    const key = `${projectId}|${kind}`
+    if (open?.key === key) return setOpen(null)
+    const r = await callBackend('security:findings', { scanId: info.id })
+    if (r.ok) setOpen({ key, findings: r.data })
   }
 
   return (
     <div data-testid="project-scans">
-      <h3 className="mb-1 font-semibold">Secrets in project files</h3>
+      <h3 className="mb-1 font-semibold">Project checks</h3>
       <p className="mb-2 text-xs text-slate-400">
-        Looks for passwords, API keys and private keys written into project files, and checks that .env files are kept out of Git. It only reads files and
-        never opens .env files. Values are always shown masked.
+        <b>Secrets in files</b>: passwords, API keys and private keys written into project files, and whether .env files are kept out of Git. Offline; .env
+        files are never opened; values always masked. <b>Package vulnerabilities</b>: the exact package versions in the lock files are checked against the free
+        OSV.dev database (online; only package names and versions are sent). Both only read; nothing in the project is changed or run.
       </p>
-      {error && <p className="mb-2 text-sm text-red-400">{error}</p>}
+      {error && (
+        <p className="mb-2 text-sm text-red-400" data-testid="scan-error">
+          {error}
+        </p>
+      )}
       {rows.length === 0 && <p className="text-sm text-slate-400">No projects yet. Add one in Projects first.</p>}
       <div className="space-y-2">
-        {rows.map((p) => {
-          const s = p.lastScan?.summary
-          const total = s ? Object.values(s.counts).reduce((a, b) => a + b, 0) : 0
-          return (
-            <div key={p.projectId} className="rounded-lg border border-slate-700 bg-slate-800/60 p-3" data-testid={`scan-project-${p.projectId}`}>
-              <div className="flex flex-wrap items-center gap-2 text-sm">
-                <span className="font-medium">{p.projectName}</span>
-                {!p.folderFound && <span className="text-xs text-amber-300">folder not found</span>}
-                <span className="mr-auto text-xs text-slate-400">
-                  {p.lastScan ? `Last scan ${new Date(p.lastScan.at).toLocaleString()} · ${s?.filesChecked ?? 0} files` : 'Never scanned'}
-                </span>
-                {s &&
-                  SEVERITIES.filter((x) => s.counts[x.key] > 0).map((x) => (
-                    <span key={x.key} className={`rounded border px-1.5 py-0.5 text-[11px] ${SEV_CLS[x.key]}`}>
-                      {s.counts[x.key]} {x.label}
-                    </span>
-                  ))}
-                {s && total === 0 && <span className="text-xs text-emerald-300">✓ nothing found</span>}
-                {p.lastScan && total > 0 && (
-                  <button className="btn-secondary text-xs" onClick={() => void show(p)} data-testid="scan-show">
-                    {open?.projectId === p.projectId ? 'Hide' : 'Show findings'}
-                  </button>
-                )}
-                <button className="btn-primary text-xs" disabled={busy !== null || !p.folderFound} onClick={() => void scan(p.projectId)} data-testid="scan-run">
-                  {busy === p.projectId ? 'Scanning…' : p.lastScan ? 'Scan again' : 'Scan'}
-                </button>
-              </div>
-              {s && (s.newCount > 0 || s.resolvedCount > 0) && p.lastScan && (
-                <p className="mt-1 text-xs text-slate-400">
-                  Since the scan before: {s.newCount} new, {s.resolvedCount} fixed.
-                </p>
-              )}
-              {s?.truncated && <p className="mt-1 text-xs text-amber-300">The scan stopped at its file or time limit, so some files were not checked.</p>}
-              {open?.projectId === p.projectId && <Findings findings={open.findings} />}
+        {rows.map((p) => (
+          <div key={p.projectId} className="rounded-lg border border-slate-700 bg-slate-800/60 p-3" data-testid={`scan-project-${p.projectId}`}>
+            <div className="mb-1 flex items-center gap-2 text-sm">
+              <span className="font-medium">{p.projectName}</span>
+              {!p.folderFound && <span className="text-xs text-amber-300">folder not found</span>}
             </div>
-          )
-        })}
+            {SCAN_KINDS.map(({ key: kind, label, button }) => {
+              const info = p.last[kind]
+              const s = info?.summary
+              const total = s ? Object.values(s.counts).reduce((a, b) => a + b, 0) : 0
+              const k = `${p.projectId}|${kind}`
+              return (
+                <div key={kind} className="border-t border-slate-700/60 py-1.5" data-testid={`scan-${kind}`}>
+                  <div className="flex flex-wrap items-center gap-2 text-sm">
+                    <span className="w-44 shrink-0 text-slate-300">{label}</span>
+                    <span className="mr-auto text-xs text-slate-400">
+                      {info
+                        ? `Last ${new Date(info.at).toLocaleString()} · ${kind === 'packages' ? `${s?.packages ?? 0} packages in ${s?.filesChecked ?? 0} lock file(s)` : `${s?.filesChecked ?? 0} files`}`
+                        : 'Never checked'}
+                    </span>
+                    {s &&
+                      SEVERITIES.filter((x) => s.counts[x.key] > 0).map((x) => (
+                        <span key={x.key} className={`rounded border px-1.5 py-0.5 text-[11px] ${SEV_CLS[x.key]}`}>
+                          {s.counts[x.key]} {x.label}
+                        </span>
+                      ))}
+                    {s && total === 0 && <span className="text-xs text-emerald-300">✓ nothing found</span>}
+                    {info && total > 0 && (
+                      <button className="btn-secondary text-xs" onClick={() => void show(p.projectId, kind, info)} data-testid="scan-show">
+                        {open?.key === k ? 'Hide' : 'Show findings'}
+                      </button>
+                    )}
+                    <button className="btn-primary text-xs" disabled={busy !== null || !p.folderFound} onClick={() => void scan(p.projectId, kind)} data-testid="scan-run">
+                      {busy === k ? 'Checking…' : info ? `${button} again` : button}
+                    </button>
+                  </div>
+                  {s && (s.newCount > 0 || s.resolvedCount > 0) && (
+                    <p className="mt-1 text-xs text-slate-400">
+                      Since the check before: {s.newCount} new, {s.resolvedCount} fixed.
+                    </p>
+                  )}
+                  {s?.truncated && <p className="mt-1 text-xs text-amber-300">The scan stopped at its file or time limit, so some files were not checked.</p>}
+                  {s?.notes?.map((n) => (
+                    <p key={n} className="mt-1 text-xs text-amber-300/90" data-testid="scan-note">
+                      ! {n}
+                    </p>
+                  ))}
+                  {open?.key === k && <Findings findings={open.findings} />}
+                </div>
+              )
+            })}
+          </div>
+        ))}
       </div>
     </div>
   )

@@ -88,14 +88,34 @@ export interface FindingRow {
   isNew: boolean
 }
 
+export type ScanKind = 'secrets' | 'packages'
+export const SCAN_KINDS: Array<{ key: ScanKind; label: string; button: string }> = [
+  { key: 'secrets', label: 'Secrets in files', button: 'Scan' },
+  { key: 'packages', label: 'Package vulnerabilities', button: 'Check packages' }
+]
+
 export interface ScanSummary {
   counts: Record<SeverityKey, number>
+  /** Secrets: files read. Packages: lock files read. */
   filesChecked: number
-  /** True when the file or time limit stopped the scan early. */
+  /** True when a file, time or size limit stopped the scan early. */
   truncated: boolean
   newCount: number
   resolvedCount: number
-  envFiles: string[]
+  /** Secrets scan: .env files found (names only). */
+  envFiles?: string[]
+  /** Packages scan: exact package versions checked, lock files read, advisories found. */
+  packages?: number
+  lockFiles?: string[]
+  advisories?: number
+  /** Things that could not be checked, in plain words. */
+  notes?: string[]
+}
+
+export interface ScanInfo {
+  id: string
+  at: string
+  summary: ScanSummary | null
 }
 
 export interface ProjectScanRow {
@@ -103,10 +123,11 @@ export interface ProjectScanRow {
   projectName: string
   rootPath: string | null
   folderFound: boolean
-  lastScan: { id: string; at: string; ok: boolean; summary: ScanSummary | null; error: string | null } | null
+  last: Partial<Record<ScanKind, ScanInfo>>
 }
 
-export type ScanSecretsResult = { ok: true; scanId: string; summary: ScanSummary; findings: FindingRow[] } | { ok: false; error: string }
+export type ScanRunResult = { ok: true; scanId: string; summary: ScanSummary; findings: FindingRow[] } | { ok: false; error: string }
+export type ScanSecretsResult = ScanRunResult
 
 /** Removes values whose key looks secret, at any depth. */
 export function redact(value: unknown, depth = 0): unknown {

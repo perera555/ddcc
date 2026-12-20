@@ -20,7 +20,7 @@ import { getEntitlements, getFreePolicy, myProjects, saveFreePolicy, setPermissi
 import { getUserDetail } from './users/user-detail'
 import { adminOverview, markNotificationsRead, userOverview } from './users/overview'
 import { auditLog, endSession, recordWindowPreferences, securityReport, unlockSignIn } from './security/security'
-import { projectScans, scanFindings, scanProjectSecrets } from './security/scans'
+import { projectScans, scanFindings, scanProjectPackages, scanProjectSecrets } from './security/scans'
 import { addProject, listCloneJobs, listProjects, pickFolder, scanProject, startClone } from './projects/projects'
 import { detectRuntimes, getFixPlan, listInstallJobs, openDownloadPage, startInstall } from './system/runtimes'
 import { inspectDatabases } from './database/inspector'
@@ -1726,7 +1726,7 @@ async function smokeTestSecretScan(win: BrowserWindow): Promise<string[]> {
   expect(second?.ok === true && second.summary.resolvedCount === 1 && second.summary.newCount === 1, `rescan new/fixed wrong: ${JSON.stringify(second?.summary)}`)
   expect(second?.findings?.filter((f: any) => f.isNew).map((f: any) => f.file).join() === 'src/more.js', 'wrong finding marked new')
   const listed = (await call('security:projectScans')).data?.find((p: any) => p.projectId === project.id)
-  expect(listed?.lastScan?.id === second?.scanId && listed.folderFound === true, 'project list does not show the latest scan')
+  expect(listed?.last?.secrets?.id === second?.scanId && !listed.last.packages && listed.folderFound === true, 'project list does not show the latest scan')
   expect((await call('security:projectScans')).data?.find((p: any) => p.projectId === gone.id)?.folderFound === false, 'missing folder not shown')
   const old = (await call('security:findings', { scanId: first?.scanId })).data
   expect(old?.length === 9 && old.every((f: any) => f.isNew), 'first scan history wrong')
@@ -1778,6 +1778,247 @@ async function smokeTestSecretScan(win: BrowserWindow): Promise<string[]> {
   }
 
   console.log(`SMOKE_SECRETS ${failures.length ? 'issues' : 'ok'}`)
+  return failures
+}
+
+/** Phase 12 step 3: package vulnerabilities from lock files, checked against OSV.dev (a local stand-in here). */
+async function smokeTestPackageScan(win: BrowserWindow): Promise<string[]> {
+  const failures: string[] = []
+  const call = (channel: string, req?: unknown): Promise<any> =>
+    win.webContents.executeJavaScript(`window.ddcc.invoke(${JSON.stringify(channel)}, ${JSON.stringify(req ?? null)})`)
+  const expect = (cond: boolean, msg: string): void => {
+    if (!cond) failures.push(msg)
+  }
+  const fs = await import('node:fs')
+  const http = await import('node:http')
+  const { tmpdir } = await import('node:os')
+  const pkgScan = await import('./security/package-scan')
+  const prisma = (await import('./database/client')).getPrisma()
+
+  // Pure parts first: CVSS scores (published values) and version order.
+  expect(pkgScan.cvss3Score('CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H') === 9.8, 'CVSS 9.8 wrong')
+  expect(pkgScan.cvss3Score('CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:N/I:H/A:H') === 7.4, 'CVSS 7.4 wrong')
+  expect(pkgScan.cvss3Score('CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:C/C:L/I:L/A:N') === 6.1, 'CVSS 6.1 (scope changed) wrong')
+  expect(pkgScan.cvss3Score('CVSS:3.1/AV:L/AC:L/PR:L/UI:N/S:U/C:N/I:N/A:N') === 0, 'CVSS 0 wrong')
+  expect(pkgScan.cvss3Score('CVSS:2.0/AV:N') === null && pkgScan.cvss3Score('nonsense') === null, 'bad CVSS vector accepted')
+  expect(pkgScan.compareVersions('1.2.10', '1.2.9') > 0 && pkgScan.compareVersions('1.0.0-beta.2', '1.0.0') < 0 && pkgScan.compareVersions('v2.0', '2.0.0') === 0 && pkgScan.compareVersions('3.2.0rc1', '3.2.0') < 0,
+    'version order wrong')
+
+  // A stand-in for OSV.dev that records what DDCC sends.
+  const ADV: Record<string, any> = {
+    'GHSA-test-0001': { id: 'GHSA-test-0001', summary: 'Prototype pollution in lodash', aliases: ['CVE-2020-0001'], database_specific: { severity: 'CRITICAL' },
+      affected: [{ package: { ecosystem: 'npm', name: 'lodash' }, ranges: [{ type: 'SEMVER', events: [{ introduced: '0' }, { fixed: '4.17.12' }] }, { type: 'SEMVER', events: [{ introduced: '4.17.13' }, { fixed: '4.17.21' }] }] }] },
+    'GHSA-test-0002': { id: 'GHSA-test-0002', summary: 'Command injection in lodash', severity: [{ type: 'CVSS_V3', score: 'CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:N/I:H/A:H' }],
+      affected: [{ package: { ecosystem: 'npm', name: 'lodash' }, ranges: [{ type: 'SEMVER', events: [{ introduced: '0' }, { fixed: '4.17.21' }] }] }] },
+    'GHSA-test-0003': { id: 'GHSA-test-0003', summary: 'Prototype pollution in minimist', database_specific: { severity: 'MODERATE' },
+      affected: [{ package: { ecosystem: 'npm', name: 'minimist' }, ranges: [{ type: 'SEMVER', events: [{ introduced: '0' }, { fixed: '1.2.6' }] }] }] },
+    'GHSA-test-0004': { id: 'GHSA-test-0004', summary: 'SSRF in axios', database_specific: { severity: 'LOW' },
+      affected: [{ package: { ecosystem: 'npm', name: 'axios' }, ranges: [{ type: 'SEMVER', events: [{ introduced: '0' }, { fixed: '0.21.2' }] }] }] },
+    'GHSA-test-0005': { id: 'GHSA-test-0005', summary: 'ReDoS in trim',
+      affected: [{ package: { ecosystem: 'npm', name: 'trim' }, ranges: [{ type: 'SEMVER', events: [{ introduced: '0' }] }] }] },
+    'GHSA-test-0006': { id: 'GHSA-test-0006', summary: 'Cookie leak in guzzle', database_specific: { severity: 'HIGH' },
+      affected: [{ package: { ecosystem: 'Packagist', name: 'guzzlehttp/guzzle' }, ranges: [{ type: 'ECOSYSTEM', events: [{ introduced: '7.0.0' }, { fixed: '7.4.5' }] }] }] },
+    'PYSEC-test-0007': { id: 'PYSEC-test-0007', summary: 'SQL injection in Django', aliases: ['CVE-2022-0007'], severity: [{ type: 'CVSS_V3', score: 'CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H' }],
+      affected: [{ package: { ecosystem: 'PyPI', name: 'Django' }, ranges: [{ type: 'ECOSYSTEM', events: [{ introduced: '3.2' }, { fixed: '3.2.14' }] }] }] },
+    'PYSEC-test-0008': { id: 'PYSEC-test-0008', summary: 'Withdrawn report', withdrawn: '2024-01-01T00:00:00Z', database_specific: { severity: 'CRITICAL' },
+      affected: [{ package: { ecosystem: 'PyPI', name: 'django' }, ranges: [{ type: 'ECOSYSTEM', events: [{ introduced: '0' }, { fixed: '9.9' }] }] }] },
+    'GHSA-test-0009': { id: 'GHSA-test-0009', summary: 'Header injection in requests', database_specific: { severity: 'LOW' },
+      affected: [{ package: { ecosystem: 'PyPI', name: 'requests' }, ranges: [{ type: 'ECOSYSTEM', events: [{ introduced: '0' }, { fixed: '2.31.0' }] }] }] }
+  }
+  const VULNERABLE: Record<string, string[]> = {
+    'npm|lodash|4.17.15': ['GHSA-test-0001', 'GHSA-test-0002'],
+    'npm|minimist|1.2.0': ['GHSA-test-0003'],
+    'npm|axios|0.21.0': ['GHSA-test-0004'],
+    'npm|trim|0.0.1': ['GHSA-test-0005'],
+    'Packagist|guzzlehttp/guzzle|7.4.0': ['GHSA-test-0006'],
+    'PyPI|django|3.2.0': ['PYSEC-test-0007', 'PYSEC-test-0008'],
+    'PyPI|requests|2.25.0': ['GHSA-test-0009']
+  }
+  const bodies: string[] = []
+  let detailRequests = 0
+  const server = http.createServer((req, res) => {
+    let body = ''
+    req.on('data', (c) => (body += c))
+    req.on('end', () => {
+      res.setHeader('content-type', 'application/json')
+      if (req.method === 'POST' && req.url === '/v1/querybatch') {
+        bodies.push(body)
+        const q = JSON.parse(body).queries as any[]
+        res.end(JSON.stringify({ results: q.map((x) => {
+          const ids = VULNERABLE[`${x.package.ecosystem}|${x.package.name}|${x.version}`]
+          return ids ? { vulns: ids.map((id) => ({ id, modified: '2026-01-01T00:00:00Z' })) } : {}
+        }) }))
+      } else if (req.method === 'GET' && req.url?.startsWith('/v1/vulns/')) {
+        detailRequests++
+        const v = ADV[decodeURIComponent(req.url.slice(10))]
+        res.statusCode = v ? 200 : 404
+        res.end(JSON.stringify(v ?? { message: 'not found' }))
+      } else {
+        res.statusCode = 404
+        res.end('{}')
+      }
+    })
+  })
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()))
+  const port = (server.address() as { port: number }).port
+  pkgScan.setOsvTestServer(`http://127.0.0.1:${port}`)
+
+  // Test project: npm (lock v3 with a nested copy and a dev package), pnpm and yarn in sub-apps, composer, pip, poetry.
+  const base = fs.mkdtempSync(join(tmpdir(), 'ddcc-packages-'))
+  const write = (rel: string, text: string): void => {
+    fs.mkdirSync(join(base, rel, '..'), { recursive: true })
+    fs.writeFileSync(join(base, rel), text)
+  }
+  write('package.json', JSON.stringify({ name: 'shop', dependencies: { lodash: '^4.17.15', mkdirp: '0.5.1' }, devDependencies: { jest: '1.0.0' } }))
+  write('package-lock.json', JSON.stringify({ name: 'shop', lockfileVersion: 3, packages: {
+    '': { name: 'shop' },
+    'node_modules/lodash': { version: '4.17.15' },
+    'node_modules/mkdirp': { version: '0.5.1' },
+    'node_modules/mkdirp/node_modules/minimist': { version: '1.2.0' },
+    'node_modules/jest': { version: '1.0.0', dev: true },
+    'node_modules/local-lib': { version: 'file:../lib' },
+    'node_modules/linked': { link: true, resolved: '../x' }
+  } }))
+  write('apps/web/package.json', JSON.stringify({ name: 'web', dependencies: { axios: '0.21.0', react: '19.0.0' } }))
+  write('apps/web/pnpm-lock.yaml', [
+    "lockfileVersion: '9.0'", '', 'importers:', '  .:', '    dependencies:', '      axios:', '        specifier: 0.21.0', '        version: 0.21.0', '',
+    'packages:', '', '  axios@0.21.0:', '    resolution: {integrity: sha512-x}', '', "  '@babel/core@7.24.0':", '    resolution: {integrity: sha512-y}', '',
+    '  react@19.0.0:', '    resolution: {integrity: sha512-z}', '', 'snapshots:', '', '  axios@0.21.0: {}'
+  ].join('\n'))
+  write('apps/tool/package.json', JSON.stringify({ name: 'tool', dependencies: { trim: '0.0.1' } }))
+  write('apps/tool/yarn.lock', ['# yarn lockfile v1', '', '"trim@^0.0.1", trim@0.0.1:', '  version "0.0.1"', '  resolved "https://registry.yarnpkg.com/trim/-/trim-0.0.1.tgz"', '',
+    '"@types/node@^20":', '  version "20.1.0"', ''].join('\n'))
+  write('apps/api/composer.json', JSON.stringify({ require: { 'guzzlehttp/guzzle': '^7.4' } }))
+  write('apps/api/composer.lock', JSON.stringify({ packages: [{ name: 'guzzlehttp/guzzle', version: '7.4.0' }, { name: 'monolog/monolog', version: 'v3.0.0' }], 'packages-dev': [{ name: 'phpunit/phpunit', version: '10.0.0' }] }))
+  write('ml/requirements.txt', ['Django==3.2.0', 'numpy>=1.20', 'flask', '# comment', '-r other.txt', 'pandas[excel]==2.0.0  # pinned'].join('\n'))
+  write('ml2/poetry.lock', ['[[package]]', 'name = "requests"', 'version = "2.25.0"', 'description = "HTTP"', '', '[[package]]', 'name = "certifi"', 'version = "2024.2.2"'].join('\n'))
+  write('scripts/package.json', JSON.stringify({ name: 'scripts', dependencies: { chalk: '5.0.0' } }))
+  write('node_modules/evil/package-lock.json', JSON.stringify({ lockfileVersion: 3, packages: { 'node_modules/lodash': { version: '1.0.0' } } }))
+  const owner = await prisma.user.findUniqueOrThrow({ where: { username: 'owner' } })
+  const project = await prisma.project.create({ data: { name: 'Packages test', slug: `packages-test-${Date.now()}`, ownerId: owner.id, rootPath: base } })
+  const emptyBase = fs.mkdtempSync(join(tmpdir(), 'ddcc-nolock-'))
+  fs.writeFileSync(join(emptyBase, 'package.json'), '{"name":"x"}')
+  const noLock = await prisma.project.create({ data: { name: 'No lock file', slug: `no-lock-${Date.now()}`, ownerId: owner.id, rootPath: emptyBase } })
+
+  // Only administrators.
+  expect(!(await call('security:scanPackages', { projectId: project.id })).ok, 'package check allowed while signed out')
+  await call('auth:login', { mode: 'user', login: 'expiring', password: 'Us3r-Passw0rd!' })
+  expect(!(await call('security:scanPackages', { projectId: project.id })).ok, 'normal user ran a package check')
+  await call('auth:logout')
+  expect(bodies.length === 0, 'OSV contacted before permission was checked')
+
+  await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+  const pre = (await call('security:report')).data?.checks.find((c: any) => c.key === 'dependencies')
+  expect(pre?.status === 'info' && /OSV\.dev/.test(pre.detail), `dependencies check before checking wrong: ${JSON.stringify(pre)}`)
+  const none = (await call('security:scanPackages', { projectId: noLock.id })).data
+  expect(none?.ok === false && /No lock file/.test(none.error) && /package\.json has no lock file/.test(none.error), `project without lock file: ${JSON.stringify(none)}`)
+
+  const r = (await call('security:scanPackages', { projectId: project.id })).data
+  const f = (rule: string): any => r?.findings?.find((x: any) => x.rule === rule)
+  expect(r?.ok === true, `package check failed: ${JSON.stringify(r)}`)
+  if (r?.ok) {
+    const s = r.summary
+    expect(s.counts.CRITICAL === 2 && s.counts.HIGH === 2 && s.counts.MEDIUM === 2 && s.counts.LOW === 2 && s.counts.INFO === 0,
+      `wrong counts ${JSON.stringify(s.counts)}: ${r.findings.map((x: any) => `${x.severity} ${x.rule}`).join('; ')}`)
+    expect(s.lockFiles.join() === 'apps/api/composer.lock,apps/tool/yarn.lock,apps/web/pnpm-lock.yaml,ml/requirements.txt,ml2/poetry.lock,package-lock.json' && s.filesChecked === 6,
+      `lock files wrong: ${s.lockFiles}`)
+    // npm 4 (lodash, mkdirp, minimist, jest) + pnpm 3 + yarn 2 + composer 3 + pip 2 + poetry 2
+    expect(s.packages === 16, `package count ${s.packages}, expected 16`)
+    expect(s.notes.some((n: string) => /ml\/requirements\.txt: 2 package/.test(n)) && s.notes.some((n: string) => /scripts\/package\.json has no lock file/.test(n)),
+      `notes wrong: ${JSON.stringify(s.notes)}`)
+    expect(!s.notes.some((n: string) => /apps\/web\/package\.json|apps\/tool/.test(n)), 'folder with a lock file reported as unlocked')
+    expect(f('GHSA-test-0001')?.severity === 'CRITICAL' && /4\.17\.21/.test(f('GHSA-test-0001').recommendation) && /npm install lodash@4\.17\.21/.test(f('GHSA-test-0001').recommendation),
+      `lodash advice wrong: ${JSON.stringify(f('GHSA-test-0001'))}`)
+    expect(/used directly/.test(f('GHSA-test-0001')?.evidence) && /CVE-2020-0001/.test(f('GHSA-test-0001').evidence), 'lodash evidence wrong')
+    expect(f('GHSA-test-0002')?.severity === 'HIGH' && /CVSS 7\.4/.test(f('GHSA-test-0002').evidence), 'CVSS-only advisory not rated High')
+    expect(f('GHSA-test-0003')?.severity === 'MEDIUM' && /pulled in by another package/.test(f('GHSA-test-0003').evidence) && /npm audit fix/.test(f('GHSA-test-0003').recommendation),
+      'transitive minimist wrong')
+    expect(f('GHSA-test-0004')?.file === 'apps/web/pnpm-lock.yaml' && f('GHSA-test-0004').severity === 'LOW', 'pnpm package wrong')
+    expect(f('GHSA-test-0005')?.severity === 'MEDIUM' && /no severity published/.test(f('GHSA-test-0005').evidence) && /No fixed version/.test(f('GHSA-test-0005').recommendation),
+      'unrated advisory with no fix wrong')
+    expect(f('GHSA-test-0006')?.file === 'apps/api/composer.lock' && /composer require guzzlehttp\/guzzle:\^7\.4\.5/.test(f('GHSA-test-0006').recommendation), 'composer advice wrong')
+    expect(f('PYSEC-test-0007')?.severity === 'CRITICAL' && /pip install "django>=3\.2\.14"/.test(f('PYSEC-test-0007').recommendation), 'pip advice wrong')
+    expect(!f('PYSEC-test-0008'), 'withdrawn advisory reported')
+    expect(f('GHSA-test-0009')?.file === 'ml2/poetry.lock', 'poetry package wrong')
+    expect(r.findings.every((x: any) => x.line === null && /osv\.dev\/vulnerability\//.test(x.recommendation)), 'line or details link wrong')
+  }
+  // Only names, versions and ecosystems left the computer.
+  const sent = bodies.join('\n')
+  expect(bodies.length === 1 && !sent.includes(base.replace(/\\/g, '\\\\')) && !sent.includes('Packages test') && !/lock|\.json|\.txt/.test(sent), `too much sent to OSV: ${sent.slice(0, 200)}`)
+  const sentKeys = JSON.parse(bodies[0] ?? '{"queries":[]}').queries.map((q: any) => Object.keys(q).sort().join() + '|' + Object.keys(q.package).sort().join())
+  expect(sentKeys.every((k: string) => k === 'package,version|ecosystem,name'), 'unexpected fields sent to OSV')
+  expect(!sent.includes('"lodash","ecosystem":"npm"},"version":"1.0.0"') && !sent.includes('local-lib') && !sent.includes('linked'), 'node_modules, file: or linked packages sent')
+  const detailsBefore = detailRequests
+
+  // Second check after updating lodash: two fixed, nothing new; advisory details come from memory.
+  const lock = JSON.parse(fs.readFileSync(join(base, 'package-lock.json'), 'utf8'))
+  lock.packages['node_modules/lodash'].version = '4.17.21'
+  fs.writeFileSync(join(base, 'package-lock.json'), JSON.stringify(lock))
+  const r2 = (await call('security:scanPackages', { projectId: project.id })).data
+  expect(r2?.ok === true && r2.summary.resolvedCount === 2 && r2.summary.newCount === 0 && r2.summary.counts.CRITICAL === 1, `recheck wrong: ${JSON.stringify(r2?.summary)}`)
+  expect(detailRequests === detailsBefore, 'advisory details downloaded again')
+  const row = (await call('security:projectScans')).data?.find((p: any) => p.projectId === project.id)
+  expect(row?.last?.packages?.id === r2?.scanId && !row.last.secrets, 'project list does not show the package check')
+  const rep = (await call('security:report')).data?.checks.find((c: any) => c.key === 'dependencies')
+  expect(rep?.status === 'problem' && /1 critical/.test(rep.detail), `dependencies check after checking wrong: ${JSON.stringify(rep)}`)
+  expect((await prisma.auditLog.count({ where: { action: 'security.packageScan', targetId: project.id } })) === 2, 'package checks not audit-logged')
+
+  // OSV unreachable: clear message, nothing saved.
+  server.closeAllConnections()
+  await new Promise<void>((res) => server.close(() => res()))
+  const scansBefore = await prisma.securityScan.count({ where: { projectId: project.id } })
+  const offline = (await call('security:scanPackages', { projectId: project.id })).data
+  expect(offline?.ok === false && /OSV\.dev/.test(offline.error) && /Nothing was saved/.test(offline.error), `offline result wrong: ${JSON.stringify(offline)}`)
+  expect((await prisma.securityScan.count({ where: { projectId: project.id } })) === scansBefore, 'failed check saved')
+  expect(fs.readFileSync(join(base, 'package-lock.json'), 'utf8') === JSON.stringify(lock), 'lock file changed')
+
+  // UI: the project card shows both rows; package findings open.
+  await win.webContents.reload()
+  let shown: any = null
+  for (let i = 0; i < 120 && !(shown?.rows > 0); i++) {
+    await new Promise((res) => setTimeout(res, 250))
+    shown = await win.webContents.executeJavaScript(`(() => {
+      const tab = [...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'Security');
+      if (tab && !document.querySelector('[data-testid=security-panel]')) tab.click();
+      const row = document.querySelector('[data-testid="scan-project-${project.id}"] [data-testid=scan-packages]');
+      const btn = row?.querySelector('[data-testid=scan-show]');
+      if (btn && !row.querySelector('[data-testid=scan-findings]')) btn.click();
+      return { text: row?.textContent ?? '', rows: row?.querySelectorAll('[data-testid=finding-row]').length ?? 0,
+        secretsRow: !!document.querySelector('[data-testid="scan-project-${project.id}"] [data-testid=scan-secrets]') };
+    })()`)
+  }
+  expect(shown?.rows === 6 && shown.secretsRow && /16 packages in 6 lock file/.test(shown.text) && /0 new, 2 fixed/.test(shown.text) && /no lock file/.test(shown.text),
+    `package results not shown: ${JSON.stringify(shown).slice(0, 400)}`)
+  await win.webContents.executeJavaScript(`document.querySelector('[data-testid="scan-project-${project.id}"]')?.scrollIntoView()`)
+  await screenshot(win, 'package-scan')
+  await call('auth:logout')
+
+  // Optional live check against the real OSV.dev (manual runs: DDCC_OSV_LIVE_DIR=<a project folder>).
+  pkgScan.setOsvTestServer(null)
+  const liveDir = process.env['DDCC_OSV_LIVE_DIR']
+  if (liveDir) {
+    const list = await pkgScan.collectPackages(liveDir)
+    const t0 = Date.now()
+    try {
+      const live = await pkgScan.checkWithOsv(list.pkgs)
+      const c: Record<string, number> = {}
+      for (const h of live.hits) c[h.severity] = (c[h.severity] ?? 0) + 1
+      console.log(`SMOKE_OSVLIVE ${list.pkgs.length} packages in ${list.locks.length} lock file(s), ${live.advisories} advisories, findings ${JSON.stringify(c)}, ${((Date.now() - t0) / 1000).toFixed(1)} s`)
+      for (const h of live.hits.slice(0, 5)) console.log(`SMOKE_OSVLIVE ${h.severity} ${h.rule} ${h.title.slice(0, 80)} | ${h.recommendation.slice(0, 90)}`)
+    } catch (e) {
+      console.log(`SMOKE_OSVLIVE could not reach OSV.dev: ${String(e)}`)
+    }
+  }
+
+  await prisma.project.deleteMany({ where: { id: { in: [project.id, noLock.id] } } })
+  for (const d of [base, emptyBase]) {
+    try {
+      fs.rmSync(d, { recursive: true, force: true, maxRetries: 3 })
+    } catch (e) {
+      console.log(`[smoke] could not remove test folder ${d}: ${String(e)}`)
+    }
+  }
+  console.log(`SMOKE_PACKAGES ${failures.length ? 'issues' : 'ok'}`)
   return failures
 }
 
@@ -2006,6 +2247,7 @@ async function smokeTestDatabase(win: BrowserWindow): Promise<string[]> {
   if (restarted.state === 'running') failures.push(...(await smokeTestProjects(win)))
   if (restarted.state === 'running') failures.push(...(await smokeTestSecurity(win)))
   if (restarted.state === 'running') failures.push(...(await smokeTestSecretScan(win)))
+  if (restarted.state === 'running') failures.push(...(await smokeTestPackageScan(win)).map((f) => `packages: ${f}`))
 
   const stoppedAgain = await stopDatabase()
   if (stoppedAgain.state !== 'stopped') failures.push('database did not stop after restart')
@@ -2124,6 +2366,7 @@ function registerHandlers(): void {
   handle('security:unlock', (req, { actor }) => unlockSignIn(actor!, req))
   handle('security:projectScans', () => projectScans())
   handle('security:scanSecrets', (req, { actor }) => scanProjectSecrets(actor!, req))
+  handle('security:scanPackages', (req, { actor }) => scanProjectPackages(actor!, req))
   handle('security:findings', (req) => scanFindings(req))
   handle('runtimes:fixPlan', (req, { actor }) => getFixPlan(actor!, req))
   handle('runtimes:install', (req, { actor }) => startInstall(actor!, req))

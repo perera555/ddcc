@@ -6,7 +6,7 @@ import { AUTH_RULES, lockedLogins, unlockLogin, type Actor } from '../auth/auth-
 import { allowlistSummary } from '../core/safe-exec'
 import { getPrisma } from '../database/client'
 import { getDbStatus } from '../database/postgres-manager'
-import { secretScanStatus } from './scans'
+import { scanStatus } from './scans'
 
 const LOCAL = new Set(['127.0.0.1', 'localhost', '::1'])
 
@@ -47,7 +47,7 @@ export async function securityReport(actor: Actor): Promise<SecurityReport> {
   const repeated = [...counts.entries()].filter(([, n]) => n >= AUTH_RULES.maxFailures).map(([l]) => l)
   const locked = lockedLogins()
   const db = getDbStatus()
-  const secretStatus = await secretScanStatus()
+  const [secretStatus, pkgStatus] = await Promise.all([scanStatus('secrets'), scanStatus('packages')])
   const windowSafe =windowPrefs.length > 0 && windowPrefs.every((p) => p.contextIsolation === true && p.sandbox === true && !p.nodeIntegration && p.webSecurity !== false)
   const allow = allowlistSummary()
 
@@ -139,8 +139,12 @@ export async function securityReport(actor: Actor): Promise<SecurityReport> {
     {
       key: 'dependencies',
       label: 'Package vulnerabilities',
-      status: 'info',
-      detail: 'Checking project packages for known security problems comes in a following step.'
+      status: !pkgStatus.scanned ? 'info' : pkgStatus.critical ? 'problem' : pkgStatus.high || pkgStatus.other ? 'warning' : 'ok',
+      detail: !pkgStatus.projects
+        ? 'No projects yet. Add a project, then check its packages below.'
+        : !pkgStatus.scanned
+          ? `None of the ${pkgStatus.projects} project(s) has had its packages checked yet. Use "Check packages" below (uses the free OSV.dev database online).`
+          : `${pkgStatus.scanned} of ${pkgStatus.projects} project(s) checked against OSV.dev. Latest results: ${pkgStatus.critical} critical, ${pkgStatus.high} high, ${pkgStatus.other} medium/low.`
     },
     {
       key: 'backups',
