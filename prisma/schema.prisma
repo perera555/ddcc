@@ -254,6 +254,32 @@ enum SiteEnvironment {
   OTHER
 }
 
+enum HostingProvider {
+  VERCEL
+  NETLIFY
+  CLOUDFLARE
+  GITHUB
+}
+
+/// A hosting or code account DDCC reads (read-only). The token is in Secret, encrypted with Windows DPAPI.
+model HostingConnection {
+  id            String          @id @default(cuid())
+  provider      HostingProvider
+  label         String
+  /// Account name as the provider reports it.
+  accountName   String?
+  /// Last 4 characters of the token, to recognise it (never the token).
+  tokenHint     String
+  secretId      String          @unique
+  secret        Secret          @relation(fields: [secretId], references: [id])
+  lastCheckedAt DateTime?
+  lastError     String?
+  createdById   String?
+  createdAt     DateTime        @default(now())
+  updatedAt     DateTime        @updatedAt
+  websites      Website[]
+}
+
 /// How closely DDCC looks after a website. None of them changes the site by itself.
 enum ProtectionMode {
   MONITOR // checks and alerts as set in Alerts & schedules
@@ -269,6 +295,11 @@ model Website {
   domain                 String // host name, lower case
   environment            SiteEnvironment @default(PRODUCTION)
   mode                   ProtectionMode  @default(MONITOR)
+  /// Hosting account and the project / site / zone there that serves this website (read-only checks).
+  hostingConnectionId    String?
+  hostingConnection      HostingConnection? @relation(fields: [hostingConnectionId], references: [id], onDelete: SetNull)
+  hostingResourceId      String?
+  hostingResourceName    String?
   hosting                String? // Vercel, Cloudflare, VPS… (free text from a list)
   projectId              String?
   project                Project?        @relation(fields: [projectId], references: [id], onDelete: SetNull)
@@ -412,7 +443,8 @@ model Secret {
   createdAt      DateTime @default(now())
   updatedAt      DateTime @updatedAt
 
-  database ProjectDatabase?
+  database          ProjectDatabase?
+  hostingConnection HostingConnection?
 
   @@unique([scope, name])
 }

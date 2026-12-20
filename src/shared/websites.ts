@@ -71,6 +71,8 @@ export interface WebsiteRow {
   domain: string
   environment: SiteEnvironmentKey
   mode: ProtectionModeKey
+  /** Linked hosting account resource (read-only checks), if any. */
+  hostingLink: { connectionId: string; resourceId: string; resourceName: string } | null
   hosting: string | null
   projectId: string | null
   projectName: string | null
@@ -161,6 +163,8 @@ export interface SiteCheckSummary {
   ssl?: SslSummary | null
   dns?: DnsSummary | null
   domain?: DomainSummary | null
+  /** What the linked hosting account says (read-only), when the site is linked. */
+  hosting?: import('./hosting').HostingFacts
 }
 
 export interface WebsiteHistoryRow {

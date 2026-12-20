@@ -12,6 +12,7 @@ import type { DatabaseCentreResult } from './databases'
 import type { AlertCentre, AlertSettings } from './alerts'
 import type { ReportRequest, ReportResult } from './reports'
 import type { ToolKey, ToolsReport, ToolVerifyResult } from './tools'
+import type { HostingConnectionRow, HostingProviderKey, HostingResourcesResult, HostingResult } from './hosting'
 import type { ProtectionModeKey, RepairPlanResult, WebsiteCheckResult, WebsiteHistoryRow, WebsiteInput, WebsiteResult, WebsiteRow, WebsiteUpdate } from './websites'
 import type {
   AddExternalResult,
@@ -237,6 +238,12 @@ export interface IpcContract {
   'websites:zapScan': { request: { id: string }; response: WebsiteCheckResult }
   'security:scanTool': { request: { projectId: string; kind: 'config' | 'malware' }; response: ScanRunResult }
   'tools:list': { request: void; response: ToolsReport }
+  'hosting:list': { request: void; response: HostingConnectionRow[] }
+  'hosting:add': { request: { provider: HostingProviderKey; token: string; label?: string }; response: HostingResult }
+  'hosting:test': { request: { id: string }; response: HostingResult }
+  'hosting:remove': { request: { id: string; confirm: boolean }; response: ActionResult }
+  'hosting:resources': { request: { id: string }; response: HostingResourcesResult }
+  'websites:linkHosting': { request: { id: string; connectionId: string | null; resourceId?: string }; response: ActionResult }
   'tools:verify': { request: { key: ToolKey }; response: ToolVerifyResult }
   'tools:set': { request: { key: ToolKey; enabled?: boolean; path?: string | null }; response: ActionResult }
   'alerts:centre': { request: void; response: AlertCentre }
@@ -333,6 +340,12 @@ export const IPC_ACCESS: Readonly<Record<IpcChannel, Access>> = {
   'websites:zapScan': 'admin',
   'security:scanTool': 'admin',
   'tools:list': 'admin',
+  'hosting:list': 'admin',
+  'hosting:add': 'admin',
+  'hosting:test': 'admin',
+  'hosting:remove': 'admin',
+  'hosting:resources': 'admin',
+  'websites:linkHosting': 'admin',
   'tools:verify': 'admin',
   'tools:set': 'admin',
   'alerts:centre': 'admin',

@@ -22,6 +22,7 @@ import { getPrisma } from '../database/client'
 import { alertAfterWebsiteCheck } from '../security/alerts'
 import { projectScans, saveScan, scanFindings } from '../security/scans'
 import { buildRepairPlan } from './repair'
+import { hostingFactsFor } from '../hosting/hosting'
 import { readyTool, runZapBaseline } from '../security/tools'
 import { checkSite } from './site-check'
 
@@ -52,6 +53,9 @@ type WebsiteRecord = {
   domain: string
   environment: SiteEnvironmentKey
   mode: ProtectionModeKey
+  hostingConnectionId: string | null
+  hostingResourceId: string | null
+  hostingResourceName: string | null
   hosting: string | null
   projectId: string | null
   notes: string | null
@@ -111,6 +115,7 @@ function rowOf(s: WebsiteRecord, scans: Awaited<ReturnType<typeof projectScans>>
       domain: s.domain,
       environment: s.environment,
       mode: s.mode,
+      hostingLink: s.hostingConnectionId && s.hostingResourceId ? { connectionId: s.hostingConnectionId, resourceId: s.hostingResourceId, resourceName: s.hostingResourceName ?? s.hostingResourceId } : null,
       hosting: s.hosting,
       projectId: s.projectId,
       projectName: s.project?.name ?? null,
@@ -287,6 +292,12 @@ export async function checkWebsite(actor: Actor | null, req: { id?: unknown } | 
     const recent = await prisma.securityScan.findMany({ where: { websiteId: site.id, kind: 'website', ok: true }, orderBy: { startedAt: 'desc' }, take: 20, select: { summary: true } })
     const previousDns = recent.map((x) => (x.summary as ScanSummary | null)?.site?.dns).find((d) => d && !d.error) ?? null
     const r = await checkSite(site.url, site.hosting, previousDns)
+    // Linked hosting account: its facts and problems are part of the check (read-only requests).
+    const h = await hostingFactsFor(site)
+    if (h) {
+      r.site.hosting = h.facts
+      r.hits.push(...h.hits)
+    }
     const saved = await saveScan(
       actor,
       { id: site.id, name: site.name, type: 'Website' },

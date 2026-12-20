@@ -23,6 +23,7 @@ import { auditLog, endSession, recordWindowPreferences, securityReport, unlockSi
 import { projectScans, scanFindings, scanProjectPackages, scanProjectSecrets, scanProjectWithTool } from './security/scans'
 import { setTool, toolsReport, verifyTool } from './security/tools'
 import { exportReport, showReport } from './security/reports'
+import { addConnection, connectionResources, linkWebsite, listConnections, removeConnection, testConnection } from './hosting/hosting'
 import { alertCentre, markAlertsRead, saveAlertSettings, startScheduler, stopScheduler } from './security/alerts'
 import { addWebsite, checkAllWebsites, checkWebsite, listWebsites, openWebsite, setWebsiteArchived, setWebsiteMode, updateWebsite, websiteHistory, websiteRepairPlan, zapScanWebsite } from './websites/websites'
 import { addProject, listCloneJobs, listProjects, pickFolder, scanProject, startClone } from './projects/projects'
@@ -2343,6 +2344,167 @@ async function smokeTestSslDns(win: BrowserWindow): Promise<string[]> {
   return failures
 }
 
+/** Phase 12 step 11: hosting connections (encrypted tokens, read-only API use) with stand-in provider APIs. */
+async function smokeTestHosting(win: BrowserWindow): Promise<string[]> {
+  const failures: string[] = []
+  const call = (channel: string, req?: unknown): Promise<any> =>
+    win.webContents.executeJavaScript(`window.ddcc.invoke(${JSON.stringify(channel)}, ${JSON.stringify(req ?? null)})`)
+  const expect = (cond: boolean, msg: string): void => {
+    if (!cond) failures.push(msg)
+  }
+  const http = await import('node:http')
+  const prisma = (await import('./database/client')).getPrisma()
+  const api = await import('./hosting/hosting-api')
+
+  const TOKENS: Record<string, string> = { vercel: 'vcp_TestToken_abcdefghijklmnop1234', netlify: 'nfp_TestToken_abcdefghijklmnop5678', cloudflare: 'cfTestToken_abcdefghijklmnopqrs9012', github: 'github_pat_TestToken_abcdefghij3456' }
+  const methods = new Set<string>()
+  const urls: string[] = []
+  const json = (res: import('node:http').ServerResponse, code: number, body: unknown): void => {
+    res.writeHead(code, { 'content-type': 'application/json' })
+    res.end(JSON.stringify(body))
+  }
+  const srv = http.createServer((req, res) => {
+    methods.add(req.method ?? '')
+    urls.push(req.url ?? '')
+    const [, prov, ...rest] = (req.url ?? '').split('/')
+    const path = '/' + rest.join('/')
+    if (req.headers.authorization !== `Bearer ${TOKENS[prov!]}`) return json(res, 401, { message: 'bad token' })
+    const p = path.split('?')[0]
+    if (prov === 'vercel') {
+      if (p === '/v2/user') return json(res, 200, { user: { username: 'dhanu' } })
+      if (p === '/v2/teams') return json(res, 200, { teams: [] })
+      if (p === '/v9/projects') return json(res, 200, { projects: [{ id: 'prj_1', name: 'shop', framework: 'nextjs' }] })
+      if (p === '/v6/deployments') return json(res, 200, { deployments: [{ state: 'ERROR', created: Date.now() - 7200000, url: 'shop-abc.vercel.app' }] })
+      if (p === '/v9/projects/prj_1/domains') return json(res, 200, { domains: [{ name: 'shop.test', verified: true }] })
+      if (p === '/v6/domains/shop.test/config') return json(res, 200, { misconfigured: true })
+    }
+    if (prov === 'netlify') {
+      if (p === '/api/v1/user') return json(res, 200, { full_name: 'Dhanu N' })
+      if (p === '/api/v1/sites') return json(res, 200, [{ id: 's1', name: 'blog', custom_domain: 'blog.test', ssl_url: 'https://blog.test', published_deploy: { state: 'ready', created_at: new Date().toISOString() } }])
+      if (p === '/api/v1/sites/s1') return json(res, 200, { ssl: true, force_ssl: false, custom_domain: 'blog.test' })
+      if (p === '/api/v1/sites/s1/deploys') return json(res, 200, [{ state: 'ready', context: 'production', created_at: new Date().toISOString() }])
+    }
+    if (prov === 'cloudflare') {
+      if (p === '/client/v4/zones' && /per_page=5/.test(path)) return json(res, 200, { success: true, result: [{ account: { name: 'Dhanu account' } }] })
+      if (p === '/client/v4/zones') return json(res, 200, { success: true, result: [{ id: 'z1', name: 'shop.test', status: 'active', plan: { name: 'Free' } }] })
+      if (p === '/client/v4/zones/z1') return json(res, 200, { result: { status: 'active', paused: false } })
+      const set: Record<string, string> = { ssl: 'flexible', always_use_https: 'off', min_tls_version: '1.0', security_level: 'medium' }
+      const m = /^\/client\/v4\/zones\/z1\/settings\/(\w+)$/.exec(p)
+      if (m && set[m[1]!]) return json(res, 200, { result: { value: set[m[1]!] } })
+    }
+    if (prov === 'github') {
+      if (p === '/user') return json(res, 200, { login: 'dhanu' })
+      if (p === '/user/repos') return json(res, 200, [{ full_name: 'dhanu/shop', private: true, html_url: 'https://github.com/dhanu/shop', pushed_at: new Date().toISOString() }])
+      if (p === '/repos/dhanu/shop/dependabot/alerts') return json(res, 200, [{ number: 7, security_advisory: { severity: 'high', summary: 'Prototype pollution', ghsa_id: 'GHSA-xxxx' }, dependency: { package: { name: 'lodash' }, manifest_path: 'package-lock.json' } }])
+      if (p === '/repos/dhanu/shop/secret-scanning/alerts') return json(res, 403, { message: 'disabled' })
+      if (p === '/repos/dhanu/shop/code-scanning/alerts') return json(res, 200, [])
+    }
+    json(res, 404, { message: 'not found' })
+  })
+  await new Promise<void>((ok) => srv.listen(0, '127.0.0.1', () => ok()))
+  const base = `http://127.0.0.1:${(srv.address() as { port: number }).port}`
+  api.setHostingTestRoutes({ VERCEL: `${base}/vercel`, NETLIFY: `${base}/netlify`, CLOUDFLARE: `${base}/cloudflare`, GITHUB: `${base}/github` })
+
+  // Permissions.
+  expect(!(await call('hosting:list')).ok && !(await call('hosting:add', { provider: 'VERCEL', token: TOKENS['vercel'] })).ok, 'hosting open while signed out')
+  await call('auth:login', { mode: 'user', login: 'expiring', password: 'Us3r-Passw0rd!' })
+  expect(!(await call('hosting:list')).ok && !(await call('hosting:add', { provider: 'VERCEL', token: TOKENS['vercel'] })).ok && !(await call('websites:linkHosting', { id: 'x', connectionId: null })).ok, 'normal user reached hosting')
+  await call('auth:logout')
+  await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+
+  // Adding: the provider must accept the token first.
+  expect(!(await call('hosting:add', { provider: 'HEROKU', token: TOKENS['vercel'] })).data?.ok && !(await call('hosting:add', { provider: 'VERCEL', token: 'short' })).data?.ok, 'bad provider or token accepted')
+  const wrong = (await call('hosting:add', { provider: 'VERCEL', token: 'vcp_WrongToken_zzzzzzzzzzzzzzzzzzzz' })).data
+  expect(!wrong?.ok && /did not accept/.test(wrong?.error) && (await prisma.hostingConnection.count()) === 0 && (await prisma.secret.count({ where: { scope: 'hosting' } })) === 0, `refused token was saved: ${JSON.stringify(wrong)}`)
+  const conn: Record<string, any> = {}
+  for (const [prov, key] of [['VERCEL', 'vercel'], ['NETLIFY', 'netlify'], ['CLOUDFLARE', 'cloudflare'], ['GITHUB', 'github']] as const) {
+    const r = (await call('hosting:add', { provider: prov, token: `  ${TOKENS[key]}  ` })).data
+    expect(r?.ok && r.connection.tokenHint === `…${TOKENS[key]!.slice(-4)}` && r.connection.usableHere, `${prov} not connected: ${JSON.stringify(r)}`)
+    conn[prov] = r?.connection
+  }
+  expect(conn['VERCEL']?.accountName === 'dhanu' && conn['CLOUDFLARE']?.accountName === 'Dhanu account' && conn['NETLIFY']?.accountName === 'Dhanu N', 'account names wrong')
+
+  // Tokens: encrypted at rest, never returned, never logged.
+  const secrets = await prisma.secret.findMany({ where: { scope: 'hosting' } })
+  const listed = JSON.stringify((await call('hosting:list')).data)
+  const audits = JSON.stringify(await prisma.auditLog.findMany({ where: { action: { startsWith: 'hosting.' } } }))
+  expect(secrets.length === 4 && secrets.every((x) => !Buffer.from(x.encryptedValue).toString('latin1').includes('TestToken')), 'token stored in plain text')
+  expect(!Object.values(TOKENS).some((t) => listed.includes(t) || audits.includes(t)), 'token returned or logged')
+
+  // Resources, and linking only to something the token can see.
+  const vr = (await call('hosting:resources', { id: conn['VERCEL'].id })).data
+  expect(vr?.ok && vr.resources.length === 1 && vr.resources[0].id === ':prj_1' && vr.resources[0].name === 'shop', `Vercel projects wrong: ${JSON.stringify(vr)}`)
+  const owner = await prisma.user.findUniqueOrThrow({ where: { username: 'owner' } })
+  const site = http.createServer((_req, res) => {
+    res.writeHead(200, { 'content-security-policy': "default-src 'self'; frame-ancestors 'self'", 'x-content-type-options': 'nosniff', 'referrer-policy': 'no-referrer', 'permissions-policy': 'camera=()' })
+    res.end('ok')
+  })
+  await new Promise<void>((ok) => site.listen(0, '127.0.0.1', () => ok()))
+  const ws = await prisma.website.create({ data: { name: 'Hosted', url: `http://127.0.0.1:${(site.address() as { port: number }).port}`, domain: '127.0.0.1', ownershipConfirmedAt: new Date(), ownershipConfirmedById: owner.id } })
+  expect(!(await call('websites:linkHosting', { id: ws.id, connectionId: conn['VERCEL'].id, resourceId: ':prj_999' })).data?.ok, 'linked to an unknown project')
+
+  const checkWith = async (prov: string, resourceId: string): Promise<any> => {
+    expect((await call('websites:linkHosting', { id: ws.id, connectionId: conn[prov].id, resourceId })).data?.ok, `${prov} link failed`)
+    return (await call('websites:check', { id: ws.id })).data
+  }
+  const rules = (r: any): string => (r?.findings ?? []).map((f: any) => `${f.severity}:${f.rule}`).sort().join(',')
+  const v = await checkWith('VERCEL', ':prj_1')
+  expect(v?.ok && rules(v) === 'HIGH:vercel-deploy-failed,HIGH:vercel-domain-misconfigured' && v.website.lastCheck.site.hosting.facts.some((f: string) => /production deployment: error/.test(f)) && v.website.hostingLink.resourceName === 'shop',
+    `Vercel facts wrong: ${rules(v)} ${JSON.stringify(v?.website?.lastCheck?.site?.hosting)}`)
+  const n = await checkWith('NETLIFY', 's1')
+  expect(n?.ok && rules(n) === 'MEDIUM:netlify-force-https-off', `Netlify facts wrong: ${rules(n)}`)
+  const c = await checkWith('CLOUDFLARE', 'z1')
+  expect(c?.ok && rules(c) === 'HIGH:cf-ssl-flexible,MEDIUM:cf-always-https-off,MEDIUM:cf-min-tls-old', `Cloudflare facts wrong: ${rules(c)}`)
+  const g = await checkWith('GITHUB', 'dhanu/shop')
+  const gf = g?.website?.lastCheck?.site?.hosting?.facts ?? []
+  expect(g?.ok && rules(g) === 'HIGH:gh-dependabot-7' && gf.some((f: string) => /Secret scanning alerts: could not read/.test(f)) && gf.includes('Open code scanning alerts: 0'), `GitHub facts wrong: ${rules(g)} ${JSON.stringify(gf)}`)
+  expect([...methods].join() === 'GET' && !urls.some((u) => Object.values(TOKENS).some((t) => u.includes(t))), `not read-only or token in an address: ${[...methods]}`)
+
+  // A revoked token is reported; a token from another computer cannot be used.
+  TOKENS['cloudflare'] = 'revoked'
+  const t = (await call('hosting:test', { id: conn['CLOUDFLARE'].id })).data
+  const stored = await prisma.hostingConnection.findUniqueOrThrow({ where: { id: conn['CLOUDFLARE'].id } })
+  expect(!t?.ok && /refused/.test(t?.error) && /refused/.test(stored.lastError ?? ''), `revoked token not reported: ${JSON.stringify(t)}`)
+  await prisma.secret.update({ where: { id: stored.secretId }, data: { encryptedValue: new Uint8Array(Buffer.from('not-dpapi-data')) } })
+  const other = ((await call('hosting:list')).data ?? []).find((x: any) => x.id === conn['CLOUDFLARE'].id)
+  const otherCheck = await checkWith('GITHUB', 'dhanu/shop')
+  expect(other?.usableHere === false && /another computer/.test((await call('hosting:resources', { id: conn['CLOUDFLARE'].id })).data?.error ?? '') && otherCheck?.ok, 'undecryptable token not explained')
+
+  // Removing: confirmation required; website unlinked; token deleted.
+  expect(!(await call('hosting:remove', { id: conn['GITHUB'].id })).data?.ok, 'removed without confirmation')
+  expect((await call('hosting:remove', { id: conn['GITHUB'].id, confirm: true })).data?.ok, 'remove failed')
+  const after = await prisma.website.findUniqueOrThrow({ where: { id: ws.id } })
+  expect(after.hostingConnectionId === null && (await prisma.secret.count({ where: { scope: 'hosting' } })) === 3 && (await prisma.auditLog.count({ where: { action: 'hosting.removed' } })) === 1, 'remove left data behind')
+
+  // UI: dialog lists accounts, token never in the page.
+  await win.webContents.reload()
+  let shown: any = null
+  for (let i = 0; i < 120 && !shown?.rows; i++) {
+    await new Promise((res) => setTimeout(res, 250))
+    shown = await win.webContents.executeJavaScript(`(() => {
+      const tab = [...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'Websites');
+      if (tab && !document.querySelector('[data-testid=websites-panel]')) tab.click();
+      if (!document.querySelector('[data-testid=hosting-dialog]')) document.querySelector('[data-testid=hosting-open]')?.click();
+      const d = document.querySelector('[data-testid=hosting-dialog]');
+      return d ? { rows: d.querySelectorAll('[data-testid^=hosting-row-]').length, text: d.textContent, html: document.body.innerHTML } : null;
+    })()`)
+  }
+  expect(shown?.rows === 3 && /another computer/.test(shown.text) && /…1234/.test(shown.text) && !Object.values(TOKENS).some((x) => shown.html.includes(x)), `hosting UI wrong: ${JSON.stringify({ rows: shown?.rows })}`)
+  await screenshot(win, 'hosting')
+  await win.webContents.executeJavaScript(`[...document.querySelectorAll('[data-testid=hosting-dialog] button')].find(b => b.textContent === 'Close')?.click()`)
+  await call('auth:logout')
+
+  api.setHostingTestRoutes(null)
+  for (const x of [srv, site]) await new Promise<void>((done) => { x.closeAllConnections(); x.close(() => done()) })
+  await prisma.website.deleteMany({})
+  for (const h of await prisma.hostingConnection.findMany()) {
+    await prisma.hostingConnection.delete({ where: { id: h.id } })
+    await prisma.secret.delete({ where: { id: h.secretId } })
+  }
+  console.log(`SMOKE_HOSTING ${failures.length ? 'issues' : 'ok'}`)
+  return failures
+}
+
 /** Phase 12 step 10: optional security tools (found, verified, then used), with stand-in tools; optional live run with real ones. */
 async function smokeTestTools(win: BrowserWindow): Promise<string[]> {
   const failures: string[] = []
@@ -3314,6 +3476,7 @@ async function smokeTestDatabase(win: BrowserWindow): Promise<string[]> {
   if (restarted.state === 'running') failures.push(...(await smokeTestReports(win)).map((f) => `reports: ${f}`))
   if (restarted.state === 'running') failures.push(...(await smokeTestModes(win)).map((f) => `modes: ${f}`))
   if (restarted.state === 'running') failures.push(...(await smokeTestTools(win)).map((f) => `tools: ${f}`))
+  if (restarted.state === 'running') failures.push(...(await smokeTestHosting(win)).map((f) => `hosting: ${f}`))
 
   const stoppedAgain = await stopDatabase()
   if (stoppedAgain.state !== 'stopped') failures.push('database did not stop after restart')
@@ -3447,6 +3610,12 @@ function registerHandlers(): void {
   handle('websites:zapScan', (req, { actor }) => zapScanWebsite(actor!, req))
   handle('security:scanTool', (req, { actor }) => scanProjectWithTool(actor!, req?.kind === 'malware' ? 'malware' : 'config', req))
   handle('tools:list', () => toolsReport())
+  handle('hosting:list', () => listConnections())
+  handle('hosting:add', (req, { actor }) => addConnection(actor!, req))
+  handle('hosting:test', (req, { actor }) => testConnection(actor!, req))
+  handle('hosting:remove', (req, { actor }) => removeConnection(actor!, req))
+  handle('hosting:resources', (req) => connectionResources(req))
+  handle('websites:linkHosting', (req, { actor }) => linkWebsite(actor!, req))
   handle('tools:verify', (req, { actor }) => verifyTool(actor!, req))
   handle('tools:set', (req, { actor }) => setTool(actor!, req))
   handle('alerts:centre', () => alertCentre())

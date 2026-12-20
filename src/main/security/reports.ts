@@ -65,6 +65,7 @@ export async function reportData(actor: Actor, req: ReportRequest): Promise<Repo
         if (c.ssl) facts.push(c.ssl.valid ? `SSL certificate: valid until ${c.ssl.validTo?.slice(0, 10)} (${c.ssl.daysLeft} days left, ${c.ssl.issuer ?? 'unknown issuer'})` : `SSL certificate: NOT valid – ${c.ssl.error}`)
         if (c.domain) facts.push(c.domain.available ? `Domain ${c.domain.domain}: expires ${c.domain.expires?.slice(0, 10) ?? 'unknown'}${c.domain.daysLeft !== null ? ` (${c.domain.daysLeft} days)` : ''}${c.domain.registrar ? `, ${c.domain.registrar}` : ''}` : `Domain: ${c.domain.note ?? 'no registry data'}`)
         if (c.dns?.changes.length) facts.push(`DNS changes at this check: ${c.dns.changes.map((x) => x.type).join(', ')}`)
+        if (c.hosting) facts.push(`Hosting account (${c.hosting.resourceName}): ${c.hosting.error ?? c.hosting.facts.join('; ')}`)
       }
       const up = await prisma.securityScan.findMany({ where: { websiteId: site.id, kind: 'website', startedAt: { gte: since } }, select: { summary: true } })
       if (up.length) facts.push(`Uptime (30 days): ${up.filter((u) => (u.summary as ScanSummary | null)?.site?.status !== 'down').length} of ${up.length} checks answered`)

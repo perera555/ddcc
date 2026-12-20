@@ -14,6 +14,7 @@ import {
 } from '../../../shared/websites'
 import { intervalLabel, type AlertCentre } from '../../../shared/alerts'
 import { PROTECTION_MODES, type ProtectionModeKey, type RepairPlan } from '../../../shared/websites'
+import { HOSTING_PROVIDERS, type HostingConnectionRow, type HostingProviderKey, type HostingResource } from '../../../shared/hosting'
 import { callBackend } from '../lib/backend'
 import { FindingsTable, SeverityBadge, SeverityCounts } from './FindingsTable'
 
@@ -66,6 +67,7 @@ export default function WebsitesPanel({ onOpenSecurity }: { onOpenSecurity: () =
   const [view, setView] = useState<'grid' | 'list'>('grid')
   const [showArchived, setShowArchived] = useState(false)
   const [dialog, setDialog] = useState<{ site: WebsiteRow | null } | null>(null)
+  const [accounts, setAccounts] = useState(false)
   const [details, setDetails] = useState<{ id: string; findings: FindingRow[] | null } | null>(null)
   const [busy, setBusy] = useState<string | null>(null)
   const [message, setMessage] = useState<string | null>(null)
@@ -162,6 +164,9 @@ export default function WebsitesPanel({ onOpenSecurity }: { onOpenSecurity: () =
             {busy === 'all' ? 'Checking…' : 'Check all now'}
           </button>
         )}
+        <button className="btn-secondary text-sm" onClick={() => setAccounts(true)} data-testid="hosting-open">
+          Hosting accounts
+        </button>
         <button className="btn-primary text-sm" onClick={() => setDialog({ site: null })} data-testid="website-add">
           Add website
         </button>
@@ -319,6 +324,15 @@ export default function WebsitesPanel({ onOpenSecurity }: { onOpenSecurity: () =
         />
       )}
 
+      {accounts && (
+        <HostingDialog
+          onClose={() => {
+            setAccounts(false)
+            void load()
+          }}
+        />
+      )}
+
       {dialog && (
         <WebsiteDialog
           site={dialog.site}
@@ -384,6 +398,22 @@ function SiteDetails({ s, findings, busy, onCheckAgain, onClose }: { s: WebsiteR
             </div>
             {c.site.error && <p className="mt-3 text-sm text-red-300">{c.site.error}</p>}
             <SslDnsDomain c={c.site} />
+            {c.site.hosting && (
+              <div className="mt-3 rounded-lg border border-slate-700 p-3 text-xs" data-testid="website-hosting-facts">
+                <b className="text-slate-200">
+                  {HOSTING_PROVIDERS.find((p) => p.key === c.site.hosting!.provider)?.label}: {c.site.hosting.resourceName}
+                </b>
+                {c.site.hosting.error ? (
+                  <p className="text-red-300">{c.site.hosting.error}</p>
+                ) : (
+                  <ul className="mt-1 list-disc pl-5 text-slate-300">
+                    {c.site.hosting.facts.map((f) => (
+                      <li key={f}>{f}</li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            )}
             {c.site.redirects.length > 0 && (
               <p className="mt-3 text-xs break-all text-slate-400" data-testid="website-redirects">
                 Redirects: {c.site.redirects.map((h) => `${h.url} (${h.status})`).join(' → ')} → {c.site.finalUrl}
@@ -415,6 +445,7 @@ function SiteDetails({ s, findings, busy, onCheckAgain, onClose }: { s: WebsiteR
           </>
         )}
         {s.mode === 'REPAIR' && c && <RepairPlanView s={s} busy={busy} onCheckAgain={onCheckAgain} />}
+        {!s.archived && <HostingLink s={s} />}
         {!s.archived && <ZapSection s={s} />}
         {history.length > 0 && (
           <div className="mt-4">
@@ -441,6 +472,206 @@ function SiteDetails({ s, findings, busy, onCheckAgain, onClose }: { s: WebsiteR
           </div>
         )}
       </div>
+    </div>
+  )
+}
+
+/** Connected hosting accounts. Tokens go in once, are stored encrypted and never shown again. */
+function HostingDialog({ onClose }: { onClose: () => void }) {
+  const [rows, setRows] = useState<HostingConnectionRow[]>([])
+  const [provider, setProvider] = useState<HostingProviderKey>('VERCEL')
+  const [token, setToken] = useState('')
+  const [label, setLabel] = useState('')
+  const [busy, setBusy] = useState<string | null>(null)
+  const [msg, setMsg] = useState<{ text: string; error?: boolean } | null>(null)
+  const [confirmRemove, setConfirmRemove] = useState<string | null>(null)
+  const load = useCallback(async () => {
+    const r = await callBackend('hosting:list')
+    if (r.ok) setRows(r.data)
+  }, [])
+  useEffect(() => {
+    void load()
+  }, [load])
+  const meta = HOSTING_PROVIDERS.find((p) => p.key === provider)!
+  const add = async (): Promise<void> => {
+    setBusy('add')
+    setMsg(null)
+    const r = await callBackend('hosting:add', { provider, token, label })
+    setBusy(null)
+    setToken('')
+    if (!r.ok) setMsg({ text: r.error, error: true })
+    else if (!r.data.ok) setMsg({ text: r.data.error, error: true })
+    else {
+      setLabel('')
+      setMsg({ text: `Connected: ${r.data.connection.label}. The token is stored encrypted on this computer.` })
+    }
+    void load()
+  }
+  const test = async (id: string): Promise<void> => {
+    setBusy(id)
+    const r = await callBackend('hosting:test', { id })
+    setBusy(null)
+    setMsg(!r.ok ? { text: r.error, error: true } : r.data.ok ? { text: `${r.data.connection.label}: the token works.` } : { text: r.data.error, error: true })
+    void load()
+  }
+  const remove = async (id: string): Promise<void> => {
+    const r = await callBackend('hosting:remove', { id, confirm: true })
+    setConfirmRemove(null)
+    setMsg(!r.ok ? { text: r.error, error: true } : r.data.ok ? { text: 'Removed from DDCC. Also revoke the token at the provider if you no longer use it.' } : { text: r.data.error, error: true })
+    void load()
+  }
+  return (
+    <div className="fixed inset-0 flex items-start justify-center overflow-y-auto bg-black/60 p-6" role="dialog" aria-modal="true">
+      <div className="w-full max-w-3xl rounded-xl border border-slate-600 bg-slate-800 p-6" data-testid="hosting-dialog">
+        <div className="mb-2 flex items-center">
+          <h3 className="text-lg font-semibold">Hosting accounts</h3>
+          <button className="btn-secondary ml-auto" onClick={onClose}>
+            Close
+          </button>
+        </div>
+        <p className="mb-3 text-xs text-slate-400">
+          DDCC only <b>reads</b> from these accounts (GET requests to the official APIs) and adds what it finds to the website checks. It never changes your projects, DNS or
+          settings there. Tokens are checked with the provider, then stored encrypted with Windows (DPAPI) for this computer and user; they are never shown again. On
+          another computer, add the account again.
+        </p>
+        {msg && <p className={`mb-2 text-sm ${msg.error ? 'text-red-400' : 'text-emerald-300'}`} data-testid="hosting-message">{msg.text}</p>}
+        <div className="space-y-2">
+          {rows.length === 0 && <p className="text-sm text-slate-400">No accounts connected yet.</p>}
+          {rows.map((c) => (
+            <div key={c.id} className="flex flex-wrap items-center gap-2 rounded-lg border border-slate-700 bg-slate-900/40 p-3 text-sm" data-testid={`hosting-row-${c.provider}`}>
+              <span className="rounded border border-slate-600 px-1.5 text-xs">{HOSTING_PROVIDERS.find((p) => p.key === c.provider)?.label}</span>
+              <b>{c.label}</b>
+              <span className="text-xs text-slate-400">
+                {c.accountName} · token {c.tokenHint} · {c.websites} website(s)
+                {c.lastCheckedAt && ` · checked ${new Date(c.lastCheckedAt).toLocaleString()}`}
+              </span>
+              {!c.usableHere && <span className="text-xs text-amber-300">Token saved on another computer: add it again here</span>}
+              {c.lastError && <span className="w-full text-xs text-red-300">{c.lastError}</span>}
+              <span className="ml-auto flex gap-2">
+                <button className="btn-secondary text-xs" disabled={busy !== null || !c.usableHere} onClick={() => void test(c.id)}>
+                  {busy === c.id ? 'Testing…' : 'Test'}
+                </button>
+                {confirmRemove === c.id ? (
+                  <>
+                    <button className="btn-primary text-xs" onClick={() => void remove(c.id)} data-testid="hosting-remove-confirm">
+                      Yes, remove
+                    </button>
+                    <button className="btn-secondary text-xs" onClick={() => setConfirmRemove(null)}>
+                      Keep
+                    </button>
+                  </>
+                ) : (
+                  <button className="btn-secondary text-xs" onClick={() => setConfirmRemove(c.id)}>
+                    Remove
+                  </button>
+                )}
+              </span>
+            </div>
+          ))}
+        </div>
+        <div className="mt-4 rounded-lg border border-slate-700 p-3">
+          <h4 className="mb-2 text-sm font-semibold">Connect an account</h4>
+          <div className="flex flex-wrap gap-2">
+            {HOSTING_PROVIDERS.map((p) => (
+              <button key={p.key} className={provider === p.key ? 'btn-primary text-xs' : 'btn-secondary text-xs'} onClick={() => setProvider(p.key)} data-testid={`hosting-provider-${p.key}`}>
+                {p.label}
+              </button>
+            ))}
+          </div>
+          <p className="mt-2 text-xs text-slate-300">DDCC reads: {meta.reads}</p>
+          <p className="mt-1 text-xs text-slate-400">
+            Create a token at <span className="select-all font-mono text-sky-300">{meta.tokenUrl}</span> – {meta.tokenHelp}
+          </p>
+          <div className="mt-2 flex flex-wrap gap-2">
+            <input
+              type="password"
+              autoComplete="off"
+              className="min-w-64 flex-1 rounded-md border border-slate-600 bg-slate-900 px-2 py-1 text-sm"
+              placeholder={`${meta.label} token`}
+              value={token}
+              onChange={(e) => setToken(e.target.value)}
+              data-testid="hosting-token"
+            />
+            <input className="w-48 rounded-md border border-slate-600 bg-slate-900 px-2 py-1 text-sm" placeholder="Name (optional)" value={label} onChange={(e) => setLabel(e.target.value)} />
+            <button className="btn-primary text-sm" disabled={busy !== null || token.trim().length < 20} onClick={() => void add()} data-testid="hosting-connect">
+              {busy === 'add' ? 'Checking token…' : 'Connect'}
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+/** Links a website to its project / site / zone in a connected account. */
+function HostingLink({ s }: { s: WebsiteRow }) {
+  const [conns, setConns] = useState<HostingConnectionRow[]>([])
+  const [conn, setConn] = useState<string>(s.hostingLink?.connectionId ?? '')
+  const [resources, setResources] = useState<HostingResource[] | null>(null)
+  const [resource, setResource] = useState<string>(s.hostingLink?.resourceId ?? '')
+  const [msg, setMsg] = useState<{ text: string; error?: boolean } | null>(null)
+  const [editing, setEditing] = useState(false)
+  useEffect(() => {
+    void callBackend('hosting:list').then((r) => r.ok && setConns(r.data.filter((c) => c.usableHere)))
+  }, [])
+  useEffect(() => {
+    setResources(null)
+    if (!conn || !editing) return
+    void callBackend('hosting:resources', { id: conn }).then((r) => {
+      if (!r.ok) setMsg({ text: r.error, error: true })
+      else if (!r.data.ok) setMsg({ text: r.data.error, error: true })
+      else setResources(r.data.resources)
+    })
+  }, [conn, editing])
+  const save = async (unlink = false): Promise<void> => {
+    const r = await callBackend('websites:linkHosting', unlink ? { id: s.id, connectionId: null } : { id: s.id, connectionId: conn, resourceId: resource })
+    setMsg(!r.ok ? { text: r.error, error: true } : r.data.ok ? { text: unlink ? 'Unlinked.' : 'Linked. The next check includes what the account says.' } : { text: r.data.error, error: true })
+    if (r.ok && r.data.ok) setEditing(false)
+  }
+  return (
+    <div className="mt-4" data-testid="website-hosting-link">
+      <div className="flex flex-wrap items-center gap-2">
+        <h4 className="text-sm font-semibold">Hosting account</h4>
+        <span className="text-xs text-slate-400">{s.hostingLink ? s.hostingLink.resourceName : 'Not linked'}</span>
+        {!editing && (
+          <button className="btn-secondary ml-auto text-xs" disabled={!conns.length} onClick={() => setEditing(true)} data-testid="website-hosting-edit">
+            {s.hostingLink ? 'Change' : 'Link'}
+          </button>
+        )}
+      </div>
+      {!conns.length && <p className="text-xs text-slate-400">Connect Vercel, Netlify, Cloudflare or GitHub with "Hosting accounts" (top of this tab) to add their checks.</p>}
+      {editing && (
+        <div className="mt-1 flex flex-wrap gap-2">
+          <select className="rounded-md border border-slate-600 bg-slate-900 px-2 py-1 text-xs" value={conn} onChange={(e) => setConn(e.target.value)} data-testid="website-hosting-conn">
+            <option value="">Choose account…</option>
+            {conns.map((c) => (
+              <option key={c.id} value={c.id}>
+                {c.label}
+              </option>
+            ))}
+          </select>
+          <select className="min-w-48 rounded-md border border-slate-600 bg-slate-900 px-2 py-1 text-xs" value={resource} disabled={!resources} onChange={(e) => setResource(e.target.value)} data-testid="website-hosting-resource">
+            <option value="">{resources ? 'Choose…' : conn ? 'Loading…' : '—'}</option>
+            {resources?.map((r) => (
+              <option key={r.id} value={r.id}>
+                {r.name} ({r.detail})
+              </option>
+            ))}
+          </select>
+          <button className="btn-primary text-xs" disabled={!conn || !resource} onClick={() => void save()} data-testid="website-hosting-save">
+            Link
+          </button>
+          {s.hostingLink && (
+            <button className="btn-secondary text-xs" onClick={() => void save(true)}>
+              Unlink
+            </button>
+          )}
+          <button className="btn-secondary text-xs" onClick={() => setEditing(false)}>
+            Cancel
+          </button>
+        </div>
+      )}
+      {msg && <p className={`mt-1 text-xs ${msg.error ? 'text-red-400' : 'text-emerald-300'}`}>{msg.text}</p>}
     </div>
   )
 }
