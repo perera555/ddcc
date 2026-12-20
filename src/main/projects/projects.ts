@@ -1,12 +1,19 @@
+import { randomBytes } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { app, BrowserWindow, dialog, type WebContents } from 'electron'
 import {
   PROJECT_NAME_MAX,
   PROJECT_NAME_MIN,
+  parseRepoUrl,
   slugify,
+  validateBranch,
+  validateFolderName,
   type AddProjectInput,
   type AddProjectResult,
+  type CloneJob,
+  type CloneRequest,
+  type StartCloneResult,
   type DetectedApp,
   type ProjectAnalysis,
   type ProjectDetails,
@@ -14,6 +21,7 @@ import {
   type ScanResult
 } from '../../shared/projects'
 import type { Actor } from '../auth/auth-service'
+import { runGitClone } from '../core/safe-exec'
 import { getPrisma } from '../database/client'
 import { createLocalDatabase } from '../database/project-databases'
 import { limitDenied } from '../users/entitlements'
@@ -98,6 +106,7 @@ export async function addProject(actor: Actor, raw: AddProjectInput | undefined)
   const description = String(raw?.description ?? '').trim().slice(0, 500) || a.details.description
   const slug = await uniqueSlug(name)
   const now = new Date()
+  const sourceType = clonedByDdcc(actor, folder.path) ? ('GITHUB' as const) : ('LOCAL' as const)
   const stored = {
     details: a.details,
     git: a.git,
@@ -122,7 +131,7 @@ export async function addProject(actor: Actor, raw: AddProjectInput | undefined)
           projectId: p.id,
           name: ap.name,
           role: ap.role,
-          sourceType: 'LOCAL',
+          sourceType,
           path: ap.relPath ? join(folder.path, ...ap.relPath.split('/')) : folder.path,
           repoUrl: a.git?.remote ?? null,
           branch: a.git?.branch ?? null,
@@ -153,6 +162,115 @@ export async function addProject(actor: Actor, raw: AddProjectInput | undefined)
 
   const db = raw?.createDatabase ? await arrangeDatabase(actor, project.id, name, a) : { database: null, note: null }
   return { ok: true, id: project.id, apps: a.apps.length, database: db.database, databaseNote: db.note }
+}
+
+// ── Import from GitHub ───────────────────────────────────────────────────────
+
+interface CloneJobInternal extends CloneJob {
+  actorId: string
+}
+const cloneJobs: CloneJobInternal[] = []
+
+function explainCloneError(tail: string, error: string | null, branch: string | null): string {
+  if (/Repository not found|not found\s*$|returned error: 404/im.test(tail)) {
+    return 'Repository not found. Check the address. A private repository needs a GitHub sign-in on this computer (GitHub connection comes in Phase 9).'
+  }
+  if (/Authentication failed|could not read Username|terminal prompts disabled|Logon failed|403/i.test(tail)) {
+    return 'This repository needs a sign-in. Private repositories will work once GitHub is connected (Phase 9).'
+  }
+  if (/Could not resolve host|unable to access.*(Failed to connect|Couldn't connect|timed out)/i.test(tail)) return 'Could not reach the server. Check the internet connection and try again.'
+  if (/Remote branch .* not found/i.test(tail)) return `The branch "${branch}" does not exist in this repository.`
+  if (/already exists and is not an empty directory/i.test(tail)) return 'The folder already exists. Choose another folder name.'
+  if (/No space left|not enough space/i.test(tail)) return 'Not enough free disk space.'
+  if (/Filename too long/i.test(tail)) return 'Some file paths are too long for Windows. Choose a shorter parent folder (for example D:\\Projects).'
+  return `The download did not finish: ${error ?? 'unknown error'}`
+}
+
+function progressFromLine(job: CloneJobInternal, line: string): void {
+  const m = /^(Receiving objects|Resolving deltas|Updating files|Counting objects|Compressing objects|remote: Compressing objects|remote: Counting objects):\s+(\d+)%/.exec(line)
+  if (!m) return
+  const stage = m[1]!.replace(/^remote: /, '')
+  const pct = Number(m[2])
+  // Download is most of the work: map stages onto one bar.
+  const [label, from, to] =
+    stage === 'Receiving objects' ? ['Downloading', 5, 80] : stage === 'Resolving deltas' ? ['Unpacking', 80, 90] : stage === 'Updating files' ? ['Writing files', 90, 99] : ['Preparing on the server', 0, 5]
+  job.stage = label
+  job.percent = Math.round(from + ((to - from) * pct) / 100)
+}
+
+const publicJob = ({ actorId: _a, ...job }: CloneJobInternal): CloneJob => ({ ...job })
+
+/**
+ * Downloads a repository into a NEW folder (never into or over an existing one), then analyses it
+ * read-only. Nothing from the repository is run. One download at a time per user.
+ */
+export async function startClone(actor: Actor, raw: CloneRequest | undefined): Promise<StartCloneResult> {
+  const ref = parseRepoUrl(String(raw?.url ?? ''))
+  if ('error' in ref) return { ok: false, error: ref.error }
+  const branchInput = String(raw?.branch ?? '').trim()
+  const branch = branchInput || ref.branch
+  if (branch && validateBranch(branch)) return { ok: false, error: validateBranch(branch)! }
+  const folderName = String(raw?.folderName ?? '').trim()
+  const nameError = validateFolderName(folderName)
+  if (nameError) return { ok: false, error: nameError }
+  const parent = await checkFolder(raw?.parentFolder, forbiddenFolders())
+  if (!parent.ok) return { ok: false, error: parent.error.replace('Choose a folder.', 'Choose where to put the project.') }
+  const dest = join(parent.path, folderName)
+  if (existsSync(dest)) return { ok: false, error: `"${dest}" already exists. DDCC never downloads into or over an existing folder; choose another name.` }
+  if (cloneJobs.some((j) => j.actorId === actor.id && j.state === 'running')) return { ok: false, error: 'A download is still running. Wait for it to finish.' }
+  if (!isAdmin(actor)) {
+    const used = await getPrisma().project.count({ where: { ownerId: actor.id } })
+    const limit = await limitDenied(actor.id, 'maxProjects', used)
+    if (limit) return { ok: false, error: limit }
+  }
+
+  const job: CloneJobInternal = {
+    id: randomBytes(8).toString('hex'),
+    actorId: actor.id,
+    url: ref.url,
+    branch: branch || null,
+    path: dest,
+    state: 'running',
+    percent: 0,
+    stage: 'Connecting',
+    message: `Downloading ${ref.owner}/${ref.repo} into ${dest}.`,
+    startedAt: new Date().toISOString(),
+    finishedAt: null,
+    analysis: null
+  }
+  cloneJobs.unshift(job)
+  cloneJobs.splice(20)
+  await getPrisma().auditLog.create({
+    data: { actorId: actor.id, action: 'project.cloneStarted', targetType: 'Repository', targetId: ref.url, details: { url: ref.url, branch: job.branch, path: dest } }
+  })
+
+  void runGitClone({ url: ref.url, branch: job.branch, dest }, (line) => progressFromLine(job, line)).then(async (res) => {
+    let final: Partial<CloneJobInternal>
+    if (!res.ok) {
+      final = { state: 'failed', percent: null, stage: 'Failed', message: explainCloneError(res.outputTail, res.error, job.branch) }
+    } else {
+      Object.assign(job, { stage: 'Reading the project', percent: 99 })
+      const scan = await analyzeFolder(dest)
+      final = scan.ok
+        ? { state: 'done', percent: 100, stage: 'Ready', analysis: scan.analysis, message: 'Downloaded. Check the details below and add the project.' }
+        : { state: 'failed', percent: null, stage: 'Failed', message: `Downloaded to ${dest}, but it could not be read: ${scan.error}` }
+    }
+    // Record first, then show as finished, so a finished download always has its audit entry.
+    await getPrisma()
+      .auditLog.create({ data: { actorId: actor.id, action: 'project.cloned', targetType: 'Repository', targetId: ref.url, details: { ok: final.state === 'done', path: dest } } })
+      .catch(() => undefined)
+    Object.assign(job, final, { finishedAt: new Date().toISOString() })
+  })
+  return { ok: true, job: publicJob(job) }
+}
+
+export function listCloneJobs(actor: Actor): CloneJob[] {
+  return cloneJobs.filter((j) => j.actorId === actor.id).map(publicJob)
+}
+
+/** True when this folder was downloaded by DDCC for this user (the project's source is then GitHub). */
+function clonedByDdcc(actor: Actor, path: string): boolean {
+  return cloneJobs.some((j) => j.actorId === actor.id && j.state === 'done' && j.path.toLowerCase() === path.toLowerCase())
 }
 
 /** Administrators see every project; users see their own. */
@@ -189,7 +307,8 @@ export async function listProjects(actor: Actor): Promise<ProjectRow[]> {
       })),
       databases: p._count.databases,
       details: analysis?.details ?? null,
-      dataFiles: analysis?.dataFiles ?? []
+      dataFiles: analysis?.dataFiles ?? [],
+      source: p.apps.some((x) => x.sourceType === 'GITHUB') ? 'GITHUB' : 'LOCAL'
     }
   })
 }

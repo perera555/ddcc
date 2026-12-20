@@ -19,7 +19,7 @@ import { listPayments, openEvidence, recordPayment, refundPayment, reviewPayment
 import { getEntitlements, getFreePolicy, myProjects, saveFreePolicy, setPermissions } from './users/entitlements'
 import { getUserDetail } from './users/user-detail'
 import { adminOverview, markNotificationsRead, userOverview } from './users/overview'
-import { addProject, listProjects, pickFolder, scanProject } from './projects/projects'
+import { addProject, listCloneJobs, listProjects, pickFolder, scanProject, startClone } from './projects/projects'
 import { detectRuntimes, getFixPlan, listInstallJobs, openDownloadPage, startInstall } from './system/runtimes'
 import { inspectDatabases } from './database/inspector'
 import {
@@ -1381,7 +1381,137 @@ async function smokeTestProjects(win: BrowserWindow): Promise<string[]> {
   expect(ui?.filled === true, `Add dialog did not fill in the details: ${JSON.stringify(ui)}`)
   await screenshot(win, 'project-add')
   await call('auth:logout')
-  fs.rmSync(base, { recursive: true, force: true })
+
+  // ── Step 2: import from GitHub. A local repository stands in for github.com (test-only Git setting). ──
+  const { execFileSync } = await import('node:child_process')
+  const { pathToFileURL } = await import('node:url')
+  const { setGitTestConfig, findOnPath } = await import('./core/safe-exec')
+  const { parseRepoUrl } = await import('../shared/projects')
+  const git = findOnPath('git')
+  for (const bad of ['ssh://github.com/a/b', 'git@github.com:a/b.git', 'ext::sh -c touch% /tmp/x', 'file:///C:/x', 'http://github.com/a/b', 'https://evil.example/a/b',
+    'https://user:tok@github.com/a/b', 'https://github.com/onlyowner', 'https://github.com/a/b?x=1', 'https://github.com/a/b/tree/--upload-pack=x']) {
+    expect('error' in parseRepoUrl(bad), `unsafe repository address accepted: ${bad}`)
+  }
+  const okRef: any = parseRepoUrl('github.com/Acme/demo-site.git')
+  const treeRef: any = parseRepoUrl('https://github.com/acme/demo-site/tree/feature/x')
+  expect(okRef.url === 'https://github.com/Acme/demo-site.git' && treeRef.branch === 'feature/x' && treeRef.url === 'https://github.com/acme/demo-site.git', 'repository address not normalised')
+
+  if (!git) {
+    console.log('[smoke] Git not installed: clone not exercised')
+  } else {
+    const run = (cwd: string, ...args: string[]): void => {
+      execFileSync(git, ['-c', 'user.name=DDCC Test', '-c', 'user.email=test@ddcc.invalid', ...args], { cwd, stdio: 'ignore' })
+    }
+    put('work/package.json', json({ name: 'demo-site', version: '1.0.0', description: 'Demo site from GitHub', scripts: { dev: 'next dev' }, dependencies: { next: '15.0.0', react: '19.0.0' } }))
+    put('work/package-lock.json', '{}')
+    const work = join(base, 'work')
+    run(work, 'init', '-q', '-b', 'main')
+    run(work, 'add', '-A')
+    run(work, 'commit', '-q', '-m', 'first')
+    run(work, 'checkout', '-q', '-b', 'dev')
+    put('work/README.md', '# dev\n')
+    run(work, 'add', '-A')
+    run(work, 'commit', '-q', '-m', 'dev')
+    fs.mkdirSync(join(base, 'remotes'))
+    run(base, 'clone', '-q', '--bare', work, join(base, 'remotes', 'demo-site.git'))
+    run(join(base, 'remotes', 'demo-site.git'), 'symbolic-ref', 'HEAD', 'refs/heads/main')
+    setGitTestConfig([`url.${pathToFileURL(join(base, 'remotes')).href}/.insteadOf=https://github.com/ddcc-test/`, 'protocol.file.allow=always'])
+    fs.mkdirSync(join(base, 'downloads'))
+    fs.mkdirSync(join(base, 'downloads', 'taken'))
+    const req = (o: object): object => ({ url: 'https://github.com/ddcc-test/demo-site', branch: '', parentFolder: join(base, 'downloads'), folderName: 'demo-site', ...o })
+
+    expect(!(await call('projects:clone', req({}))).ok, 'clone allowed while signed out')
+    await call('auth:login', { mode: 'user', login: 'freebie', password: 'Fr33-Us3r-Pass!' })
+    expect(/does not include Projects/.test((await call('projects:clone', req({}))).error ?? ''), 'user without Projects could clone')
+    await call('auth:logout')
+
+    await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+    for (const [o, why] of [
+      [{ url: 'git@github.com:a/b.git' }, 'ssh address'],
+      [{ branch: '--upload-pack=calc' }, 'option-like branch'],
+      [{ folderName: 'CON' }, 'reserved folder name'],
+      [{ folderName: '..\\escape' }, 'folder name with a path'],
+      [{ parentFolder: join(base, 'nowhere') }, 'missing parent folder'],
+      [{ folderName: 'taken' }, 'existing folder']
+    ] as Array<[object, string]>) {
+      const r = (await call('projects:clone', req(o))).data
+      expect(r?.ok === false && typeof r.error === 'string', `clone accepted: ${why}`)
+    }
+    expect(fs.readdirSync(join(base, 'downloads')).join() === 'taken', 'a refused clone created something')
+
+    const waitJob = async (id: string): Promise<any> => {
+      let j: any = null
+      for (let i = 0; i < 150 && (!j || j.state === 'running'); i++) {
+        await new Promise((r) => setTimeout(r, 200))
+        j = (await call('projects:cloneJobs')).data?.find((x: any) => x.id === id)
+      }
+      return j
+    }
+    const started = (await call('projects:clone', req({}))).data
+    expect(started?.ok === true && started.job.state === 'running' && started.job.path === join(base, 'downloads', 'demo-site'), `clone did not start: ${JSON.stringify(started)}`)
+    expect((await call('projects:clone', req({ folderName: 'second' }))).data?.ok === false, 'two downloads at once')
+    const done = await waitJob(started?.job?.id)
+    const da = done?.analysis
+    expect(done?.state === 'done' && done.percent === 100 && da?.apps[0]?.frameworkKey === 'nextjs' && da.details.name === 'demo-site' && da.details.description === 'Demo site from GitHub' &&
+      da.git?.branch === 'main' && da.git.remote === 'https://github.com/ddcc-test/demo-site.git' && da.databasePlan.engine === null, `download or analysis wrong: ${JSON.stringify(done).slice(0, 400)}`)
+    expect(!fs.existsSync(join(base, 'downloads', 'demo-site', 'README.md')), 'wrong branch downloaded')
+
+    const devJob = (await call('projects:clone', req({ url: 'https://github.com/ddcc-test/demo-site/tree/dev', folderName: 'demo-dev' }))).data
+    const devDone = await waitJob(devJob?.job?.id)
+    expect(devDone?.state === 'done' && devDone.analysis?.git?.branch === 'dev' && fs.existsSync(join(base, 'downloads', 'demo-dev', 'README.md')), `branch download wrong: ${JSON.stringify(devDone).slice(0, 300)}`)
+
+    const missingJob = (await call('projects:clone', req({ url: 'https://github.com/ddcc-test/missing', folderName: 'missing' }))).data
+    const missingDone = await waitJob(missingJob?.job?.id)
+    expect(missingDone?.state === 'failed' && !!missingDone.message && !fs.existsSync(join(base, 'downloads', 'missing')), `missing repository not reported: ${JSON.stringify(missingDone)}`)
+
+    const ghAdd = (await call('projects:add', { path: join(base, 'downloads', 'demo-site'), name: 'Demo Site' })).data
+    const ghProj = await prisma.project.findUnique({ where: { id: ghAdd?.id ?? '' }, include: { apps: true } })
+    expect(ghAdd?.ok === true && ghProj?.apps[0]?.sourceType === 'GITHUB' && ghProj.apps[0].repoUrl === 'https://github.com/ddcc-test/demo-site.git' && ghProj.apps[0].startCommand === 'npm run dev',
+      `downloaded project not saved as GitHub: ${JSON.stringify(ghProj?.apps[0])}`)
+    expect((await call('projects:list')).data?.find((p: any) => p.name === 'Demo Site')?.source === 'GITHUB', 'list does not show the GitHub source')
+    expect((await prisma.auditLog.count({ where: { action: 'project.cloneStarted' } })) === 3 && (await prisma.auditLog.count({ where: { action: 'project.cloned' } })) === 3, 'downloads not audit-logged')
+    await call('auth:logout')
+
+    await call('auth:login', { mode: 'user', login: 'expiring', password: 'Us3r-Passw0rd!' })
+    expect((await call('projects:cloneJobs')).data?.length === 0, "a user sees another person's downloads")
+    await call('auth:logout')
+
+    // UI: the Import from GitHub dialog previews where the repository goes.
+    await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+    await win.webContents.reload()
+    let preview = ''
+    for (let i = 0; i < 120 && !preview; i++) {
+      await new Promise((r) => setTimeout(r, 250))
+      preview = await win.webContents.executeJavaScript(`(() => {
+        const tab = [...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'Projects');
+        if (tab && !document.querySelector('[data-testid=projects-panel]')) tab.click();
+        if (document.querySelector('[data-testid=projects-panel]') && !document.querySelector('[data-testid=github-dialog]')) document.querySelector('[data-testid=import-github]')?.click();
+        const set = (id, v) => { const el = document.querySelector('[data-testid=' + id + ']'); if (el && el.value !== v) {
+          Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(el, v); el.dispatchEvent(new Event('input', { bubbles: true })); } };
+        set('github-url', 'https://github.com/acme/shop');
+        set('github-parent', ${JSON.stringify(join(base, 'downloads'))});
+        return document.querySelector('[data-testid=github-preview]')?.textContent ?? '';
+      })()`)
+    }
+    expect(preview.includes('acme/shop') && preview.includes(join(base, 'downloads', 'shop')), `GitHub dialog preview wrong: ${preview}`)
+    await screenshot(win, 'github-import')
+    await call('auth:logout')
+    setGitTestConfig([])
+  }
+  // Git marks its object files read-only, which blocks deleting on Windows: clear that first.
+  const makeWritable = (d: string): void => {
+    for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+      const p = join(d, e.name)
+      if (e.isDirectory()) makeWritable(p)
+      else fs.chmodSync(p, 0o666)
+    }
+  }
+  try {
+    makeWritable(base)
+    fs.rmSync(base, { recursive: true, force: true, maxRetries: 3 })
+  } catch (e) {
+    console.log(`[smoke] could not remove test folder ${base}: ${String(e)}`)
+  }
 
   console.log(`SMOKE_PROJECTS ${failures.length ? 'issues' : 'ok'}`)
   return failures
@@ -1639,7 +1769,7 @@ function runSmokeTest(win: BrowserWindow): void {
       )
       .catch((e: unknown) => `probe failed: ${String(e)}`)
     finish(false, `timeout; screen shows: ${JSON.stringify(body)}; probe: ${probe}`)
-  }, 360000) // the full suite takes a few minutes on a 2-core PC
+  }, 600000) // the full suite takes 2–3 minutes on a 2-core PC; generous margin for slow runs
   win.webContents.once('did-finish-load', async () => {
     // Keep polling until the overall timeout; slow PCs can take a while on first launch.
     for (;;) {
@@ -1650,7 +1780,8 @@ function runSmokeTest(win: BrowserWindow): void {
         })()`
       )) as { info: string | null; nodeExposed: boolean; api: string }
       if (result.info) {
-        const failures = await smokeTestDatabase(win)
+        // A crash inside a test step is reported as a failure instead of waiting for the overall timeout.
+        const failures = await smokeTestDatabase(win).catch((e: unknown) => [`test crashed: ${e instanceof Error ? (e.stack ?? e.message) : String(e)}`])
         if (result.nodeExposed) failures.push('Node.js is exposed to the UI')
         if (result.api !== 'function') failures.push('DDCC API missing in UI')
         clearTimeout(timeout)
@@ -1719,6 +1850,8 @@ function registerHandlers(): void {
   handle('projects:scan', (req) => scanProject(req))
   handle('projects:add', (req, { actor }) => addProject(actor!, req))
   handle('projects:list', (_req, { actor }) => listProjects(actor!))
+  handle('projects:clone', (req, { actor }) => startClone(actor!, req))
+  handle('projects:cloneJobs', (_req, { actor }) => listCloneJobs(actor!))
   handle('runtimes:fixPlan', (req, { actor }) => getFixPlan(actor!, req))
   handle('runtimes:install', (req, { actor }) => startInstall(actor!, req))
   handle('runtimes:jobs', () => listInstallJobs())

@@ -276,8 +276,9 @@ export async function startInstall(actor: Actor, req: Partial<InstallRequest> | 
     .catch((e: unknown): InstallResult => ({ ok: false, exitCode: null, outputTail: '', error: e instanceof Error ? e.message : String(e) }))
     .then(async (res) => {
       const done = finishMessage(c.label, res)
-      Object.assign(job, { state: done.ok ? 'succeeded' : 'failed', finishedAt: new Date().toISOString(), message: done.message, outputTail: res.outputTail })
+      // Record first, then show as finished, so a finished job always has its audit entry.
       await audit(actor, 'runtime.installFinished', key, { packageId: job.packageId, ok: done.ok, exitCode: res.exitCode }).catch(() => undefined)
+      Object.assign(job, { state: done.ok ? 'succeeded' : 'failed', finishedAt: new Date().toISOString(), message: done.message, outputTail: res.outputTail })
     })
   return { ok: true, job: { ...job } }
 }

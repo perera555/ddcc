@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
 import { formatBytes } from '../../../shared/overview'
-import type { ProjectAnalysis, ProjectRow } from '../../../shared/projects'
+import { parseRepoUrl, validateFolderName, type CloneJob, type ProjectAnalysis, type ProjectRow } from '../../../shared/projects'
 import { callBackend } from '../lib/backend'
 import Field from './Field'
 
@@ -19,6 +19,8 @@ export default function ProjectsPanel({ isAdmin }: { isAdmin: boolean }) {
   const [rows, setRows] = useState<ProjectRow[] | null>(null)
   const [denied, setDenied] = useState<string | null>(null)
   const [adding, setAdding] = useState(false)
+  const [importing, setImporting] = useState(false)
+  const [downloaded, setDownloaded] = useState<ProjectAnalysis | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
 
   const load = useCallback(async () => {
@@ -40,6 +42,9 @@ export default function ProjectsPanel({ isAdmin }: { isAdmin: boolean }) {
     <section className="w-full max-w-6xl space-y-4" data-testid="projects-panel">
       <div className="flex items-center gap-3">
         <h2 className="mr-auto text-xl font-semibold">Projects</h2>
+        <button className="btn-secondary text-xs" onClick={() => setImporting(true)} data-testid="import-github">
+          Import from GitHub
+        </button>
         <button className="btn-primary text-xs" onClick={() => setAdding(true)} data-testid="add-project">
           Add project folder
         </button>
@@ -57,14 +62,29 @@ export default function ProjectsPanel({ isAdmin }: { isAdmin: boolean }) {
       {rows && rows.length === 0 && <p className="text-sm text-slate-400">No projects yet. Use "Add project folder" to bring in an existing one.</p>}
       {rows?.map((p) => <ProjectCard key={p.id} p={p} />)}
 
-      {adding && (
+      {(adding || downloaded) && (
         <AddProjectDialog
           isAdmin={isAdmin}
-          onClose={() => setAdding(false)}
+          initial={downloaded ?? undefined}
+          onClose={() => {
+            setAdding(false)
+            if (downloaded) setNotice(`The download stays in ${downloaded.path}. You can add it later with "Add project folder".`)
+            setDownloaded(null)
+          }}
           onAdded={(msg) => {
             setAdding(false)
+            setDownloaded(null)
             setNotice(msg)
             void load()
+          }}
+        />
+      )}
+      {importing && (
+        <GitHubDialog
+          onClose={() => setImporting(false)}
+          onDownloaded={(a) => {
+            setImporting(false)
+            setDownloaded(a)
           }}
         />
       )}
@@ -83,6 +103,7 @@ function ProjectCard({ p }: { p: ProjectRow }) {
           {p.ownerName} · added {new Date(p.createdAt).toLocaleDateString()}
         </span>
       </div>
+      {p.source === 'GITHUB' && <span className="text-xs text-sky-300">Downloaded from a repository</span>}
       {p.description && <p className="mt-1 text-sm text-slate-300">{p.description}</p>}
       <div className="mt-2 flex flex-wrap gap-x-5 gap-y-1 text-xs text-slate-400">
         <span className="font-mono break-all">{p.rootPath}</span>
@@ -126,12 +147,13 @@ function ProjectCard({ p }: { p: ProjectRow }) {
   )
 }
 
-function AddProjectDialog(props: { isAdmin: boolean; onClose: () => void; onAdded: (message: string) => void }) {
-  const [path, setPath] = useState('')
-  const [analysis, setAnalysis] = useState<ProjectAnalysis | null>(null)
-  const [name, setName] = useState('')
-  const [description, setDescription] = useState('')
-  const [createDb, setCreateDb] = useState(false)
+function AddProjectDialog(props: { isAdmin: boolean; initial?: ProjectAnalysis; onClose: () => void; onAdded: (message: string) => void }) {
+  const init = props.initial
+  const [path, setPath] = useState(init?.path ?? '')
+  const [analysis, setAnalysis] = useState<ProjectAnalysis | null>(init ?? null)
+  const [name, setName] = useState(init?.suggestedName ?? '')
+  const [description, setDescription] = useState(init?.details.description ?? '')
+  const [createDb, setCreateDb] = useState(!!init && props.isAdmin && init.databasePlan.canCreate)
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState<'pick' | 'scan' | 'add' | null>(null)
 
@@ -178,9 +200,9 @@ function AddProjectDialog(props: { isAdmin: boolean; onClose: () => void; onAdde
   return (
     <div className="fixed inset-0 flex items-start justify-center overflow-y-auto bg-black/60 p-6" role="dialog" aria-modal="true">
       <div className="w-full max-w-3xl rounded-xl border border-slate-600 bg-slate-800 p-6" data-testid="add-project-dialog">
-        <h3 className="mb-1 text-lg font-semibold">Add an existing project folder</h3>
+        <h3 className="mb-1 text-lg font-semibold">{init ? 'Downloaded: check the details and add the project' : 'Add an existing project folder'}</h3>
         <p className="mb-4 text-xs text-slate-400">DDCC only reads the folder. Nothing is changed, installed or run.</p>
-        <div className="mb-3 flex gap-2">
+        <div className={`mb-3 flex gap-2 ${init ? 'hidden' : ''}`}>
           <input
             className="flex-1 rounded-md border border-slate-600 bg-slate-900 px-3 py-2 font-mono text-sm"
             placeholder="D:\Projects\my-shop"
@@ -299,6 +321,140 @@ function AddProjectDialog(props: { isAdmin: boolean; onClose: () => void; onAdde
           </button>
           <button className="btn-primary" onClick={() => void add()} disabled={!a || busy !== null} data-testid="project-add-confirm">
             {busy === 'add' ? 'Adding…' : 'Add project'}
+          </button>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+function GitHubDialog(props: { onClose: () => void; onDownloaded: (a: ProjectAnalysis) => void }) {
+  const [url, setUrl] = useState('')
+  const [branch, setBranch] = useState('')
+  const [parent, setParent] = useState('')
+  const [folderName, setFolderName] = useState('')
+  const [nameTouched, setNameTouched] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const [job, setJob] = useState<CloneJob | null>(null)
+  const [busy, setBusy] = useState(false)
+
+  const ref = url.trim() ? parseRepoUrl(url) : null
+  const refOk = ref && !('error' in ref) ? ref : null
+  // Folder name follows the repository name until the user types their own.
+  useEffect(() => {
+    if (refOk && !nameTouched) setFolderName(refOk.repo)
+  }, [refOk?.repo, nameTouched]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Follow the download.
+  useEffect(() => {
+    if (!job || job.state !== 'running') return
+    const t = setInterval(() => {
+      void callBackend('projects:cloneJobs').then((r) => {
+        const j = r.ok ? r.data.find((x) => x.id === job.id) : undefined
+        if (!j) return
+        setJob(j)
+        if (j.state === 'done' && j.analysis) props.onDownloaded(j.analysis)
+      })
+    }, 700)
+    return () => clearInterval(t)
+  }, [job, props])
+
+  const pickParent = async (): Promise<void> => {
+    const r = await callBackend('projects:pickFolder')
+    if (r.ok && r.data) setParent(r.data)
+  }
+
+  const start = async (): Promise<void> => {
+    setError(null)
+    setBusy(true)
+    const r = await callBackend('projects:clone', { url, branch, parentFolder: parent, folderName })
+    setBusy(false)
+    if (!r.ok) return setError(r.error)
+    if (!r.data.ok) return setError(r.data.error)
+    setJob(r.data.job)
+  }
+
+  const folderError = folderName ? validateFolderName(folderName) : null
+  const dest = parent && folderName ? `${parent.replace(/[\\/]+$/, '')}\\${folderName}` : null
+  const input = 'w-full rounded-md border border-slate-600 bg-slate-900 px-3 py-2 text-sm'
+  const running = job?.state === 'running'
+  return (
+    <div className="fixed inset-0 flex items-start justify-center overflow-y-auto bg-black/60 p-6" role="dialog" aria-modal="true">
+      <div className="w-full max-w-2xl rounded-xl border border-slate-600 bg-slate-800 p-6" data-testid="github-dialog">
+        <h3 className="mb-1 text-lg font-semibold">Import from GitHub</h3>
+        <p className="mb-4 text-xs text-slate-400">
+          DDCC downloads the repository into a new folder with Git, then reads it and fills in the details. Nothing from the repository is run, and existing
+          folders are never overwritten. Public repositories work now; private ones need the GitHub connection (Phase 9). GitLab and Bitbucket addresses work too.
+        </p>
+        <label className="mb-1 block text-sm text-slate-300">Repository address</label>
+        <input className={`${input} mb-1 font-mono`} placeholder="https://github.com/owner/repository" value={url} onChange={(e) => setUrl(e.target.value)} disabled={running} data-testid="github-url" />
+        <p className="mb-3 min-h-4 text-xs text-slate-400">{ref && 'error' in ref ? <span className="text-amber-300">! {ref.error}</span> : refOk ? `${refOk.owner}/${refOk.repo} on ${refOk.host}` : ''}</p>
+        <div className="grid gap-x-3 md:grid-cols-2">
+          <div className="mb-3">
+            <label className="mb-1 block text-sm text-slate-300">Branch (optional)</label>
+            <input className={input} placeholder={refOk?.branch ?? 'default branch'} value={branch} onChange={(e) => setBranch(e.target.value)} disabled={running} />
+          </div>
+          <div className="mb-3">
+            <label className="mb-1 block text-sm text-slate-300">New folder name</label>
+            <input
+              className={input}
+              value={folderName}
+              onChange={(e) => {
+                setNameTouched(true)
+                setFolderName(e.target.value)
+              }}
+              disabled={running}
+              data-testid="github-folder-name"
+            />
+            {folderError && <p className="mt-1 text-xs text-red-400">{folderError}</p>}
+          </div>
+        </div>
+        <label className="mb-1 block text-sm text-slate-300">Put it in</label>
+        <div className="mb-3 flex gap-2">
+          <input className={`${input} font-mono`} placeholder="D:\Projects" value={parent} onChange={(e) => setParent(e.target.value)} disabled={running} data-testid="github-parent" />
+          <button className="btn-secondary text-xs whitespace-nowrap" onClick={() => void pickParent()} disabled={running}>
+            Choose folder…
+          </button>
+        </div>
+        {refOk && dest && !folderError && !job && (
+          <p className="mb-3 rounded-md border border-slate-600 bg-slate-900/60 p-2 text-xs text-slate-300" data-testid="github-preview">
+            DDCC will download <span className="font-mono">{refOk.owner}/{refOk.repo}</span> ({branch || refOk.branch || 'default branch'}) into a new folder{' '}
+            <span className="font-mono break-all">{dest}</span>.
+          </p>
+        )}
+        {job && (
+          <div className="mb-3" data-testid="github-progress">
+            <div className="mb-1 flex justify-between text-xs text-slate-300">
+              <span>{job.state === 'failed' ? '✕ Not downloaded' : job.state === 'done' ? '✓ Downloaded' : `${job.stage}…`}</span>
+              {job.percent !== null && <span>{job.percent}%</span>}
+            </div>
+            <div className="h-2 overflow-hidden rounded bg-slate-700">
+              <div className={`h-full ${job.state === 'failed' ? 'bg-red-500' : 'bg-sky-500'}`} style={{ width: `${job.state === 'failed' ? 100 : (job.percent ?? 5)}%` }} />
+            </div>
+            <p className={`mt-1 text-xs ${job.state === 'failed' ? 'text-red-400' : 'text-slate-400'}`} data-testid="github-message">
+              {job.message}
+            </p>
+          </div>
+        )}
+        {error && (
+          <p className="mb-3 text-sm text-red-400" role="alert" data-testid="github-error">
+            {error}
+          </p>
+        )}
+        <div className="flex justify-end gap-3">
+          <button className="btn-secondary" onClick={props.onClose} disabled={busy}>
+            {running ? 'Hide (keeps downloading)' : 'Cancel'}
+          </button>
+          <button
+            className="btn-primary"
+            onClick={() => {
+              setJob(null)
+              void start()
+            }}
+            disabled={busy || running || !refOk || !parent.trim() || !folderName || !!folderError}
+            data-testid="github-start"
+          >
+            {busy ? 'Starting…' : job?.state === 'failed' ? 'Try again' : 'Download'}
           </button>
         </div>
       </div>

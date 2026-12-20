@@ -133,7 +133,109 @@ export interface ProjectRow {
   databases: number
   details: ProjectDetails | null
   dataFiles: string[]
+  /** GITHUB when DDCC downloaded it from a repository, else LOCAL. */
+  source: 'LOCAL' | 'GITHUB'
 }
+
+// ── Import from GitHub (and GitLab / Bitbucket) ─────────────────────────────
+
+export const GIT_HOSTS = ['github.com', 'gitlab.com', 'bitbucket.org'] as const
+
+export interface RepoRef {
+  host: (typeof GIT_HOSTS)[number]
+  owner: string
+  repo: string
+  /** Canonical https address DDCC clones, e.g. https://github.com/owner/repo.git */
+  url: string
+  /** Branch taken from a ".../tree/<branch>" address, if any. */
+  branch: string | null
+}
+
+/**
+ * Accepts "github.com/owner/repo", "https://github.com/owner/repo(.git)", ".../tree/branch".
+ * Refuses other protocols (ssh, file, ext:: …), other hosts, and addresses with a user name or token.
+ */
+export function parseRepoUrl(raw: string): RepoRef | { error: string } {
+  const input = raw.trim()
+  if (!input) return { error: 'Paste the repository address.' }
+  if (input.length > 300) return { error: 'The address is too long.' }
+  if (/^[a-z][a-z0-9+.-]*::/i.test(input) || /^(ssh|git|file|ftp|http):/i.test(input) || /^[\w.-]+@[\w.-]+:/.test(input)) {
+    return { error: 'Use the https address of the repository (for example https://github.com/owner/repo).' }
+  }
+  const withScheme = /^https:\/\//i.test(input) ? input : `https://${input}`
+  let u: URL
+  try {
+    u = new URL(withScheme)
+  } catch {
+    return { error: 'That is not a valid address.' }
+  }
+  if (u.username || u.password) return { error: 'Remove the user name or token from the address. Never paste passwords or tokens here.' }
+  const host = u.hostname.toLowerCase().replace(/^www\./, '')
+  if (!(GIT_HOSTS as readonly string[]).includes(host)) return { error: 'Only GitHub, GitLab and Bitbucket addresses are supported.' }
+  if (u.port || u.search || u.hash) return { error: 'Use the plain repository address, without extra parts.' }
+  const parts = u.pathname.split('/').filter(Boolean)
+  const owner = parts[0] ?? ''
+  const repo = (parts[1] ?? '').replace(/\.git$/i, '')
+  if (!/^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,98}[A-Za-z0-9_])?$/.test(owner) || !/^[A-Za-z0-9._-]{1,100}$/.test(repo) || repo === '.' || repo === '..') {
+    return { error: 'The address must look like https://github.com/owner/repository.' }
+  }
+  let branch: string | null = null
+  if (parts.length > 2) {
+    if (parts[2] === 'tree' && parts.length > 3) branch = decodeURIComponent(parts.slice(3).join('/'))
+    else return { error: 'Use the address of the repository itself (https://github.com/owner/repository).' }
+  }
+  if (branch !== null && validateBranch(branch)) return { error: validateBranch(branch)! }
+  return { host: host as RepoRef['host'], owner, repo, url: `https://${host}/${owner}/${repo}.git`, branch }
+}
+
+/** Branch names: letters, digits, . _ - /; no "..", no leading "-", no trailing "/" or ".lock". */
+export function validateBranch(branch: string): string | null {
+  if (!/^[A-Za-z0-9._/-]{1,100}$/.test(branch) || branch.startsWith('-') || branch.startsWith('/') || branch.endsWith('/') || branch.includes('..') || branch.includes('//') || branch.endsWith('.lock')) {
+    return 'That branch name is not valid.'
+  }
+  return null
+}
+
+const WINDOWS_RESERVED = /^(con|prn|aux|nul|com\d|lpt\d)(\..*)?$/i
+
+/** Name of the new folder the repository is downloaded into. */
+export function validateFolderName(name: string): string | null {
+  if (!/^[A-Za-z0-9._ -]{1,80}$/.test(name) || name === '.' || name === '..' || /[. ]$/.test(name) || name.startsWith(' ') || WINDOWS_RESERVED.test(name)) {
+    return 'Folder name: letters, digits, spaces, dot, dash and underscore only (up to 80).'
+  }
+  return null
+}
+
+export interface CloneRequest {
+  url: string
+  /** Empty for the repository's default branch. */
+  branch?: string
+  /** Existing folder the new project folder is created in. */
+  parentFolder: string
+  folderName: string
+}
+
+export type CloneState = 'running' | 'done' | 'failed'
+
+export interface CloneJob {
+  id: string
+  url: string
+  branch: string | null
+  /** Full path of the new folder. */
+  path: string
+  state: CloneState
+  /** 0–100 while known, else null. */
+  percent: number | null
+  /** Plain words: "Downloading", "Unpacking", "Checking out files", "Reading the project"… */
+  stage: string
+  message: string
+  startedAt: string
+  finishedAt: string | null
+  /** The automatic analysis once the download has finished. */
+  analysis: ProjectAnalysis | null
+}
+
+export type StartCloneResult = { ok: true; job: CloneJob } | { ok: false; error: string }
 
 export const PROJECT_NAME_MIN = 2
 export const PROJECT_NAME_MAX = 80

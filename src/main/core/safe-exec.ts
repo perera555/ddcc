@@ -128,6 +128,84 @@ export function runAllowed(id: AllowedCommand): Promise<ExecResult> {
   })
 }
 
+export interface CloneOptions {
+  /** Canonical https address from parseRepoUrl (checked again here). */
+  url: string
+  branch: string | null
+  /** New folder; must not exist yet. */
+  dest: string
+}
+
+export interface CloneResult {
+  ok: boolean
+  /** Last part of git's output, for explanations. */
+  outputTail: string
+  error: string | null
+}
+
+const CLONE_TIMEOUT_MS = 20 * 60 * 1000
+let extraGitConfig: string[] = []
+/** Test-only: extra "-c key=value" settings (e.g. to serve a GitHub address from a local folder). */
+export function setGitTestConfig(config: string[]): void {
+  if (process.env['DDCC_SMOKE_TEST'] !== '1') throw new Error('Only available in the smoke test.')
+  extraGitConfig = config
+}
+
+/**
+ * git clone with fixed, safe options:
+ *  - https only (every other transport, including ext:: and file, is blocked, also for submodules);
+ *  - submodules not fetched; no prompts for passwords (stored Windows Git sign-ins may be used silently);
+ *  - "--" before the address and folder so neither can be read as an option; no shell.
+ * Cloning never runs code from the repository (hooks are not cloned).
+ */
+export function runGitClone(opts: CloneOptions, onProgress: (line: string) => void): Promise<CloneResult> {
+  if (!/^https:\/\/(github\.com|gitlab\.com|bitbucket\.org)\/[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+\.git$/.test(opts.url)) {
+    return Promise.resolve({ ok: false, outputTail: '', error: 'Address not allowed.' })
+  }
+  if (opts.branch !== null && (!/^[A-Za-z0-9._/-]{1,100}$/.test(opts.branch) || opts.branch.startsWith('-'))) {
+    return Promise.resolve({ ok: false, outputTail: '', error: 'Branch not allowed.' })
+  }
+  if (existsSync(opts.dest)) return Promise.resolve({ ok: false, outputTail: '', error: 'The folder already exists.' })
+  const git = findOnPath('git')
+  if (!git) return Promise.resolve({ ok: false, outputTail: '', error: 'Git is not installed. See the System tab.' })
+
+  const config = ['protocol.allow=never', 'protocol.https.allow=always', 'core.longpaths=true', 'credential.interactive=never', ...extraGitConfig]
+  const args = [
+    ...config.flatMap((c) => ['-c', c]),
+    'clone',
+    '--progress',
+    '--no-recurse-submodules',
+    ...(opts.branch ? ['--branch', opts.branch, '--single-branch'] : []),
+    '--',
+    opts.url,
+    opts.dest
+  ]
+  return new Promise((resolve) => {
+    let tail = ''
+    const child = spawn(git, args, {
+      windowsHide: true,
+      shell: false,
+      env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never', GIT_ASKPASS: '', SSH_ASKPASS: '' }
+    })
+    const timer = setTimeout(() => child.kill(), CLONE_TIMEOUT_MS)
+    const onData = (chunk: Buffer): void => {
+      const text = chunk.toString('utf8')
+      tail = (tail + text).slice(-4000)
+      for (const line of text.split(/\r|\n/)) if (line.trim()) onProgress(line.trim())
+    }
+    child.stdout.on('data', onData)
+    child.stderr.on('data', onData)
+    child.on('error', (e) => {
+      clearTimeout(timer)
+      resolve({ ok: false, outputTail: tail, error: `Could not start Git: ${e.message}` })
+    })
+    child.on('close', (code, signal) => {
+      clearTimeout(timer)
+      resolve({ ok: code === 0, outputTail: tail, error: code === 0 ? null : signal ? 'Stopped after 20 minutes.' : `Git finished with code ${code}.` })
+    })
+  })
+}
+
 export interface InstallResult {
   ok: boolean
   exitCode: number | null
