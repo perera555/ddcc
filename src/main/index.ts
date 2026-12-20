@@ -2379,7 +2379,7 @@ async function smokeTestParts(win: BrowserWindow): Promise<string[]> {
 
   // Refused: too few, repeated, nested, unknown, missing folder, short name.
   const bad: Array<[unknown, RegExp, string]> = [
-    [{ name: 'Shop', parts: [{ role: 'ADMIN', path: P('shop-admin') }] }, /at least two/, 'one part'],
+    [{ name: 'Shop', parts: [] }, /at least one/, 'no part'],
     [{ name: 'Shop', parts: [{ role: 'ADMIN', path: P('shop-admin') }, { role: 'ADMIN', path: P('shop-user') }] }, /twice/, 'same role twice'],
     [{ name: 'Shop', parts: [{ role: 'ADMIN', path: P('shop-admin') }, { role: 'BACKEND', path: P('shop-admin') }] }, /separate folders/, 'same folder twice'],
     [{ name: 'Shop', parts: [{ role: 'ADMIN', path: P('shop-admin') }, { role: 'BACKEND', path: join(P('shop-admin'), 'sub') }] }, /separate folders/, 'nested folder'],
@@ -2456,8 +2456,21 @@ async function smokeTestParts(win: BrowserWindow): Promise<string[]> {
       return document.querySelectorAll('[data-testid$=-found]').length;`)
   }
   const dlg = await ui(`return { text: document.querySelector('[data-testid=parts-dialog]')?.textContent ?? '', name: document.querySelector('[data-testid=parts-details] input')?.value ?? '' }`)
-  expect(found === 2 && /Vite/.test(dlg.text) && /Express/.test(dlg.text) && /2 of 3 parts read/.test(dlg.text) && dlg.name === 'Shop', `parts dialog wrong: found=${found} name=${dlg.name} ${dlg.text.slice(0, 200)}`)
+  expect(found === 2 && /Vite/.test(dlg.text) && /Express/.test(dlg.text) && /2 of 3 parts ready/.test(dlg.text) && /Admin panel folder/.test(dlg.text) && /Backend folder/.test(dlg.text) && /User app folder/.test(dlg.text) && dlg.name === 'Shop', `parts dialog wrong: found=${found} name=${dlg.name} ${dlg.text.slice(0, 200)}`)
   await screenshot(win, 'project-parts')
+  await ui(`[...document.querySelectorAll('[data-testid=parts-dialog] button')].find(b => b.textContent === 'Cancel')?.click()`)
+  let gh: any = null
+  for (let i = 0; i < 60 && !gh?.repos; i++) {
+    await new Promise((r) => setTimeout(r, 250))
+    gh = await ui(`
+      if (!document.querySelector('[data-testid=parts-dialog]')) document.querySelector('[data-testid=import-parts-github]')?.click();
+      const d = document.querySelector('[data-testid=parts-dialog]');
+      if (!d) return null;
+      set('part-BACKEND-url', 'https://github.com/acme/shop-backend');
+      return { repos: d.querySelectorAll('[data-testid$=-url]').length, downloads: d.querySelectorAll('[data-testid$=-download]').length, folder: document.querySelector('[data-testid=part-BACKEND-folder]')?.value, text: d.textContent };`)
+  }
+  expect(gh?.repos === 3 && gh.downloads === 3 && gh.folder === 'shop-backend' && /Admin panel repository/.test(gh.text) && /User app repository/.test(gh.text), `GitHub parts dialog wrong: ${JSON.stringify(gh).slice(0, 300)}`)
+  await screenshot(win, 'project-parts-github')
   await ui(`[...document.querySelectorAll('[data-testid=parts-dialog] button')].find(b => b.textContent === 'Cancel')?.click()`)
   await screenshot(win, 'projects-list-parts')
 

@@ -43,22 +43,23 @@ export default function ProjectsPanel({ isAdmin }: { isAdmin: boolean }) {
     <section className="w-full max-w-6xl space-y-4" data-testid="projects-panel">
       <div className="flex items-center gap-3">
         <h2 className="mr-auto text-xl font-semibold">Projects</h2>
-        <button className="btn-secondary text-xs" onClick={() => setPartsMode('github')} data-testid="import-parts-github">
-          3 parts from GitHub
+        <button className="btn-secondary text-xs" onClick={() => setImporting(true)} data-testid="import-github" title="One repository that contains every part">
+          One repository
         </button>
-        <button className="btn-secondary text-xs" onClick={() => setPartsMode('folder')} data-testid="import-parts-folder">
-          3 parts from folders
+        <button className="btn-secondary text-xs" onClick={() => setAdding(true)} data-testid="add-project" title="One folder that contains every part">
+          One folder
         </button>
-        <button className="btn-secondary text-xs" onClick={() => setImporting(true)} data-testid="import-github">
+        <button className="btn-primary text-xs" onClick={() => setPartsMode('github')} data-testid="import-parts-github">
           Import from GitHub
         </button>
-        <button className="btn-primary text-xs" onClick={() => setAdding(true)} data-testid="add-project">
-          Add project folder
+        <button className="btn-primary text-xs" onClick={() => setPartsMode('folder')} data-testid="import-parts-folder">
+          Import from folders
         </button>
       </div>
       <p className="text-sm text-slate-400">
-        DDCC reads a project folder and fills in its details automatically. It never changes files in the folder, never opens .env files, and never runs
-        a project's scripts without your approval.
+        Import a project with its admin panel, backend and user app each from its own folder or GitHub repository ("One folder" / "One repository" when
+        every part is in the same place). DDCC fills in the details automatically, never changes files, never opens .env files, and never runs a
+        project's scripts without your approval.
       </p>
       {denied && <p className="text-sm text-red-400">{denied}</p>}
       {notice && (
@@ -66,7 +67,7 @@ export default function ProjectsPanel({ isAdmin }: { isAdmin: boolean }) {
           {notice}
         </p>
       )}
-      {rows && rows.length === 0 && <p className="text-sm text-slate-400">No projects yet. Use "Add project folder" to bring in an existing one.</p>}
+      {rows && rows.length === 0 && <p className="text-sm text-slate-400">No projects yet. Use "Import from folders" or "Import from GitHub" to bring in an existing one.</p>}
       {rows?.map((p) => <ProjectCard key={p.id} p={p} />)}
 
       {(adding || downloaded) && (
@@ -493,7 +494,6 @@ function GitHubDialog(props: { onClose: () => void; onDownloaded: (a: ProjectAna
 }
 
 interface PartState {
-  source: 'folder' | 'github'
   path: string
   url: string
   branch: string
@@ -504,14 +504,15 @@ interface PartState {
   busy: boolean
 }
 
-const emptyPart = (source: 'folder' | 'github'): PartState => ({ source, path: '', url: '', branch: '', folderName: '', analysis: null, job: null, error: null, busy: false })
+const emptyPart = (): PartState => ({ path: '', url: '', branch: '', folderName: '', analysis: null, job: null, error: null, busy: false })
 
 /**
- * A project whose admin panel, backend and user app are in separate folders or repositories. Each part
- * is read (or downloaded, one after another) on its own; then they are saved as one project.
+ * Import a project from separate parts: an Admin, a Backend and a User section, each with its own
+ * folder (folder import) or its own repository (GitHub import). Any part can be left empty.
  */
 function PartsDialog(props: { isAdmin: boolean; mode: 'folder' | 'github'; onClose: () => void; onAdded: (message: string) => void }) {
-  const [parts, setParts] = useState<Record<PartRole, PartState>>(() => ({ ADMIN: emptyPart(props.mode), BACKEND: emptyPart(props.mode), USER: emptyPart(props.mode) }))
+  const github = props.mode === 'github'
+  const [parts, setParts] = useState<Record<PartRole, PartState>>(() => ({ ADMIN: emptyPart(), BACKEND: emptyPart(), USER: emptyPart() }))
   const [parent, setParent] = useState('')
   const [name, setName] = useState('')
   const [nameTouched, setNameTouched] = useState(false)
@@ -519,7 +520,7 @@ function PartsDialog(props: { isAdmin: boolean; mode: 'folder' | 'github'; onClo
   const [createDb, setCreateDb] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [adding, setAdding] = useState(false)
-  const [downloading, setDownloading] = useState(false)
+  const [downloading, setDownloading] = useState<PartRole | null>(null)
 
   const patch = (role: PartRole, v: Partial<PartState>): void => setParts((all) => ({ ...all, [role]: { ...all[role], ...v } }))
   const ready = PART_ROLES.filter((r) => parts[r].analysis)
@@ -555,31 +556,29 @@ function PartsDialog(props: { isAdmin: boolean; mode: 'folder' | 'github'; onClo
     if (r.ok && r.data) setParent(r.data)
   }
 
-  // GitHub parts download one after another (DDCC allows one download at a time per user).
-  const downloadAll = async (): Promise<void> => {
+  // One repository per part; one download at a time (DDCC's rule per user).
+  const download = async (role: PartRole): Promise<void> => {
+    const p = parts[role]
     setError(null)
-    setDownloading(true)
-    for (const role of PART_ROLES) {
-      const p = parts[role]
-      if (p.source !== 'github' || !p.url.trim() || p.analysis) continue
-      patch(role, { error: null, job: null })
-      const r = await callBackend('projects:clone', { url: p.url, branch: p.branch, parentFolder: parent, folderName: p.folderName })
-      if (!r.ok || !r.data.ok) {
-        patch(role, { error: !r.ok ? r.error : !r.data.ok ? r.data.error : null })
-        continue
-      }
-      const jobId = r.data.job.id
-      let job: CloneJob | undefined = r.data.job
-      patch(role, { job })
-      while (job && job.state === 'running') {
-        await new Promise((res) => setTimeout(res, 700))
-        const j = await callBackend('projects:cloneJobs')
-        job = j.ok ? (j.data.find((x) => x.id === jobId) ?? job) : job
-        patch(role, { job })
-      }
-      if (job?.state === 'done' && job.analysis) patch(role, { analysis: job.analysis, path: job.path })
+    setDownloading(role)
+    patch(role, { error: null, job: null, analysis: null })
+    const r = await callBackend('projects:clone', { url: p.url, branch: p.branch, parentFolder: parent, folderName: p.folderName })
+    if (!r.ok || !r.data.ok) {
+      patch(role, { error: !r.ok ? r.error : !r.data.ok ? r.data.error : null })
+      setDownloading(null)
+      return
     }
-    setDownloading(false)
+    const jobId = r.data.job.id
+    let job: CloneJob | undefined = r.data.job
+    patch(role, { job })
+    while (job && job.state === 'running') {
+      await new Promise((res) => setTimeout(res, 700))
+      const j = await callBackend('projects:cloneJobs')
+      job = j.ok ? (j.data.find((x) => x.id === jobId) ?? job) : job
+      patch(role, { job })
+    }
+    if (job?.state === 'done' && job.analysis) patch(role, { analysis: job.analysis, path: job.path })
+    setDownloading(null)
   }
 
   const add = async (): Promise<void> => {
@@ -589,82 +588,107 @@ function PartsDialog(props: { isAdmin: boolean; mode: 'folder' | 'github'; onClo
     setAdding(false)
     if (!r.ok) return setError(r.error)
     if (!r.data.ok) return setError(r.data.error)
-    const msg = [`"${name}" added with ${r.data.apps} parts (${ready.map((x) => PART_LABELS[x].toLowerCase()).join(', ')}).`]
+    const msg = [`"${name}" added with ${r.data.apps} part${r.data.apps === 1 ? '' : 's'} (${ready.map((x) => PART_LABELS[x].toLowerCase()).join(', ')}).`]
     if (r.data.database) msg.push(`Database "${r.data.database}" created and linked (login stored encrypted).`)
     if (r.data.databaseNote) msg.push(r.data.databaseNote)
     props.onAdded(msg.join(' '))
   }
 
-  const input = 'w-full rounded-md border border-slate-600 bg-slate-900 px-3 py-1.5 text-sm'
-  const github = PART_ROLES.filter((r) => parts[r].source === 'github' && parts[r].url.trim() && !parts[r].analysis)
-  const githubErrors = github.some((r) => {
-    const ref = parseRepoUrl(parts[r].url)
-    return 'error' in ref || !!validateFolderName(parts[r].folderName)
-  })
+  const input = 'w-full rounded-md border border-slate-600 bg-slate-900 px-3 py-2 text-sm'
+  const busyAny = downloading !== null || PART_ROLES.some((r) => parts[r].busy)
   return (
     <div className="fixed inset-0 flex items-start justify-center overflow-y-auto bg-black/60 p-6" role="dialog" aria-modal="true">
-      <div className="w-full max-w-4xl rounded-xl border border-slate-600 bg-slate-800 p-6" data-testid="parts-dialog">
-        <h3 className="mb-1 text-lg font-semibold">Add a project in 3 parts</h3>
+      <div className="w-full max-w-3xl rounded-xl border border-slate-600 bg-slate-800 p-6" data-testid="parts-dialog">
+        <h3 className="mb-1 text-lg font-semibold">{github ? 'Import from GitHub: admin, backend and user repositories' : 'Import from folders: admin, backend and user folders'}</h3>
         <p className="mb-4 text-xs text-slate-400">
-          For projects whose admin panel, backend and user app are in separate folders or repositories. Fill in at least two parts. Each part can come from a
-          folder or a GitHub repository. DDCC only reads them: nothing is changed, installed or run. The backend starts first and owns the database.
+          {github
+            ? 'Paste each part\u2019s repository in its own section and download it. Each one goes into its own new folder; existing folders are never overwritten. Public repositories work now; private ones need the GitHub connection (Phase 9).'
+            : 'Choose each part\u2019s folder in its own section.'}{' '}
+          Leave a section empty if the project has no such part. DDCC only reads the parts: nothing is changed, installed or run. The backend starts first
+          and owns the database.
         </p>
 
-        <div className="grid gap-3 md:grid-cols-3">
-          {PART_ROLES.map((role) => {
+        {github && (
+          <div className="mb-4 flex items-center gap-2 text-sm">
+            <span className="whitespace-nowrap text-slate-300">Download into</span>
+            <input className={`${input} font-mono`} placeholder="D:\Projects" value={parent} onChange={(e) => setParent(e.target.value)} disabled={busyAny} data-testid="parts-parent" />
+            <button type="button" className="btn-secondary px-3 py-2 text-xs whitespace-nowrap" onClick={() => void pickParent()} disabled={busyAny}>
+              Choose folder…
+            </button>
+          </div>
+        )}
+
+        <div className="space-y-3">
+          {PART_ROLES.map((role, idx) => {
             const p = parts[role]
             const ref = p.url.trim() ? parseRepoUrl(p.url) : null
+            const refOk = ref && !('error' in ref) ? ref : null
+            const folderError = p.folderName ? validateFolderName(p.folderName) : null
             const app = p.analysis?.apps.find((x) => x.relPath === '') ?? p.analysis?.apps[0]
+            const what = github ? 'repository' : 'folder'
             return (
-              <div key={role} className={`rounded-xl border p-3 text-sm ${p.analysis ? 'border-emerald-500/40 bg-emerald-500/5' : 'border-slate-700 bg-slate-900/40'}`} data-testid={`part-${role}`}>
-                <div className="mb-2 flex items-center gap-2">
-                  <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-sky-600/30 font-bold text-sky-200">{PART_LABELS[role].slice(0, 1)}</div>
-                  <b className="mr-auto">{PART_LABELS[role]}</b>
-                  <div className="flex overflow-hidden rounded-md border border-slate-600 text-xs">
-                    {(['folder', 'github'] as const).map((src) => (
-                      <button
-                        key={src}
-                        type="button"
-                        className={`px-2 py-0.5 ${p.source === src ? 'bg-slate-600 text-white' : 'text-slate-400'}`}
-                        onClick={() => patch(role, { ...emptyPart(src) })}
-                        disabled={p.busy || downloading}
-                        data-testid={`part-${role}-${src}`}
-                      >
-                        {src === 'folder' ? 'Folder' : 'GitHub'}
-                      </button>
-                    ))}
+              <section
+                key={role}
+                className={`rounded-xl border p-4 ${p.analysis ? 'border-emerald-500/40 bg-emerald-500/5' : 'border-slate-700 bg-slate-900/40'}`}
+                data-testid={`part-${role}`}
+              >
+                <div className="mb-3 flex items-center gap-3">
+                  <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-sky-600/30 font-bold text-sky-200">{idx + 1}</div>
+                  <div className="mr-auto">
+                    <b>
+                      {PART_LABELS[role]} {what}
+                    </b>
+                    <div className="text-xs text-slate-400">{role === 'ADMIN' ? 'The administration panel' : role === 'BACKEND' ? 'The server / API and database' : 'The app or website your users see'}</div>
                   </div>
+                  <span className={`rounded-full border px-2 py-0.5 text-xs ${p.analysis ? 'border-emerald-500/40 text-emerald-300' : 'border-slate-600 text-slate-400'}`}>
+                    {p.analysis ? '✓ Ready' : 'Not added'}
+                  </span>
                 </div>
-                {p.source === 'folder' ? (
-                  <div className="space-y-2">
-                    <input className={`${input} font-mono text-xs`} placeholder={`D:\\Projects\\shop-${role.toLowerCase()}`} value={p.path} onChange={(e) => patch(role, { path: e.target.value, analysis: null })} data-testid={`part-${role}-path`} />
-                    <div className="flex gap-2">
-                      <button type="button" className="btn-secondary px-2 py-1 text-xs" onClick={() => void pick(role)} disabled={p.busy}>
-                        Choose…
-                      </button>
-                      <button type="button" className="btn-secondary px-2 py-1 text-xs" onClick={() => void read(role, p.path)} disabled={p.busy || !p.path.trim()} data-testid={`part-${role}-read`}>
-                        {p.busy ? 'Reading…' : 'Read'}
-                      </button>
-                    </div>
+
+                {!github ? (
+                  <div className="flex gap-2">
+                    <input
+                      className={`${input} font-mono`}
+                      placeholder={`D:\\Projects\\shop-${role.toLowerCase()}`}
+                      value={p.path}
+                      onChange={(e) => patch(role, { path: e.target.value, analysis: null })}
+                      data-testid={`part-${role}-path`}
+                    />
+                    <button type="button" className="btn-secondary px-3 text-xs whitespace-nowrap" onClick={() => void pick(role)} disabled={p.busy}>
+                      Choose folder…
+                    </button>
+                    <button type="button" className="btn-secondary px-3 text-xs" onClick={() => void read(role, p.path)} disabled={p.busy || !p.path.trim()} data-testid={`part-${role}-read`}>
+                      {p.busy ? 'Reading…' : 'Read'}
+                    </button>
                   </div>
                 ) : (
                   <div className="space-y-2">
                     <input
-                      className={`${input} font-mono text-xs`}
-                      placeholder="https://github.com/owner/repo"
+                      className={`${input} font-mono`}
+                      placeholder={`https://github.com/owner/shop-${role.toLowerCase()}`}
                       value={p.url}
-                      disabled={downloading}
+                      disabled={busyAny}
                       onChange={(e) => {
                         const r = parseRepoUrl(e.target.value)
-                        patch(role, { url: e.target.value, analysis: null, folderName: 'error' in r ? p.folderName : r.repo })
+                        patch(role, { url: e.target.value, analysis: null, job: null, folderName: 'error' in r ? p.folderName : r.repo })
                       }}
                       data-testid={`part-${role}-url`}
                     />
                     {ref && 'error' in ref && <p className="text-xs text-amber-300">! {ref.error}</p>}
                     <div className="flex gap-2">
-                      <input className={`${input} text-xs`} placeholder="branch (optional)" value={p.branch} disabled={downloading} onChange={(e) => patch(role, { branch: e.target.value })} />
-                      <input className={`${input} text-xs`} placeholder="folder name" value={p.folderName} disabled={downloading} onChange={(e) => patch(role, { folderName: e.target.value })} data-testid={`part-${role}-folder`} />
+                      <input className={input} placeholder={refOk?.branch ?? 'branch (optional)'} value={p.branch} disabled={busyAny} onChange={(e) => patch(role, { branch: e.target.value })} />
+                      <input className={input} placeholder="new folder name" value={p.folderName} disabled={busyAny} onChange={(e) => patch(role, { folderName: e.target.value })} data-testid={`part-${role}-folder`} />
+                      <button
+                        type="button"
+                        className="btn-primary px-3 text-xs whitespace-nowrap"
+                        onClick={() => void download(role)}
+                        disabled={busyAny || !refOk || !parent.trim() || !p.folderName || !!folderError || !!p.analysis}
+                        data-testid={`part-${role}-download`}
+                      >
+                        {downloading === role ? 'Downloading…' : 'Download'}
+                      </button>
                     </div>
+                    {folderError && <p className="text-xs text-red-400">{folderError}</p>}
                     {p.job && (
                       <div>
                         <div className="h-1.5 overflow-hidden rounded bg-slate-700">
@@ -675,39 +699,29 @@ function PartsDialog(props: { isAdmin: boolean; mode: 'folder' | 'github'; onClo
                     )}
                   </div>
                 )}
-                {p.error && <p className="mt-2 text-xs text-red-400" role="alert">{p.error}</p>}
+                {p.error && (
+                  <p className="mt-2 text-xs text-red-400" role="alert">
+                    {p.error}
+                  </p>
+                )}
                 {p.analysis && app && (
-                  <div className="mt-2 text-xs" data-testid={`part-${role}-found`}>
-                    <div className="text-emerald-300">✓ {app.framework}</div>
-                    <div className="text-slate-400">
+                  <div className="mt-3 flex flex-wrap gap-x-4 gap-y-1 text-xs" data-testid={`part-${role}-found`}>
+                    <span className="text-emerald-300">✓ {app.framework}</span>
+                    <span className="text-slate-400">
                       {app.language}
                       {app.packageManager ? `, ${app.packageManager}` : ''}
                       {app.port ? `, port ${app.port}` : ''}
-                      {app.startScript ? ` · start "${app.startScript}"` : ''}
-                    </div>
-                    {app.databases.length > 0 && <div className="text-slate-400">Database: {app.databases.join(', ')}</div>}
-                    {p.analysis.git?.remote && <div className="break-all font-mono text-slate-500">{p.analysis.git.remote}</div>}
-                    {p.analysis.apps.length > 1 && <div className="text-amber-300">! {p.analysis.apps.length} apps in this folder; the main one is used.</div>}
+                    </span>
+                    {app.startScript && <span className="text-slate-400">start with "{app.startScript}"</span>}
+                    {app.databases.length > 0 && <span className="text-slate-400">Database: {app.databases.join(', ')}</span>}
+                    {p.analysis.git?.remote && <span className="font-mono break-all text-slate-500">{p.analysis.git.remote}</span>}
+                    {p.analysis.apps.length > 1 && <span className="text-amber-300">! {p.analysis.apps.length} apps in this {what}; the main one is used.</span>}
                   </div>
                 )}
-              </div>
+              </section>
             )
           })}
         </div>
-
-        {PART_ROLES.some((r) => parts[r].source === 'github') && (
-          <div className="mt-3 flex flex-wrap items-center gap-2 rounded-lg border border-slate-700 p-3 text-sm">
-            <span className="text-slate-300">Download GitHub parts into</span>
-            <input className={`${input} flex-1 font-mono`} placeholder="D:\Projects" value={parent} onChange={(e) => setParent(e.target.value)} disabled={downloading} data-testid="parts-parent" />
-            <button type="button" className="btn-secondary px-2 py-1 text-xs" onClick={() => void pickParent()} disabled={downloading}>
-              Choose…
-            </button>
-            <button type="button" className="btn-primary px-3 py-1 text-xs" onClick={() => void downloadAll()} disabled={downloading || !github.length || !parent.trim() || githubErrors} data-testid="parts-download">
-              {downloading ? 'Downloading…' : `Download ${github.length || ''} part${github.length === 1 ? '' : 's'}`}
-            </button>
-            <p className="w-full text-xs text-slate-400">Each repository goes into its own new folder; existing folders are never overwritten. Public repositories work now; private ones need the GitHub connection (Phase 9).</p>
-          </div>
-        )}
 
         {ready.length >= 1 && (
           <div className="mt-4 space-y-3" data-testid="parts-details">
@@ -747,11 +761,13 @@ function PartsDialog(props: { isAdmin: boolean; mode: 'folder' | 'github'; onClo
           </p>
         )}
         <div className="mt-4 flex items-center justify-end gap-3">
-          <span className="mr-auto text-xs text-slate-400">{ready.length} of 3 parts read{ready.length < 2 && ' · at least 2 needed'}</span>
-          <button className="btn-secondary" onClick={props.onClose} disabled={adding || downloading}>
+          <span className="mr-auto text-xs text-slate-400">
+            {ready.length} of 3 parts ready{ready.length === 0 && ' · add at least one'}
+          </span>
+          <button className="btn-secondary" onClick={props.onClose} disabled={adding || downloading !== null}>
             Cancel
           </button>
-          <button className="btn-primary" onClick={() => void add()} disabled={ready.length < 2 || adding || downloading || name.trim().length < 2} data-testid="parts-add">
+          <button className="btn-primary" onClick={() => void add()} disabled={ready.length < 1 || adding || busyAny || name.trim().length < 2} data-testid="parts-add">
             {adding ? 'Adding…' : 'Add project'}
           </button>
         </div>

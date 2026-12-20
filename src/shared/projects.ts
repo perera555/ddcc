@@ -101,7 +101,7 @@ export const PART_LABELS: Record<PartRole, string> = { ADMIN: 'Admin panel', BAC
 export interface AddPartsInput {
   name: string
   description?: string
-  /** Two or three parts, each in its own folder (a folder DDCC downloaded counts as from GitHub). */
+  /** One to three parts, each in its own folder (a folder DDCC downloaded counts as from GitHub). */
   parts: Array<{ role: PartRole; path: string }>
   /** Create a database for the backend (administrators; only when its plan allows it). */
   createDatabase?: boolean

@@ -178,7 +178,7 @@ const sameOrInside = (a: string, b: string): boolean => {
 
 /**
  * Saves a project whose admin panel, backend and user app live in separate folders or repositories
- * (two or three of them). Each folder is read again here, nothing in it is changed or run, and no
+ * (one, two or three of them). Each folder is read again here, nothing in it is changed or run, and no
  * script is approved. The backend starts first, owns the database migrations, and the other parts
  * are recorded as needing it.
  */
@@ -187,7 +187,7 @@ export async function addProjectFromParts(actor: Actor, raw: AddPartsInput | und
   const name = String(raw?.name ?? '').trim()
   if (name.length < PROJECT_NAME_MIN || name.length > PROJECT_NAME_MAX) return { ok: false, error: `Project name must be ${PROJECT_NAME_MIN}–${PROJECT_NAME_MAX} characters.` }
   const list = Array.isArray(raw?.parts) ? raw!.parts : []
-  if (list.length < 2 || list.length > 3) return { ok: false, error: 'Choose at least two of the three parts (admin panel, backend, user app).' }
+  if (list.length < 1 || list.length > 3) return { ok: false, error: 'Add at least one part (admin panel, backend or user app).' }
   const parts: Array<{ role: PartRole; path: string }> = []
   for (const p of list) {
     const role = String(p?.role ?? '') as PartRole
