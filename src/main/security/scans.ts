@@ -6,7 +6,12 @@ import { SCAN_KINDS } from '../../shared/security'
 import type { FindingRow, ProjectScanRow, ScanKind, ScanRunResult, ScanSummary, SeverityKey } from '../../shared/security'
 import type { Actor } from '../auth/auth-service'
 import { getPrisma } from '../database/client'
+import { gunzipSync, gzipSync } from 'node:zlib'
+import { isAbsolute } from 'node:path'
+import type { ActionResult } from '../../shared/ipc'
 import { alertAfterProjectScan } from './alerts'
+import { checkBackups, type Seen } from './backup-check'
+import { analyseIntegrity, buildManifest, diffManifest, type Manifest, type ManifestResult } from './integrity-scan'
 import { readyTool, runClamscan, runGitleaks, runTrivyConfig } from './tools'
 import { checkWithOsv, collectPackages } from './package-scan'
 import { gitIgnores, scanFolder, trackedByGit, type SecretHit } from './secret-scan'
@@ -178,6 +183,106 @@ export async function scanProjectWithTool(actor: Actor | null, kind: 'config' | 
   }
 }
 
+// ── File integrity ──
+
+async function saveBaseline(actor: Actor | null, projectId: string, m: ManifestResult): Promise<Date> {
+  const manifest = new Uint8Array(gzipSync(Buffer.from(JSON.stringify(m.manifest))))
+  const data = { manifest, files: m.files, bytes: BigInt(m.bytes), createdById: actor?.id ?? null, createdAt: new Date() }
+  const b = await getPrisma().fileBaseline.upsert({ where: { projectId }, create: { projectId, ...data }, update: data })
+  return b.createdAt
+}
+
+/**
+ * File integrity check. The first check records the current files as the known-good baseline; later checks
+ * report what was added, removed or changed since. Read-only (.env files are never opened).
+ */
+export async function scanProjectIntegrity(actor: Actor | null, req: { projectId?: unknown } | undefined): Promise<ScanRunResult> {
+  const p = await projectFolder(req)
+  if ('error' in p) return { ok: false, error: p.error }
+  const key = `integrity|${p.project.id}`
+  if (running.has(key)) return { ok: false, error: 'The files of this project are already being checked.' }
+  running.add(key)
+  try {
+    const started = new Date()
+    const now = await buildManifest(p.root)
+    const prisma = getPrisma()
+    const base = await prisma.fileBaseline.findUnique({ where: { projectId: p.project.id } })
+    const extra = { filesChecked: now.files, truncated: now.truncated }
+    if (!base) {
+      const at = await saveBaseline(actor, p.project.id, now)
+      return await saveScan(actor, p.project, 'integrity', started, [], {
+        ...extra,
+        integrity: { baselineAt: at.toISOString(), created: true, added: 0, removed: 0, modified: 0, largeFiles: now.largeFiles, envSkipped: now.envSkipped },
+        notes: [`Baseline recorded: ${now.files} files. Later checks report what changes.`]
+      }, 'security.integrityCheck', { files: now.files, baseline: 'created' })
+    }
+    const baseManifest = JSON.parse(gunzipSync(Buffer.from(base.manifest)).toString('utf8')) as Manifest
+    const diff = diffManifest(baseManifest, now.manifest)
+    const hits = await analyseIntegrity(p.root, diff, now.manifest)
+    const r = await saveScan(actor, p.project, 'integrity', started, hits, {
+      ...extra,
+      integrity: { baselineAt: base.createdAt.toISOString(), created: false, added: diff.added.length, removed: diff.removed.length, modified: diff.modified.length, largeFiles: now.largeFiles, envSkipped: now.envSkipped }
+    }, 'security.integrityCheck', { files: now.files, added: diff.added.length, removed: diff.removed.length, modified: diff.modified.length })
+    if (r.ok) await alertAfterProjectScan(p.project, 'integrity', r.scanId, r.findings).catch(() => 0)
+    return r
+  } finally {
+    running.delete(key)
+  }
+}
+
+/** "Accept current files": the administrator approves the current state as the new baseline. */
+export async function acceptIntegrityBaseline(actor: Actor, req: { projectId?: unknown } | undefined): Promise<ActionResult> {
+  const p = await projectFolder(req)
+  if ('error' in p) return { ok: false, error: p.error }
+  const now = await buildManifest(p.root)
+  await saveBaseline(actor, p.project.id, now)
+  await getPrisma().auditLog.create({ data: { actorId: actor.id, action: 'security.integrityAccepted', targetType: 'Project', targetId: p.project.id, details: { project: p.project.name, files: now.files } } })
+  return { ok: true }
+}
+
+// ── Backups ──
+
+export async function setBackupLocation(actor: Actor, req: { projectId?: unknown; folder?: unknown; maxAgeHours?: unknown } | undefined): Promise<ActionResult> {
+  const prisma = getPrisma()
+  const project = await prisma.project.findUnique({ where: { id: String(req?.projectId ?? '') } })
+  if (!project) return { ok: false, error: 'Project not found.' }
+  if (req?.folder === null || req?.folder === '') {
+    await prisma.backupLocation.deleteMany({ where: { projectId: project.id } })
+    await prisma.auditLog.create({ data: { actorId: actor.id, action: 'security.backupLocation', targetType: 'Project', targetId: project.id, details: { folder: null } } })
+    return { ok: true }
+  }
+  const folder = String(req?.folder ?? '').trim()
+  const hours = Number(req?.maxAgeHours ?? 24)
+  if (!isAbsolute(folder) || folder.length > 400) return { ok: false, error: 'Choose a folder (full path).' }
+  if (!existsSync(folder)) return { ok: false, error: 'That folder does not exist (or the drive is not connected).' }
+  if (![6, 12, 24, 48, 168, 720].includes(hours)) return { ok: false, error: 'Choose one of the listed backup intervals.' }
+  await prisma.backupLocation.upsert({ where: { projectId: project.id }, create: { projectId: project.id, folder, maxAgeHours: hours, createdById: actor.id }, update: { folder, maxAgeHours: hours, seen: undefined } })
+  await prisma.auditLog.create({ data: { actorId: actor.id, action: 'security.backupLocation', targetType: 'Project', targetId: project.id, details: { folder, maxAgeHours: hours } } })
+  return { ok: true }
+}
+
+/** Backup check of the project's backup folder. Read-only. */
+export async function scanProjectBackups(actor: Actor | null, req: { projectId?: unknown } | undefined): Promise<ScanRunResult> {
+  const prisma = getPrisma()
+  const project = await prisma.project.findUnique({ where: { id: String(req?.projectId ?? '') }, include: { backupLocation: true } })
+  if (!project) return { ok: false, error: 'Project not found.' }
+  const loc = project.backupLocation
+  if (!loc) return { ok: false, error: 'Choose the backup folder of this project first ("Set backup folder").' }
+  const key = `backups|${project.id}`
+  if (running.has(key)) return { ok: false, error: 'The backups of this project are already being checked.' }
+  running.add(key)
+  try {
+    const started = new Date()
+    const r = await checkBackups(loc.folder, loc.maxAgeHours, (loc.seen as Seen | null) ?? null, project.rootPath)
+    await prisma.backupLocation.update({ where: { projectId: project.id }, data: { seen: r.seen as never } })
+    const saved = await saveScan(actor, project, 'backups', started, r.hits, { filesChecked: r.files, truncated: false, backupFacts: r.facts }, 'security.backupCheck', { folder: loc.folder, files: r.files })
+    if (saved.ok) await alertAfterProjectScan(project, 'backups', saved.scanId, saved.findings).catch(() => 0)
+    return saved
+  } finally {
+    running.delete(key)
+  }
+}
+
 /** What a scan belongs to: a project (secrets, packages) or a website (website checks). */
 export type ScanTarget = { id: string; name: string; type?: 'Project' | 'Website' }
 
@@ -276,7 +381,11 @@ export async function scanFindings(req: { scanId?: unknown } | undefined): Promi
 /** Every project with its latest scan of each kind. */
 export async function projectScans(): Promise<ProjectScanRow[]> {
   const prisma = getPrisma()
-  const projects = await prisma.project.findMany({ orderBy: { name: 'asc' }, take: 500, select: { id: true, name: true, rootPath: true } })
+  const projects = await prisma.project.findMany({
+    orderBy: { name: 'asc' },
+    take: 500,
+    select: { id: true, name: true, rootPath: true, fileBaseline: { select: { createdAt: true, files: true } }, backupLocation: { select: { folder: true, maxAgeHours: true } } }
+  })
   const latest = await Promise.all(
     SCAN_KINDS.map(({ key }) =>
       prisma.securityScan.findMany({
@@ -293,7 +402,15 @@ export async function projectScans(): Promise<ProjectScanRow[]> {
       const s = latest[i]!.find((x) => x.projectId === p.id)
       if (s) last[key] = { id: s.id, at: s.startedAt.toISOString(), summary: (s.summary ?? null) as ScanSummary | null }
     })
-    return { projectId: p.id, projectName: p.name, rootPath: p.rootPath, folderFound: p.rootPath ? existsSync(p.rootPath) : false, last }
+    return {
+      projectId: p.id,
+      projectName: p.name,
+      rootPath: p.rootPath,
+      folderFound: p.rootPath ? existsSync(p.rootPath) : false,
+      last,
+      baseline: p.fileBaseline ? { at: p.fileBaseline.createdAt.toISOString(), files: p.fileBaseline.files } : null,
+      backup: p.backupLocation ? { folder: p.backupLocation.folder, maxAgeHours: p.backupLocation.maxAgeHours } : null
+    }
   })
 }
 

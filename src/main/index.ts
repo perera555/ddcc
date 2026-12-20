@@ -20,7 +20,7 @@ import { getEntitlements, getFreePolicy, myProjects, saveFreePolicy, setPermissi
 import { getUserDetail } from './users/user-detail'
 import { adminOverview, markNotificationsRead, userOverview } from './users/overview'
 import { auditLog, endSession, recordWindowPreferences, securityReport, unlockSignIn } from './security/security'
-import { projectScans, scanFindings, scanProjectPackages, scanProjectSecrets, scanProjectWithTool } from './security/scans'
+import { acceptIntegrityBaseline, projectScans, scanFindings, scanProjectBackups, scanProjectIntegrity, scanProjectPackages, scanProjectSecrets, scanProjectWithTool, setBackupLocation } from './security/scans'
 import { setTool, toolsReport, verifyTool } from './security/tools'
 import { exportReport, showReport } from './security/reports'
 import { addConnection, connectionResources, linkWebsite, listConnections, removeConnection, testConnection } from './hosting/hosting'
@@ -2344,6 +2344,115 @@ async function smokeTestSslDns(win: BrowserWindow): Promise<string[]> {
   return failures
 }
 
+/** Phase 12 step 12: file integrity and backup verification. */
+async function smokeTestIntegrity(win: BrowserWindow): Promise<string[]> {
+  const failures: string[] = []
+  const call = (channel: string, req?: unknown): Promise<any> =>
+    win.webContents.executeJavaScript(`window.ddcc.invoke(${JSON.stringify(channel)}, ${JSON.stringify(req ?? null)})`)
+  const expect = (cond: boolean, msg: string): void => {
+    if (!cond) failures.push(msg)
+  }
+  const fs = await import('node:fs/promises')
+  const zlib = await import('node:zlib')
+  const prisma = (await import('./database/client')).getPrisma()
+  const root = join(app.getPath('temp'), `ddcc-integrity-${process.pid}`)
+  const bk = join(app.getPath('temp'), `ddcc-backups-${process.pid}`)
+  const w = async (rel: string, text: string | Buffer): Promise<void> => {
+    await fs.mkdir(join(root, rel, '..'), { recursive: true })
+    await fs.writeFile(join(root, rel), text)
+  }
+  await w('src/app.js', 'console.log(1)\n')
+  await w('.env', 'DB_PASSWORD=do-not-read\n')
+  await w('.htaccess', 'Options -Indexes\n')
+  await w('public/logo.png', 'PNG')
+  await w('node_modules/x/index.js', 'x')
+  const owner = await prisma.user.findUniqueOrThrow({ where: { username: 'owner' } })
+  const project = await prisma.project.create({ data: { name: 'Integrity project', slug: `integrity-${process.pid}`, ownerId: owner.id, rootPath: root } })
+
+  // Permissions.
+  expect(!(await call('security:scanIntegrity', { projectId: project.id })).ok && !(await call('security:backupLocation', { projectId: project.id, folder: bk })).ok, 'integrity/backups open while signed out')
+  await call('auth:login', { mode: 'user', login: 'expiring', password: 'Us3r-Passw0rd!' })
+  expect(!(await call('security:scanIntegrity', { projectId: project.id })).ok && !(await call('security:acceptBaseline', { projectId: project.id })).ok && !(await call('security:scanBackups', { projectId: project.id })).ok, 'normal user ran integrity/backups')
+  await call('auth:logout')
+  await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+
+  // First check records the baseline.
+  const first = (await call('security:scanIntegrity', { projectId: project.id })).data
+  const base = await prisma.fileBaseline.findUnique({ where: { projectId: project.id } })
+  const manifest = base ? JSON.parse(zlib.gunzipSync(Buffer.from(base.manifest)).toString('utf8')) : {}
+  expect(first?.ok && first.findings.length === 0 && first.summary.integrity?.created && first.summary.integrity.envSkipped === 1 && base?.files === 3 &&
+    Object.keys(manifest).sort().join() === '.htaccess,public/logo.png,src/app.js', `baseline wrong: ${JSON.stringify(first?.summary)} ${Object.keys(manifest)}`)
+
+  // Changes, including code that runs commands from a request (assembled here so this file is not itself flagged).
+  await w('src/app.js', 'console.log(2)\n')
+  await w('.htaccess', 'Options -Indexes\nRewriteRule .* http://elsewhere.example [R]\n')
+  await w('public/uploads/img.php', '<?php echo 1;')
+  await w('src/route.js', ["app.get('/r', (req, res) => require('child_", "process').exec(req.query.c", 'md))\n'].join(''))
+  await fs.rm(join(root, 'public', 'logo.png'))
+  await w('.env', 'DB_PASSWORD=changed\n')
+  const second = (await call('security:scanIntegrity', { projectId: project.id })).data
+  const got = (second?.findings ?? []).map((f: any) => `${f.severity}:${f.rule}:${f.file}`).sort().join(',')
+  expect(second?.ok && got === 'CRITICAL:integrity-injected-code:src/route.js,HIGH:integrity-script-in-public:public/uploads/img.php,INFO:integrity-modified:src/app.js,INFO:integrity-removed:public/logo.png,MEDIUM:integrity-sensitive-changed:.htaccess' &&
+    second.summary.integrity.added === 2 && second.summary.integrity.modified === 2 && second.summary.integrity.removed === 1, `integrity findings wrong: ${got}`)
+  expect((await prisma.notification.count({ where: { source: `project:${project.id}`, title: { contains: 'file integrity' } } })) === 1, 'no alert for injected code')
+
+  // Accepting the current files makes them the new known-good state.
+  expect((await call('security:acceptBaseline', { projectId: project.id })).data?.ok, 'accept failed')
+  const third = (await call('security:scanIntegrity', { projectId: project.id })).data
+  expect(third?.ok && third.findings.length === 0 && third.summary.integrity.created === false && (await prisma.auditLog.count({ where: { action: 'security.integrityAccepted', targetId: project.id } })) === 1, 'accept did not take effect')
+
+  // Backups.
+  await fs.mkdir(bk, { recursive: true })
+  const dump = '-- PostgreSQL database dump\nCREATE TABLE a(id int);\n-- PostgreSQL database dump complete\n'.repeat(50)
+  const day = 86400000
+  const put = async (name: string, data: Buffer | string, daysOld: number): Promise<void> => {
+    await fs.writeFile(join(bk, name), data)
+    const t = new Date(Date.now() - daysOld * day)
+    await fs.utimes(join(bk, name), t, t)
+  }
+  await put('db-1.sql.gz', zlib.gzipSync(dump), 3)
+  await put('db-2.sql.gz', zlib.gzipSync(dump), 2)
+  expect(/backup folder/.test((await call('security:scanBackups', { projectId: project.id })).data?.error ?? ''), 'backup check without a folder')
+  expect(!(await call('security:backupLocation', { projectId: project.id, folder: 'relative', maxAgeHours: 24 })).data?.ok && !(await call('security:backupLocation', { projectId: project.id, folder: join(bk, 'nope'), maxAgeHours: 24 })).data?.ok &&
+    !(await call('security:backupLocation', { projectId: project.id, folder: bk, maxAgeHours: 5 })).data?.ok, 'bad backup folder accepted')
+  expect((await call('security:backupLocation', { projectId: project.id, folder: bk, maxAgeHours: 24 })).data?.ok, 'backup folder not saved')
+  const rules = (r: any): string => (r?.findings ?? []).map((f: any) => `${f.severity}:${f.rule}`).sort().join(',')
+  const b1 = (await call('security:scanBackups', { projectId: project.id })).data
+  expect(b1?.ok && rules(b1) === 'HIGH:backup-old,INFO:backup-not-encrypted,LOW:backup-same-drive' && b1.summary.backupFacts.some((f: string) => /could be read to the end/.test(f)), `old backups: ${rules(b1)}`)
+  const full = zlib.gzipSync(dump)
+  await put('db-3.sql.gz', full.subarray(0, full.length - 20), 0.1)
+  await put('db-1.sql.gz', zlib.gzipSync('overwritten'), 3)
+  const b2 = (await call('security:scanBackups', { projectId: project.id })).data
+  expect(b2?.ok && rules(b2) === 'HIGH:backup-changed,HIGH:backup-unreadable,INFO:backup-not-encrypted,LOW:backup-same-drive', `bad backups: ${rules(b2)}`)
+  const files = await fs.readdir(bk)
+  expect(files.sort().join() === 'db-1.sql.gz,db-2.sql.gz,db-3.sql.gz', 'backup folder was changed')
+
+  // UI.
+  await win.webContents.reload()
+  let shown: any = null
+  for (let i = 0; i < 120 && !(shown?.integ && shown.backup); i++) {
+    await new Promise((res) => setTimeout(res, 250))
+    shown = await win.webContents.executeJavaScript(`(() => {
+      const tab = [...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'Security');
+      if (tab && !document.querySelector('[data-testid=security-panel]')) tab.click();
+      const row = document.querySelector('[data-testid="scan-project-${project.id}"]');
+      return { integ: row?.querySelector('[data-testid=scan-integrity]')?.textContent ?? '', backup: row?.querySelector('[data-testid=scan-backups]')?.textContent ?? '' };
+    })()`)
+  }
+  expect(/0 added, 0 changed, 0 removed/.test(shown?.integ) && /2 High/.test(shown.backup) && shown.backup.includes(bk), `integrity UI wrong: ${JSON.stringify(shown)}`)
+  await win.webContents.executeJavaScript(`document.querySelector('[data-testid="scan-project-${project.id}"]')?.scrollIntoView()`)
+  await screenshot(win, 'integrity-backups')
+
+  expect((await call('security:backupLocation', { projectId: project.id, folder: null })).data?.ok && !(await prisma.backupLocation.findUnique({ where: { projectId: project.id } })), 'backup folder not removed')
+  await call('auth:logout')
+  await prisma.project.delete({ where: { id: project.id } })
+  await prisma.notification.deleteMany({ where: { category: 'security' } })
+  await fs.rm(root, { recursive: true, force: true })
+  await fs.rm(bk, { recursive: true, force: true })
+  console.log(`SMOKE_INTEGRITY ${failures.length ? 'issues' : 'ok'}`)
+  return failures
+}
+
 /** Phase 12 step 11: hosting connections (encrypted tokens, read-only API use) with stand-in provider APIs. */
 async function smokeTestHosting(win: BrowserWindow): Promise<string[]> {
   const failures: string[] = []
@@ -3477,6 +3586,7 @@ async function smokeTestDatabase(win: BrowserWindow): Promise<string[]> {
   if (restarted.state === 'running') failures.push(...(await smokeTestModes(win)).map((f) => `modes: ${f}`))
   if (restarted.state === 'running') failures.push(...(await smokeTestTools(win)).map((f) => `tools: ${f}`))
   if (restarted.state === 'running') failures.push(...(await smokeTestHosting(win)).map((f) => `hosting: ${f}`))
+  if (restarted.state === 'running') failures.push(...(await smokeTestIntegrity(win)).map((f) => `integrity: ${f}`))
 
   const stoppedAgain = await stopDatabase()
   if (stoppedAgain.state !== 'stopped') failures.push('database did not stop after restart')
@@ -3609,6 +3719,10 @@ function registerHandlers(): void {
   handle('websites:repairPlan', (req) => websiteRepairPlan(req))
   handle('websites:zapScan', (req, { actor }) => zapScanWebsite(actor!, req))
   handle('security:scanTool', (req, { actor }) => scanProjectWithTool(actor!, req?.kind === 'malware' ? 'malware' : 'config', req))
+  handle('security:scanIntegrity', (req, { actor }) => scanProjectIntegrity(actor!, req))
+  handle('security:acceptBaseline', (req, { actor }) => acceptIntegrityBaseline(actor!, req))
+  handle('security:backupLocation', (req, { actor }) => setBackupLocation(actor!, req))
+  handle('security:scanBackups', (req, { actor }) => scanProjectBackups(actor!, req))
   handle('tools:list', () => toolsReport())
   handle('hosting:list', () => listConnections())
   handle('hosting:add', (req, { actor }) => addConnection(actor!, req))
@@ -3688,6 +3802,10 @@ if (!app.requestSingleInstanceLock()) {
         // Optional tools take part only when installed and verified (otherwise these return a message and save nothing).
         await scanProjectWithTool(null, 'config', { projectId: id })
         await scanProjectWithTool(null, 'malware', { projectId: id })
+        // Integrity only against a baseline the administrator already has (the first baseline is never set by the schedule).
+        const { getPrisma: db } = await import('./database/client')
+        if (await db().fileBaseline.findUnique({ where: { projectId: id }, select: { projectId: true } })) await scanProjectIntegrity(null, { projectId: id })
+        await scanProjectBackups(null, { projectId: id })
       }
     })
 

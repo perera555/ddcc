@@ -134,7 +134,7 @@ export async function alertAfterWebsiteCheck(site: { id: string; name: string; m
 export async function alertAfterProjectScan(project: { id: string; name: string }, kind: ScanKind, scanId: string, findings: FindingRow[]): Promise<number> {
   const serious = findings.filter((f) => f.isNew && (f.severity === 'CRITICAL' || f.severity === 'HIGH'))
   if (!serious.length) return 0
-  const what = { secrets: 'secret(s) in files', packages: 'package vulnerabilit(y/ies)', config: 'config file problem(s)', malware: 'malware finding(s)' }[kind]
+  const what = { secrets: 'secret(s) in files', packages: 'package vulnerabilit(y/ies)', config: 'config file problem(s)', malware: 'malware finding(s)', integrity: 'file integrity problem(s)', backups: 'backup problem(s)' }[kind]
   const ok = await raiseAlert({
     rule: 'newSerious',
     level: serious.some((f) => f.severity === 'CRITICAL') ? 'ERROR' : 'WARNING',

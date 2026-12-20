@@ -89,13 +89,15 @@ export interface FindingRow {
 }
 
 /** Project scan kinds (website checks are kind "website", stored per website). */
-export type ScanKind = 'secrets' | 'packages' | 'config' | 'malware'
+export type ScanKind = 'secrets' | 'packages' | 'config' | 'malware' | 'integrity' | 'backups'
 /** "tool": needs that optional tool to be installed and verified (Security › Tools). */
 export const SCAN_KINDS: Array<{ key: ScanKind; label: string; button: string; tool?: import('./tools').ToolKey }> = [
   { key: 'secrets', label: 'Secrets in files', button: 'Scan' },
   { key: 'packages', label: 'Package vulnerabilities', button: 'Check packages' },
   { key: 'config', label: 'Config files (Trivy)', button: 'Check config', tool: 'trivy' },
-  { key: 'malware', label: 'Malware (ClamAV)', button: 'Scan for malware', tool: 'clamav' }
+  { key: 'malware', label: 'Malware (ClamAV)', button: 'Scan for malware', tool: 'clamav' },
+  { key: 'integrity', label: 'File integrity', button: 'Check files' },
+  { key: 'backups', label: 'Backups', button: 'Check backups' }
 ]
 
 export interface ScanSummary {
@@ -116,6 +118,10 @@ export interface ScanSummary {
   notes?: string[]
   /** Optional tools that took part, e.g. "Gitleaks 8.30.1". */
   tools?: string[]
+  /** File integrity: compared with the baseline of this date (created = this check recorded it). */
+  integrity?: { baselineAt: string; created: boolean; added: number; removed: number; modified: number; largeFiles: number; envSkipped: number }
+  /** Backup check: plain facts (folder, newest backup, age). */
+  backupFacts?: string[]
   /** Website check: what the site answered. */
   site?: import('./websites').SiteCheckSummary
 }
@@ -132,6 +138,10 @@ export interface ProjectScanRow {
   rootPath: string | null
   folderFound: boolean
   last: Partial<Record<ScanKind, ScanInfo>>
+  /** File integrity baseline, if recorded. */
+  baseline: { at: string; files: number } | null
+  /** Backup folder to check, if set. */
+  backup: { folder: string; maxAgeHours: number } | null
 }
 
 export type ScanRunResult = { ok: true; scanId: string; summary: ScanSummary; findings: FindingRow[] } | { ok: false; error: string }

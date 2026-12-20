@@ -237,6 +237,10 @@ export interface IpcContract {
   'websites:repairPlan': { request: { id: string }; response: RepairPlanResult }
   'websites:zapScan': { request: { id: string }; response: WebsiteCheckResult }
   'security:scanTool': { request: { projectId: string; kind: 'config' | 'malware' }; response: ScanRunResult }
+  'security:scanIntegrity': { request: { projectId: string }; response: ScanRunResult }
+  'security:acceptBaseline': { request: { projectId: string }; response: ActionResult }
+  'security:backupLocation': { request: { projectId: string; folder: string | null; maxAgeHours?: number }; response: ActionResult }
+  'security:scanBackups': { request: { projectId: string }; response: ScanRunResult }
   'tools:list': { request: void; response: ToolsReport }
   'hosting:list': { request: void; response: HostingConnectionRow[] }
   'hosting:add': { request: { provider: HostingProviderKey; token: string; label?: string }; response: HostingResult }
@@ -339,6 +343,10 @@ export const IPC_ACCESS: Readonly<Record<IpcChannel, Access>> = {
   'websites:repairPlan': 'admin',
   'websites:zapScan': 'admin',
   'security:scanTool': 'admin',
+  'security:scanIntegrity': 'admin',
+  'security:acceptBaseline': 'admin',
+  'security:backupLocation': 'admin',
+  'security:scanBackups': 'admin',
   'tools:list': 'admin',
   'hosting:list': 'admin',
   'hosting:add': 'admin',

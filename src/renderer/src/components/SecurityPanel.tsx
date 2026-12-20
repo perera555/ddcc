@@ -481,13 +481,36 @@ function ProjectScans({ onScanned }: { onScanned: () => void }) {
     const r =
       kind === 'config' || kind === 'malware'
         ? await callBackend('security:scanTool', { projectId, kind })
-        : await callBackend(kind === 'secrets' ? 'security:scanSecrets' : 'security:scanPackages', { projectId })
+        : kind === 'integrity'
+          ? await callBackend('security:scanIntegrity', { projectId })
+          : kind === 'backups'
+            ? await callBackend('security:scanBackups', { projectId })
+            : await callBackend(kind === 'secrets' ? 'security:scanSecrets' : 'security:scanPackages', { projectId })
     setBusy(null)
     if (!r.ok) setError(r.error)
     else if (!r.data.ok) setError(r.data.error)
     else setOpen({ key, findings: r.data.findings })
     void load()
     onScanned()
+  }
+
+  const [backupEdit, setBackupEdit] = useState<{ projectId: string; folder: string; hours: number } | null>(null)
+  const accept = async (projectId: string): Promise<void> => {
+    const r = await callBackend('security:acceptBaseline', { projectId })
+    setError(!r.ok ? r.error : r.data.ok ? null : r.data.error)
+    if (r.ok && r.data.ok) setOpen(null)
+    void load()
+  }
+  const saveBackup = async (stop = false): Promise<void> => {
+    if (!backupEdit) return
+    const r = await callBackend('security:backupLocation', { projectId: backupEdit.projectId, folder: stop ? null : backupEdit.folder, maxAgeHours: backupEdit.hours })
+    if (!r.ok) setError(r.error)
+    else if (!r.data.ok) setError(r.data.error)
+    else {
+      setError(null)
+      setBackupEdit(null)
+    }
+    void load()
   }
 
   const show = async (projectId: string, kind: ScanKind, info: ScanInfo): Promise<void> => {
@@ -503,7 +526,7 @@ function ProjectScans({ onScanned }: { onScanned: () => void }) {
       <p className="mb-2 text-xs text-slate-400">
         <b>Secrets in files</b>: passwords, API keys and private keys written into project files, and whether .env files are kept out of Git. Offline; .env
         files are never opened; values always masked. <b>Package vulnerabilities</b>: the exact package versions in the lock files are checked against the free
-        OSV.dev database (online; only package names and versions are sent). Both only read; nothing in the project is changed or run.
+        OSV.dev database (online; only package names and versions are sent). <b>File integrity</b>: fingerprints of every file (except .env files, never opened) compared with the known-good state you accepted, to spot unexpected changes such as injected code. <b>Backups</b>: is there a recent backup, can it be read to the end, did older backups change. All checks only read; nothing in the project or the backup folder is changed, moved, deleted or run.
       </p>
       {error && (
         <p className="mb-2 text-sm text-red-400" data-testid="scan-error">
@@ -520,7 +543,7 @@ function ProjectScans({ onScanned }: { onScanned: () => void }) {
             </div>
             {SCAN_KINDS.map(({ key: kind, label, button, tool }) => {
               const info = p.last[kind]
-              const toolReady = !tool || ready[tool]
+              const toolReady = (!tool || ready[tool]) && (kind !== 'backups' || !!p.backup)
               const s = info?.summary
               const total = s ? Object.values(s.counts).reduce((a, b) => a + b, 0) : 0
               const k = `${p.projectId}|${kind}`
@@ -530,10 +553,26 @@ function ProjectScans({ onScanned }: { onScanned: () => void }) {
                     <span className="w-44 shrink-0 text-slate-300">{label}</span>
                     <span className="mr-auto text-xs text-slate-400">
                       {info
-                        ? `Last ${new Date(info.at).toLocaleString()} · ${kind === 'packages' ? `${s?.packages ?? 0} packages in ${s?.filesChecked ?? 0} lock file(s)` : kind === 'malware' ? 'folder scanned' : kind === 'config' ? `${s?.filesChecked ?? 0} config file(s)` : `${s?.filesChecked ?? 0} files`}${s?.tools?.length ? ` · with ${s.tools.join(', ')}` : ''}`
-                        : toolReady
-                          ? 'Never checked'
-                          : `Needs ${TOOLS.find((t) => t.key === tool)?.label} – install and verify it under Tools above`}
+                        ? `Last ${new Date(info.at).toLocaleString()} · ${
+                            kind === 'packages'
+                              ? `${s?.packages ?? 0} packages in ${s?.filesChecked ?? 0} lock file(s)`
+                              : kind === 'malware'
+                                ? 'folder scanned'
+                                : kind === 'config'
+                                  ? `${s?.filesChecked ?? 0} config file(s)`
+                                  : kind === 'integrity' && s?.integrity
+                                    ? `${s.filesChecked} files; ${s.integrity.created ? 'baseline recorded' : `${s.integrity.added} added, ${s.integrity.modified} changed, ${s.integrity.removed} removed since ${new Date(s.integrity.baselineAt).toLocaleDateString()}`}`
+                                    : kind === 'backups'
+                                      ? `${s?.filesChecked ?? 0} backup file(s)`
+                                      : `${s?.filesChecked ?? 0} files`
+                          }${s?.tools?.length ? ` · with ${s.tools.join(', ')}` : ''}`
+                        : kind === 'backups' && !p.backup
+                          ? 'Choose the folder where this project\'s backups are saved'
+                          : kind === 'integrity' && !p.baseline
+                            ? 'The first check records the current files as known-good'
+                            : toolReady
+                              ? 'Never checked'
+                              : `Needs ${TOOLS.find((t) => t.key === tool)?.label} – install and verify it under Tools above`}
                     </span>
                     {s &&
                       SEVERITIES.filter((x) => s.counts[x.key] > 0).map((x) => (
@@ -547,7 +586,17 @@ function ProjectScans({ onScanned }: { onScanned: () => void }) {
                         {open?.key === k ? 'Hide' : 'Show findings'}
                       </button>
                     )}
-                    <button className="btn-primary text-xs" disabled={busy !== null || !p.folderFound || !toolReady} onClick={() => void scan(p.projectId, kind)} data-testid="scan-run">
+                    {kind === 'integrity' && p.baseline && info && total > 0 && (
+                      <button className="btn-secondary text-xs" disabled={busy !== null} onClick={() => void accept(p.projectId)} data-testid="integrity-accept" title="Approve all current files as the new known-good state">
+                        Accept current files
+                      </button>
+                    )}
+                    {kind === 'backups' && (
+                      <button className="btn-secondary text-xs" onClick={() => setBackupEdit({ projectId: p.projectId, folder: p.backup?.folder ?? '', hours: p.backup?.maxAgeHours ?? 24 })} data-testid="backup-set">
+                        {p.backup ? 'Change folder' : 'Set backup folder'}
+                      </button>
+                    )}
+                    <button className="btn-primary text-xs" disabled={busy !== null || (!p.folderFound && kind !== 'backups') || !toolReady} onClick={() => void scan(p.projectId, kind)} data-testid="scan-run">
                       {busy === k ? 'Checking…' : info ? `${button} again` : button}
                     </button>
                   </div>
@@ -555,6 +604,37 @@ function ProjectScans({ onScanned }: { onScanned: () => void }) {
                     <p className="mt-1 text-xs text-slate-400">
                       Since the check before: {s.newCount} new, {s.resolvedCount} fixed.
                     </p>
+                  )}
+                  {kind === 'backups' && p.backup && (
+                    <p className="mt-1 text-xs text-slate-400">
+                      Folder {p.backup.folder} · newest backup expected every {p.backup.maxAgeHours < 168 ? `${p.backup.maxAgeHours} hours` : `${p.backup.maxAgeHours / 24} days`}
+                    </p>
+                  )}
+                  {backupEdit?.projectId === p.projectId && kind === 'backups' && (
+                    <div className="mt-1 flex flex-wrap items-center gap-2 text-xs" data-testid="backup-edit">
+                      <input className="min-w-64 flex-1 rounded-md border border-slate-600 bg-slate-900 px-2 py-1" placeholder="D:\Backups\my-project" value={backupEdit.folder} onChange={(e) => setBackupEdit({ ...backupEdit, folder: e.target.value })} />
+                      <button className="btn-secondary text-xs" onClick={() => void callBackend('projects:pickFolder').then((r) => r.ok && r.data && setBackupEdit({ ...backupEdit, folder: r.data }))}>
+                        Browse…
+                      </button>
+                      <select className="rounded-md border border-slate-600 bg-slate-900 px-2 py-1" value={backupEdit.hours} onChange={(e) => setBackupEdit({ ...backupEdit, hours: Number(e.target.value) })}>
+                        {[6, 12, 24, 48, 168, 720].map((h) => (
+                          <option key={h} value={h}>
+                            New backup at least every {h < 168 ? `${h} hours` : h === 168 ? 'week' : '30 days'}
+                          </option>
+                        ))}
+                      </select>
+                      <button className="btn-primary text-xs" onClick={() => void saveBackup()} data-testid="backup-save">
+                        Save
+                      </button>
+                      {p.backup && (
+                        <button className="btn-secondary text-xs" onClick={() => void saveBackup(true)}>
+                          Stop checking
+                        </button>
+                      )}
+                      <button className="btn-secondary text-xs" onClick={() => setBackupEdit(null)}>
+                        Cancel
+                      </button>
+                    </div>
                   )}
                   {s?.truncated && <p className="mt-1 text-xs text-amber-300">The scan stopped at its file or time limit, so some files were not checked.</p>}
                   {s?.notes?.map((n) => (

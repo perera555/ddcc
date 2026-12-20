@@ -95,11 +95,15 @@ export async function reportData(actor: Actor, req: ReportRequest): Promise<Repo
           facts.push('Not run yet.')
         } else if (k.key === 'config') facts.push(`${s.summary?.filesChecked ?? 0} config file(s) checked with Trivy`)
         else if (k.key === 'malware') facts.push('Folder scanned with ClamAV')
+        else if (k.key === 'integrity') {
+          const i = s.summary?.integrity
+          facts.push(i ? `${s.summary?.filesChecked ?? 0} files compared with the baseline of ${i.baselineAt.slice(0, 10)}: ${i.added} added, ${i.modified} changed, ${i.removed} removed` : 'Checked')
+        } else if (k.key === 'backups') facts.push(...(s.summary?.backupFacts ?? []))
         else if (k.key === 'secrets') facts.push(`${s.summary?.filesChecked ?? 0} files checked${s.summary?.truncated ? ' (limit reached; not every file was checked)' : ''}${s.summary?.envFiles?.length ? `; .env files found (not opened): ${s.summary.envFiles.length}` : ''}`)
         else facts.push(`${s.summary?.packages ?? 0} packages from ${s.summary?.lockFiles?.length ?? 0} lock file(s) checked against OSV.dev`, ...(s.summary?.notes ?? []))
         sec.checks.push({ label: k.label, at: s?.startedAt.toISOString() ?? null, facts })
         if (s?.summary?.tools?.length) facts.push(`Tools used: ${s.summary.tools.join(', ')}`)
-        const prefix = { secrets: 'Secret', packages: 'Package', config: 'Config', malware: 'Malware' }[k.key]
+        const prefix = { secrets: 'Secret', packages: 'Package', config: 'Config', malware: 'Malware', integrity: 'Files', backups: 'Backup' }[k.key]
         for (const f of s?.findings ?? []) sec.findings.push({ severity: f.severity, title: `${prefix}: ${f.title}`, where: f.file ? `${f.file}${f.line ? `:${f.line}` : ''}` : p.name, evidence: f.evidence, recommendation: f.recommendation })
       }
       sec.findings.sort(sortF)

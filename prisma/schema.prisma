@@ -243,8 +243,10 @@ model Project {
 
   apps          AppUnit[]
   databases     ProjectDatabase[]
-  securityScans SecurityScan[]
-  websites      Website[]
+  securityScans  SecurityScan[]
+  websites       Website[]
+  fileBaseline   FileBaseline?
+  backupLocation BackupLocation?
 }
 
 enum SiteEnvironment {
@@ -493,4 +495,29 @@ model Notification {
 
   @@index([userId, readAt])
   @@index([dedupeKey])
+}
+
+/// Known-good fingerprints of a project's files (file integrity). Set by the first check or "Accept current files".
+model FileBaseline {
+  projectId   String   @id
+  project     Project  @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  /// gzip of JSON { "path": [sha256, size] }. .env files are never read, so never listed.
+  manifest    Bytes
+  files       Int
+  bytes       BigInt
+  createdById String?
+  createdAt   DateTime @default(now())
+}
+
+/// Where a project's backups are, and how fresh the newest must be. DDCC only reads this folder.
+model BackupLocation {
+  projectId   String   @id
+  project     Project  @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  folder      String
+  maxAgeHours Int      @default(24)
+  /// Backup files seen before: { name: { size, mtime, sha256? } }, to notice old backups that change.
+  seen        Json?
+  createdById String?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
 }
