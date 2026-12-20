@@ -11,6 +11,7 @@ import PlansPanel from './components/PlansPanel'
 import ProjectsPanel from './components/ProjectsPanel'
 import SecurityPanel from './components/SecurityPanel'
 import WebsitesPanel from './components/WebsitesPanel'
+import ComputersPanel from './components/ComputersPanel'
 import SetupWizard from './components/SetupWizard'
 import SystemPanel from './components/SystemPanel'
 import UsersPanel from './components/UsersPanel'
@@ -103,7 +104,7 @@ export default function App() {
         {isAdmin ? (
           <main className="flex flex-1 flex-col items-center gap-6 overflow-y-auto p-6">
             <nav className="flex w-full max-w-6xl gap-2 border-b border-slate-700" data-testid="admin-tabs">
-              {(['overview', 'projects', 'websites', 'users', 'plans', 'payments', 'system', 'databases', 'security'] as const).map((t) => (
+              {(['overview', 'projects', 'websites', 'users', 'plans', 'payments', 'system', 'databases', 'security', 'computers'] as const).map((t) => (
                 <button
                   key={t}
                   onClick={() => {
@@ -112,7 +113,7 @@ export default function App() {
                   }}
                   className={`-mb-px border-b-2 px-4 py-2 text-sm ${tab === t ? 'border-sky-500 text-white' : 'border-transparent text-slate-400 hover:text-slate-200'}`}
                 >
-                  {{ overview: 'Overview', projects: 'Projects', users: 'Users', plans: 'Plans', payments: 'Payments', system: 'System', databases: 'Databases', websites: 'Websites', security: 'Security' }[t]}
+                  {{ overview: 'Overview', projects: 'Projects', users: 'Users', plans: 'Plans', payments: 'Payments', system: 'System', databases: 'Databases', websites: 'Websites', security: 'Security', computers: 'Computers' }[t]}
                 </button>
               ))}
             </nav>
@@ -125,6 +126,7 @@ export default function App() {
             {tab === 'databases' && <DatabasePanel />}
             {tab === 'websites' && <WebsitesPanel onOpenSecurity={() => setTab('security')} />}
             {tab === 'security' && <SecurityPanel />}
+            {tab === 'computers' && <ComputersPanel />}
             {status}
           </main>
         ) : (

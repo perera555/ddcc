@@ -190,7 +190,16 @@ async function doStart(): Promise<DbStatus> {
     )
     status.schemaVersion = latest?.name ?? null
 
-    return await checkDbHealth()
+    const health = await checkDbHealth()
+    if (health.state === 'running') {
+      // Record this computer (name, hardware, last seen). A failure here must not stop DDCC.
+      try {
+        await (await import('../computers/computers')).registerThisComputer()
+      } catch (err) {
+        console.error('[computers] could not record this computer', err)
+      }
+    }
+    return health
   } catch (err) {
     status = { ...status, state: 'error', error: (err as Error).message }
     console.error('[db] start failed', err)

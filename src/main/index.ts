@@ -24,6 +24,7 @@ import { acceptIntegrityBaseline, projectScans, scanFindings, scanProjectBackups
 import { setTool, toolsReport, verifyTool } from './security/tools'
 import { exportReport, showReport } from './security/reports'
 import { addConnection, connectionResources, linkWebsite, listConnections, removeConnection, testConnection } from './hosting/hosting'
+import { listComputers, renameComputer, setMainComputer } from './computers/computers'
 import { alertCentre, markAlertsRead, saveAlertSettings, startScheduler, stopScheduler } from './security/alerts'
 import { addWebsite, checkAllWebsites, checkWebsite, listWebsites, openWebsite, setWebsiteArchived, setWebsiteMode, updateWebsite, websiteHistory, websiteRepairPlan, zapScanWebsite } from './websites/websites'
 import { addProject, listCloneJobs, listProjects, pickFolder, scanProject, startClone } from './projects/projects'
@@ -2344,6 +2345,100 @@ async function smokeTestSslDns(win: BrowserWindow): Promise<string[]> {
   return failures
 }
 
+/** Phase 7 step 1: this computer's identity, the computer stamp on audit entries and sessions, the Computers tab. */
+async function smokeTestComputers(win: BrowserWindow): Promise<string[]> {
+  const failures: string[] = []
+  const call = (channel: string, req?: unknown): Promise<any> =>
+    win.webContents.executeJavaScript(`window.ddcc.invoke(${JSON.stringify(channel)}, ${JSON.stringify(req ?? null)})`)
+  const expect = (cond: boolean, msg: string): void => {
+    if (!cond) failures.push(msg)
+  }
+  const fs = await import('node:fs/promises')
+  const os = await import('node:os')
+  const prisma = (await import('./database/client')).getPrisma()
+  const { thisComputer, loadIdentity } = await import('./computers/identity')
+  const { registerThisComputer } = await import('./computers/computers')
+
+  // Permissions: administrators only.
+  await call('auth:logout')
+  expect(!(await call('computers:list')).ok && !(await call('computers:rename', { id: 'x', name: 'y' })).ok, 'computers open while signed out')
+  await call('auth:login', { mode: 'user', login: 'expiring', password: 'Us3r-Passw0rd!' })
+  expect(!(await call('computers:list')).ok && !(await call('computers:setMain', { id: 'x' })).ok, 'normal user reached computers')
+  await call('auth:logout')
+  await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+
+  // This computer: recorded once (the database was started twice in this run), with real facts.
+  const me = thisComputer()
+  const all = await prisma.computer.findMany()
+  const row = all.find((c) => c.id === me.id)
+  expect(all.length === 1 && !!row && row.isThisComputer && row.status === 'APPROVED' && row.machineId === me.id && row.hostname === os.hostname() && (row.ramMb ?? 0) > 0 && !!row.cpu && !!row.os && !!row.lastSeenAt,
+    `this computer not recorded correctly: ${JSON.stringify(all)}`)
+  expect((await prisma.auditLog.count({ where: { action: 'computer.registered' } })) === 1, 'computer registered more than once')
+
+  // Every connection stamps its computer: sign-in session and audit entries, also ones written without it.
+  const login = await prisma.auditLog.findFirst({ where: { action: 'auth.login' }, orderBy: { createdAt: 'desc' } })
+  const session = await prisma.session.findFirst({ orderBy: { createdAt: 'desc' } })
+  const raw = await prisma.auditLog.create({ data: { action: 'test.computerStamp' } })
+  expect(login?.computerId === me.id && session?.computerId === me.id && raw.computerId === me.id, `computer not stamped: ${login?.computerId} ${session?.computerId} ${raw.computerId} vs ${me.id}`)
+  await prisma.auditLog.delete({ where: { id: raw.id } })
+
+  // Identity file: kept between starts, encrypted, replaced when copied from another computer or user.
+  const dir = await fs.mkdtemp(join(os.tmpdir(), 'ddcc-identity-'))
+  const file = join(dir, 'computer-id.bin')
+  const a = loadIdentity(file)
+  const b = loadIdentity(file)
+  const stored = await fs.readFile(file)
+  expect(a.created && !a.replacedCopy && !b.created && a.id === b.id && !stored.toString('latin1').includes(a.id), 'identity not kept or not encrypted')
+  await fs.writeFile(file, Buffer.from('v10' + 'x'.repeat(60)))
+  const c = loadIdentity(file)
+  expect(c.created && c.replacedCopy && c.id !== a.id && loadIdentity(file).id === c.id, 'copied identity not replaced')
+  await fs.rm(dir, { recursive: true, force: true })
+
+  // Rename: checked, audit-logged, kept on the next start.
+  for (const bad of ['', '   ', 'x'.repeat(61), '<b>PC</b>']) expect(!(await call('computers:rename', { id: me.id, name: bad })).data?.ok, `bad name accepted: ${JSON.stringify(bad)}`)
+  expect(!(await call('computers:rename', { id: 'nope', name: 'Office PC' })).data?.ok, 'renamed an unknown computer')
+  expect((await call('computers:rename', { id: me.id, name: '  Office   PC ' })).data?.ok, 'rename failed')
+  await registerThisComputer()
+  const renamed = await prisma.computer.findUniqueOrThrow({ where: { id: me.id } })
+  const renameAudit = await prisma.auditLog.findFirst({ where: { action: 'computer.renamed', targetId: me.id } })
+  expect(renamed.name === 'Office PC' && (renameAudit?.details as any)?.to === 'Office PC', `name not kept: ${renamed.name}`)
+
+  // Main computer: only approved ones, only one at a time.
+  const other = await prisma.computer.create({ data: { id: 'smoke-other-pc', machineId: 'smoke-other-pc', name: 'Laptop', status: 'APPROVED' } })
+  const pending = await prisma.computer.create({ data: { id: 'smoke-pending-pc', machineId: 'smoke-pending-pc', name: 'Unknown PC', status: 'PENDING' } })
+  expect(!(await call('computers:rename', { id: other.id, name: 'office pc' })).data?.ok, 'duplicate name accepted')
+  expect(!(await call('computers:setMain', { id: pending.id })).data?.ok && !(await call('computers:setMain', { id: 'nope' })).data?.ok, 'pending or unknown computer made main')
+  expect((await call('computers:setMain', { id: me.id })).data?.ok && (await call('computers:setMain', { id: other.id })).data?.ok, 'setting the main computer failed')
+  const centrals = await prisma.computer.findMany({ where: { isCentral: true } })
+  expect(centrals.length === 1 && centrals[0]!.id === other.id && (await prisma.auditLog.count({ where: { action: 'computer.mainChanged' } })) === 2, `more than one main computer: ${centrals.map((x) => x.name)}`)
+  await call('computers:setMain', { id: me.id })
+
+  // List: this computer first, activity counted.
+  const list = (await call('computers:list')).data
+  expect(list?.thisId === me.id && list.limit === 3 && list.rows.length === 3 && list.rows[0].isThisComputer && list.rows[0].isCentral && list.rows[0].activity.signIns > 0 && list.rows[0].activity.auditEntries > 0 && !list.replacedCopy,
+    `list wrong: ${JSON.stringify(list?.rows?.[0])}`)
+
+  // UI.
+  await prisma.computer.deleteMany({ where: { id: { in: [other.id, pending.id] } } })
+  await win.webContents.reload()
+  let shown: any = null
+  for (let i = 0; i < 120 && !shown?.cards; i++) {
+    await new Promise((res) => setTimeout(res, 250))
+    shown = await win.webContents.executeJavaScript(`(() => {
+      const tab = [...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'Computers');
+      if (tab && !document.querySelector('[data-testid=computers-panel]')) tab.click();
+      const p = document.querySelector('[data-testid=computers-panel]');
+      return p ? { cards: p.querySelectorAll('[data-testid^=computer-]').length && p.querySelectorAll('[data-testid=computer-name]').length, text: p.textContent } : null;
+    })()`)
+  }
+  expect(shown?.cards === 1 && /Office PC/.test(shown.text) && /This computer/.test(shown.text) && /Main computer/.test(shown.text) && /1 of 3 computers/.test(shown.text) && /Free place for computer 3/.test(shown.text),
+    `computers UI wrong: ${JSON.stringify(shown).slice(0, 300)}`)
+  await screenshot(win, 'computers')
+  await call('auth:logout')
+  console.log(`SMOKE_COMPUTERS ${failures.length ? 'issues' : 'ok'}`)
+  return failures
+}
+
 /** Phase 12 step 12: file integrity and backup verification. */
 async function smokeTestIntegrity(win: BrowserWindow): Promise<string[]> {
   const failures: string[] = []
@@ -3028,7 +3123,6 @@ async function smokeTestAlerts(win: BrowserWindow): Promise<string[]> {
   expect((await prisma.auditLog.count({ where: { action: 'security.alertSettings' } })) === 1, 'settings change not audit-logged')
 
   // Alert rules on their own (made-up check results).
-  const day = 86400000
   const base: import('../shared/websites').SiteCheckSummary = { status: 'up', statusCode: 200, responseMs: 80, totalMs: 90, finalUrl: 'https://a.test/', redirects: [], https: 'ok', httpsDetail: null, headers: [], cookies: 0, error: null } as never
   const ssl = (days: number, validTo = '2027-01-01T00:00:00.000Z'): any => ({ valid: true, error: null, subject: 'a.test', issuer: 'R11', validFrom: null, validTo, daysLeft: days, altNames: [], protocol: 'TLSv1.3' })
   // A fixed expiry date: the same registration seen on different days (a new date would mean it was renewed).
@@ -3588,6 +3682,7 @@ async function smokeTestDatabase(win: BrowserWindow): Promise<string[]> {
   if (restarted.state === 'running') failures.push(...(await smokeTestTools(win)).map((f) => `tools: ${f}`))
   if (restarted.state === 'running') failures.push(...(await smokeTestHosting(win)).map((f) => `hosting: ${f}`))
   if (restarted.state === 'running') failures.push(...(await smokeTestIntegrity(win)).map((f) => `integrity: ${f}`))
+  if (restarted.state === 'running') failures.push(...(await smokeTestComputers(win)).map((f) => `computers: ${f}`))
 
   const stoppedAgain = await stopDatabase()
   if (stoppedAgain.state !== 'stopped') failures.push('database did not stop after restart')
@@ -3726,6 +3821,9 @@ function registerHandlers(): void {
   handle('security:scanBackups', (req, { actor }) => scanProjectBackups(actor!, req))
   handle('tools:list', () => toolsReport())
   handle('hosting:list', () => listConnections())
+  handle('computers:list', () => listComputers())
+  handle('computers:rename', (req, { actor }) => renameComputer(actor!, req))
+  handle('computers:setMain', (req, { actor }) => setMainComputer(actor!, req))
   handle('hosting:add', (req, { actor }) => addConnection(actor!, req))
   handle('hosting:test', (req, { actor }) => testConnection(actor!, req))
   handle('hosting:remove', (req, { actor }) => removeConnection(actor!, req))

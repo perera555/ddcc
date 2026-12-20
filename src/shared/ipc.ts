@@ -12,6 +12,7 @@ import type { DatabaseCentreResult } from './databases'
 import type { AlertCentre, AlertSettings } from './alerts'
 import type { ReportRequest, ReportResult } from './reports'
 import type { ToolKey, ToolsReport, ToolVerifyResult } from './tools'
+import type { ComputersView } from './computers'
 import type { HostingConnectionRow, HostingProviderKey, HostingResourcesResult, HostingResult } from './hosting'
 import type { ProtectionModeKey, RepairPlanResult, WebsiteCheckResult, WebsiteHistoryRow, WebsiteInput, WebsiteResult, WebsiteRow, WebsiteUpdate } from './websites'
 import type {
@@ -243,6 +244,9 @@ export interface IpcContract {
   'security:scanBackups': { request: { projectId: string }; response: ScanRunResult }
   'tools:list': { request: void; response: ToolsReport }
   'hosting:list': { request: void; response: HostingConnectionRow[] }
+  'computers:list': { request: void; response: ComputersView }
+  'computers:rename': { request: { id: string; name: string }; response: ActionResult }
+  'computers:setMain': { request: { id: string }; response: ActionResult }
   'hosting:add': { request: { provider: HostingProviderKey; token: string; label?: string }; response: HostingResult }
   'hosting:test': { request: { id: string }; response: HostingResult }
   'hosting:remove': { request: { id: string; confirm: boolean }; response: ActionResult }
@@ -349,6 +353,9 @@ export const IPC_ACCESS: Readonly<Record<IpcChannel, Access>> = {
   'security:scanBackups': 'admin',
   'tools:list': 'admin',
   'hosting:list': 'admin',
+  'computers:list': 'admin',
+  'computers:rename': 'admin',
+  'computers:setMain': 'admin',
   'hosting:add': 'admin',
   'hosting:test': 'admin',
   'hosting:remove': 'admin',
