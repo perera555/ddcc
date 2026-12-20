@@ -12,7 +12,7 @@ import {
 } from '../../shared/alerts'
 import type { ActionResult } from '../../shared/ipc'
 import { PROTECTED_INTERVAL } from '../../shared/websites'
-import type { FindingRow } from '../../shared/security'
+import type { FindingRow, ScanKind } from '../../shared/security'
 import type { SiteCheckSummary } from '../../shared/websites'
 import type { Actor } from '../auth/auth-service'
 import { getPrisma } from '../database/client'
@@ -131,10 +131,10 @@ export async function alertAfterWebsiteCheck(site: { id: string; name: string; m
 }
 
 /** Alerts after a project scan (secrets or packages): new critical/high findings. */
-export async function alertAfterProjectScan(project: { id: string; name: string }, kind: 'secrets' | 'packages', scanId: string, findings: FindingRow[]): Promise<number> {
+export async function alertAfterProjectScan(project: { id: string; name: string }, kind: ScanKind, scanId: string, findings: FindingRow[]): Promise<number> {
   const serious = findings.filter((f) => f.isNew && (f.severity === 'CRITICAL' || f.severity === 'HIGH'))
   if (!serious.length) return 0
-  const what = kind === 'secrets' ? 'secret(s) in files' : 'package vulnerabilit(y/ies)'
+  const what = { secrets: 'secret(s) in files', packages: 'package vulnerabilit(y/ies)', config: 'config file problem(s)', malware: 'malware finding(s)' }[kind]
   const ok = await raiseAlert({
     rule: 'newSerious',
     level: serious.some((f) => f.severity === 'CRITICAL') ? 'ERROR' : 'WARNING',

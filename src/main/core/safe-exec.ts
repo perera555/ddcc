@@ -1,6 +1,6 @@
 import { execFile, spawn } from 'node:child_process'
 import { existsSync, lstatSync, statSync } from 'node:fs'
-import { delimiter, extname, join } from 'node:path'
+import { basename, delimiter, extname, isAbsolute, join } from 'node:path'
 
 /**
  * The ONLY way DDCC runs external programs. Rules:
@@ -37,7 +37,11 @@ export const INSTALLS = {
   'install.java': 'EclipseAdoptium.Temurin.21.JDK',
   'install.dotnet': 'Microsoft.DotNet.SDK.10',
   'install.pnpm': 'pnpm.pnpm',
-  'install.docker': 'Docker.DockerDesktop'
+  'install.docker': 'Docker.DockerDesktop',
+  'install.gitleaks': 'Gitleaks.Gitleaks',
+  'install.trivy': 'AquaSecurity.Trivy',
+  'install.clamav': 'Cisco.ClamAV',
+  'install.zap': 'ZAP.ZAP'
 } as const
 export type AllowedInstall = keyof typeof INSTALLS
 
@@ -259,5 +263,128 @@ export function runInstall(id: AllowedInstall): Promise<InstallResult> {
         error: code === 0 ? null : timedOut ? 'Stopped after 30 minutes without finishing.' : `winget finished with code ${code}.`
       })
     })
+  })
+}
+
+// ── Security tools (Phase 12 step 10) ────────────────────────────────────────
+
+/**
+ * Optional security tools. The program is a file DDCC found itself (known install folders, PATH) or an
+ * administrator-chosen file with the expected name; arguments come only from the fixed templates below.
+ * Parameters are absolute paths checked here (never starting with "-"), so nothing from a project or a
+ * request can add options. These tools only read files (Gitleaks, Trivy, ClamAV) or visit a website the
+ * administrator confirmed they own, passively (ZAP: spider + passive scan, no attacks).
+ */
+export type ToolCommand =
+  | 'gitleaks.version'
+  | 'gitleaks.dir'
+  | 'trivy.version'
+  | 'trivy.config'
+  | 'clamscan.version'
+  | 'clamscan.stdin'
+  | 'clamscan.dir'
+  | 'zap.version'
+  | 'zap.autorun'
+
+export interface ToolParams {
+  target?: string
+  out?: string
+  cache?: string
+  jar?: string
+  home?: string
+  plan?: string
+  config?: string
+}
+
+const TOOL_PROGRAM: Record<ToolCommand, RegExp> = {
+  'gitleaks.version': /^gitleaks\.exe$/i,
+  'gitleaks.dir': /^gitleaks\.exe$/i,
+  'trivy.version': /^trivy\.exe$/i,
+  'trivy.config': /^trivy\.exe$/i,
+  'clamscan.version': /^clamscan\.exe$/i,
+  'clamscan.stdin': /^clamscan\.exe$/i,
+  'clamscan.dir': /^clamscan\.exe$/i,
+  'zap.version': /^java\.exe$/i,
+  'zap.autorun': /^java\.exe$/i
+}
+
+const need = (p: ToolParams, k: keyof ToolParams): string => {
+  const v = p[k]
+  if (!v) throw new Error(`missing ${k}`)
+  return v
+}
+
+function toolArgs(id: ToolCommand, p: ToolParams): string[] {
+  switch (id) {
+    case 'gitleaks.version':
+      return ['version']
+    case 'gitleaks.dir':
+      return ['dir', need(p, 'target'), '--config', need(p, 'config'), '--report-format', 'json', '--report-path', need(p, 'out'), '--redact', '--no-banner', '--exit-code', '0', '--max-target-megabytes', '5', '--log-level', 'error', '--timeout', '1200']
+    case 'trivy.version':
+      return ['--version']
+    case 'trivy.config':
+      return ['fs', '--scanners', 'misconfig', '--format', 'json', '--output', need(p, 'out'), '--cache-dir', need(p, 'cache'), '--quiet', '--timeout', '15m', '--skip-dirs', '**/node_modules', '--skip-dirs', '**/.git', need(p, 'target')]
+    case 'clamscan.version':
+      return ['--version']
+    case 'clamscan.stdin':
+      return ['--no-summary', '-']
+    case 'clamscan.dir':
+      return ['--recursive', '--infected', '--no-summary', '--max-filesize=100M', '--max-scansize=400M', need(p, 'target')]
+    case 'zap.version':
+      return ['-Xmx512m', '-jar', need(p, 'jar'), '-cmd', '-version', '-dir', need(p, 'home')]
+    case 'zap.autorun':
+      return ['-Xmx1g', '-jar', need(p, 'jar'), '-cmd', '-autorun', need(p, 'plan'), '-dir', need(p, 'home')]
+  }
+}
+
+export interface ToolExecResult {
+  ok: boolean
+  exitCode: number | null
+  stdout: string
+  stderr: string
+  error: string | null
+}
+
+/** The normal environment, minus variables that would point a tool at another configuration. */
+function toolEnv(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env, NO_COLOR: '1' }
+  for (const k of ['GITLEAKS_CONFIG', 'GITLEAKS_CONFIG_TOML', 'TRIVY_CONFIG', 'TRIVY_IGNOREFILE']) delete env[k]
+  return env
+}
+
+export function runToolCommand(id: ToolCommand, program: string, params: ToolParams, opts: { timeoutMs: number; stdin?: Buffer; cwd?: string }): Promise<ToolExecResult> {
+  const fail = (error: string): Promise<ToolExecResult> => Promise.resolve({ ok: false, exitCode: null, stdout: '', stderr: '', error })
+  if (!Object.hasOwn(TOOL_PROGRAM, id)) return fail('Command not allowed.')
+  if (!isAbsolute(program) || !TOOL_PROGRAM[id].test(basename(program)) || !isProgram(program)) return fail('Program not allowed.')
+  for (const v of Object.values(params)) {
+    if (typeof v !== 'string' || !isAbsolute(v) || v.startsWith('-') || /["\r\n\0]/.test(v)) return fail('Parameter not allowed.')
+  }
+  let args: string[]
+  try {
+    args = toolArgs(id, params)
+  } catch (e) {
+    return fail(e instanceof Error ? e.message : String(e))
+  }
+  return new Promise((resolve) => {
+    const child = execFile(
+      program,
+      args,
+      { timeout: opts.timeoutMs, maxBuffer: 8 * 1024 * 1024, windowsHide: true, shell: false, cwd: opts.cwd, env: toolEnv() },
+      (err, stdout, stderr) => {
+        const code = err && typeof (err as { code?: unknown }).code === 'number' ? ((err as { code: number }).code) : err ? null : 0
+        const timedOut = !!err && 'killed' in err && err.killed
+        resolve({
+          ok: !err,
+          exitCode: code,
+          stdout: String(stdout ?? ''),
+          stderr: String(stderr ?? '').slice(-8000),
+          error: err ? (timedOut ? `Stopped after ${Math.round(opts.timeoutMs / 60000) || 1} minute(s) without finishing.` : (err as NodeJS.ErrnoException).code === 'ENOENT' ? 'The program could not be started.' : `Exited with code ${code ?? 'unknown'}.`) : null
+        })
+      }
+    )
+    if (opts.stdin) {
+      child.stdin?.on('error', () => undefined)
+      child.stdin?.end(opts.stdin)
+    }
   })
 }

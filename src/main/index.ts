@@ -20,10 +20,11 @@ import { getEntitlements, getFreePolicy, myProjects, saveFreePolicy, setPermissi
 import { getUserDetail } from './users/user-detail'
 import { adminOverview, markNotificationsRead, userOverview } from './users/overview'
 import { auditLog, endSession, recordWindowPreferences, securityReport, unlockSignIn } from './security/security'
-import { projectScans, scanFindings, scanProjectPackages, scanProjectSecrets } from './security/scans'
+import { projectScans, scanFindings, scanProjectPackages, scanProjectSecrets, scanProjectWithTool } from './security/scans'
+import { setTool, toolsReport, verifyTool } from './security/tools'
 import { exportReport, showReport } from './security/reports'
 import { alertCentre, markAlertsRead, saveAlertSettings, startScheduler, stopScheduler } from './security/alerts'
-import { addWebsite, checkAllWebsites, checkWebsite, listWebsites, openWebsite, setWebsiteArchived, setWebsiteMode, updateWebsite, websiteHistory, websiteRepairPlan } from './websites/websites'
+import { addWebsite, checkAllWebsites, checkWebsite, listWebsites, openWebsite, setWebsiteArchived, setWebsiteMode, updateWebsite, websiteHistory, websiteRepairPlan, zapScanWebsite } from './websites/websites'
 import { addProject, listCloneJobs, listProjects, pickFolder, scanProject, startClone } from './projects/projects'
 import { detectRuntimes, getFixPlan, listInstallJobs, openDownloadPage, startInstall } from './system/runtimes'
 import { inspectDatabases } from './database/inspector'
@@ -2342,6 +2343,188 @@ async function smokeTestSslDns(win: BrowserWindow): Promise<string[]> {
   return failures
 }
 
+/** Phase 12 step 10: optional security tools (found, verified, then used), with stand-in tools; optional live run with real ones. */
+async function smokeTestTools(win: BrowserWindow): Promise<string[]> {
+  const failures: string[] = []
+  const call = (channel: string, req?: unknown): Promise<any> =>
+    win.webContents.executeJavaScript(`window.ddcc.invoke(${JSON.stringify(channel)}, ${JSON.stringify(req ?? null)})`)
+  const expect = (cond: boolean, msg: string): void => {
+    if (!cond) failures.push(msg)
+  }
+  const fs = await import('node:fs/promises')
+  const http = await import('node:http')
+  const prisma = (await import('./database/client')).getPrisma()
+  const tl = await import('./security/tools')
+  await prisma.setting.deleteMany({ where: { key: 'security.tools' } })
+
+  // Stand-in tools: they behave like the real ones (files in, JSON report out).
+  const stamps: Record<string, string> = { gitleaks: '1:1', trivy: '2:2', zap: '3:3' }
+  let glReadsEnv = false
+  const calls: string[] = []
+  tl.setToolTestHooks({
+    locate: (key) =>
+      key === 'clamav' ? null : key === 'zap' ? { path: 'C:\\fake\\java.exe', jar: 'C:\\fake\\zap-2.17.1.jar', folder: 'C:\\fake', stamp: stamps['zap']! } : { path: `C:\\fake\\${key}.exe`, stamp: stamps[key]! },
+    run: async (id, _program, p) => {
+      calls.push(id)
+      const ok = (stdout = ''): any => ({ ok: true, exitCode: 0, stdout, stderr: '', error: null })
+      const has = async (f: string): Promise<boolean> => !!(await fs.stat(join(p.target!, f)).catch(() => null))
+      if (id === 'gitleaks.version') return ok('8.30.1')
+      if (id === 'trivy.version') return ok('Version: 0.77.0')
+      if (id === 'zap.version') return ok('ZAP 2.17.1')
+      if (id === 'gitleaks.dir') {
+        expect(!!p.config && /useDefault = true/.test(await fs.readFile(p.config, 'utf8')) && /\.env/.test(await fs.readFile(p.config, 'utf8')), 'Gitleaks run without DDCC settings')
+        const list: any[] = []
+        const g = (file: string, line: number, rule = 'stripe-access-token'): any => ({ RuleID: rule, Description: 'Stripe key', StartLine: line, File: join(p.target!, file), Match: 'REDACTED', Secret: 'REDACTED' })
+        if (await has('config.js')) list.push(g('config.js', 1))
+        if (await has('lib/extra.js')) list.push(g('lib/extra.js', 2, 'slack-bot-token'))
+        if (glReadsEnv && (await has('.env'))) list.push(g('.env', 1))
+        await fs.writeFile(p.out!, JSON.stringify(list))
+        return ok()
+      }
+      if (id === 'trivy.config') {
+        const res = (await has('Dockerfile')) ? [{ Target: 'Dockerfile', Type: 'dockerfile', Misconfigurations: [{ ID: 'DS-0002', Title: "Image user should not be 'root'", Message: 'Last USER command is root', Resolution: 'Add a USER line', Severity: 'HIGH', Status: 'FAIL', CauseMetadata: { StartLine: 2 } }] }] : []
+        await fs.writeFile(p.out!, JSON.stringify({ Results: res }))
+        return ok()
+      }
+      if (id === 'zap.autorun') {
+        const plan = await fs.readFile(p.plan!, 'utf8')
+        const url = JSON.parse(/urls: \[(".*?")\]/.exec(plan)![1]!)
+        const dir = JSON.parse(/reportDir: (".*")/.exec(plan)![1]!)
+        const file = JSON.parse(/reportFile: (".*")/.exec(plan)![1]!)
+        expect(!/activeScan/.test(plan) && /type: spider/.test(plan) && /passiveScan-wait/.test(plan), 'ZAP plan is not passive-only')
+        const res = await fetch(url).catch(() => null)
+        const alerts = res && !res.headers.get('content-security-policy') ? [{ pluginid: '10038', alert: 'Content Security Policy (CSP) Header Not Set', riskcode: '2', solution: '<p>Set a CSP header.</p>', cweid: '693', instances: [{ uri: url, method: 'GET', evidence: '' }] }] : []
+        await fs.writeFile(join(dir, file), JSON.stringify({ site: [{ '@name': url, alerts }] }))
+        return ok()
+      }
+      return { ok: false, exitCode: 2, stdout: '', stderr: 'unexpected', error: 'unexpected' }
+    }
+  })
+
+  // Permissions.
+  expect(!(await call('tools:list')).ok && !(await call('tools:verify', { key: 'gitleaks' })).ok && !(await call('tools:set', { key: 'gitleaks', enabled: false })).ok, 'tools open while signed out')
+  await call('auth:login', { mode: 'user', login: 'expiring', password: 'Us3r-Passw0rd!' })
+  expect(!(await call('tools:list')).ok && !(await call('tools:verify', { key: 'gitleaks' })).ok && !(await call('security:scanTool', { projectId: 'x', kind: 'config' })).ok && !(await call('websites:zapScan', { id: 'x' })).ok, 'normal user reached tools')
+  await call('auth:logout')
+  await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+
+  const st = async (): Promise<Record<string, any>> => Object.fromEntries(((await call('tools:list')).data?.tools ?? []).map((t: any) => [t.key, t]))
+  let t = await st()
+  expect(t['gitleaks']?.status === 'found' && t['gitleaks'].version === '8.30.1' && t['clamav']?.status === 'missing' && t['zap']?.status === 'found' && t['trivy']?.status === 'found', `detection wrong: ${JSON.stringify(Object.values(t).map((x: any) => [x.key, x.status, x.version]))}`)
+  expect((await call('tools:list')).data?.serverSide?.some((x: any) => x.label === 'CrowdSec' && /cannot install or verify/.test(x.detail)), 'CrowdSec not explained')
+
+  // A project with files the tools look at.
+  const owner = await prisma.user.findUniqueOrThrow({ where: { username: 'owner' } })
+  const root = join(app.getPath('temp'), `ddcc-tools-project-${process.pid}`)
+  await fs.mkdir(join(root, 'lib'), { recursive: true })
+  await fs.writeFile(join(root, 'config.js'), `const key = "sk_live_${'4eC39HqLyjWDarjtT1zdp7dc'}"\n`)
+  await fs.writeFile(join(root, 'lib', 'extra.js'), 'export const x = 1\n\n')
+  await fs.writeFile(join(root, 'Dockerfile'), 'FROM alpine\nUSER root\n')
+  const project = await prisma.project.create({ data: { name: 'Tools project', slug: `tools-project-${process.pid}`, ownerId: owner.id, rootPath: root } })
+
+  // Not used before verification.
+  const beforeVerify = (await call('security:scanSecrets', { projectId: project.id })).data
+  expect(beforeVerify?.ok && !(beforeVerify.summary.tools ?? []).length && !calls.includes('gitleaks.dir'), 'Gitleaks used before verification')
+  expect(/not installed and verified/.test((await call('security:scanTool', { projectId: project.id, kind: 'config' })).data?.error ?? ''), 'Trivy check ran before verification')
+
+  // Verification is a real run on DDCC's own test.
+  glReadsEnv = true
+  const bad = (await call('tools:verify', { key: 'gitleaks' })).data
+  expect(!bad?.ok && /\.env/.test(bad?.error ?? '') && bad.tool?.status === 'failed', `a Gitleaks that reads .env files was accepted: ${JSON.stringify(bad)}`)
+  glReadsEnv = false
+  const good = (await call('tools:verify', { key: 'gitleaks' })).data
+  expect(good?.ok && good.tool.status === 'verified' && /test key/.test(good.detail), `Gitleaks verification failed: ${JSON.stringify(good)}`)
+  expect((await prisma.auditLog.count({ where: { action: 'security.toolVerified', targetId: 'gitleaks' } })) === 2, 'verification not audit-logged')
+
+  // Used in "Secrets in files", without double-reporting what DDCC already found.
+  const withGl = (await call('security:scanSecrets', { projectId: project.id })).data
+  const glRules = withGl?.findings?.filter((f: any) => f.rule.startsWith('gitleaks-')) ?? []
+  const atConfig = withGl?.findings?.filter((f: any) => f.file === 'config.js' && f.line === 1) ?? []
+  expect(withGl?.ok && withGl.summary.tools.includes('Gitleaks') && glRules.some((f: any) => f.file === 'lib/extra.js' && f.severity === 'CRITICAL') && atConfig.length === 1,
+    `Gitleaks results wrong: ${JSON.stringify(withGl?.findings?.map((f: any) => [f.rule, f.file, f.line]))}`)
+
+  // A changed program must be verified again; switched off means not used.
+  stamps['gitleaks'] = '9:9'
+  t = await st()
+  const ranBefore = calls.filter((c) => c === 'gitleaks.dir').length
+  const changed = (await call('security:scanSecrets', { projectId: project.id })).data
+  expect(t['gitleaks']?.status === 'changed' && changed?.ok && !(changed.summary.tools ?? []).length && calls.filter((c) => c === 'gitleaks.dir').length === ranBefore, 'changed Gitleaks still used')
+  stamps['gitleaks'] = '1:1'
+  expect((await call('tools:set', { key: 'gitleaks', enabled: false })).data?.ok, 'switch off failed')
+  const off = (await call('security:scanSecrets', { projectId: project.id })).data
+  expect(off?.ok && !(off.summary.tools ?? []).length, 'switched-off Gitleaks used')
+  await call('tools:set', { key: 'gitleaks', enabled: true })
+
+  // Locations: only the right file names.
+  expect(!(await call('tools:set', { key: 'gitleaks', path: 'gitleaks.exe' })).data?.ok && !(await call('tools:set', { key: 'gitleaks', path: 'C:\\Windows\\notepad.exe' })).data?.ok &&
+    !(await call('tools:set', { key: 'nmap', path: 'C:\\x.exe' })).data?.ok, 'bad tool location accepted')
+
+  // Trivy: config files check.
+  expect((await call('tools:verify', { key: 'trivy' })).data?.ok, 'Trivy verification failed')
+  const cfg = (await call('security:scanTool', { projectId: project.id, kind: 'config' })).data
+  expect(cfg?.ok && cfg.findings.some((f: any) => f.rule === 'trivy-ds-0002' && f.severity === 'HIGH' && f.file === 'Dockerfile' && f.line === 2) && (await prisma.securityScan.count({ where: { projectId: project.id, kind: 'config' } })) === 1,
+    `config check wrong: ${JSON.stringify(cfg).slice(0, 300)}`)
+  expect(/ClamAV is not installed/.test((await call('security:scanTool', { projectId: project.id, kind: 'malware' })).data?.error ?? '') && !(await call('tools:verify', { key: 'clamav' })).data?.ok, 'malware check without ClamAV')
+
+  // ZAP: verification against a local test page, then a passive scan of an owned site.
+  expect((await call('tools:verify', { key: 'zap' })).data?.ok, 'ZAP verification failed')
+  const srv = http.createServer((_req, res) => {
+    res.writeHead(200, { 'content-type': 'text/html' })
+    res.end('<a href="/x">x</a>')
+  })
+  await new Promise<void>((ok) => srv.listen(0, '127.0.0.1', () => ok()))
+  const site = await prisma.website.create({ data: { name: 'ZAP site', url: `http://127.0.0.1:${(srv.address() as { port: number }).port}`, domain: '127.0.0.1', ownershipConfirmedAt: new Date(), ownershipConfirmedById: owner.id } })
+  const zap = (await call('websites:zapScan', { id: site.id })).data
+  const row = (await call('websites:list', {})).data?.find((x: any) => x.id === site.id)
+  expect(zap?.ok && zap.findings.some((f: any) => f.rule === 'zap-10038' && f.severity === 'MEDIUM') && row?.lastZap?.counts.MEDIUM === 1 && row.lastCheck === null, `ZAP scan wrong: ${JSON.stringify(zap).slice(0, 300)}`)
+
+  // Install help reuses the System tab's confirmed winget install.
+  const plan = (await call('runtimes:fixPlan', { key: 'clamav' })).data
+  expect(plan?.ok && plan.plan.downloadUrl.startsWith('https://') && plan.plan.status === 'missing' && (plan.plan.install?.packageId === 'Cisco.ClamAV') && plan.plan.steps.some((x: string) => /freshclam/.test(x)), `ClamAV install help wrong: ${JSON.stringify(plan).slice(0, 300)}`)
+  expect((await call('system:runtimes')).data?.runtimes?.length === 10, 'security tools leaked into the System tab list')
+
+  // UI.
+  await win.webContents.reload()
+  let shown: any = null
+  for (let i = 0; i < 120 && !(shown?.gl && shown.cfg); i++) {
+    await new Promise((res) => setTimeout(res, 250))
+    shown = await win.webContents.executeJavaScript(`(() => {
+      const tab = [...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'Security');
+      if (tab && !document.querySelector('[data-testid=security-panel]')) tab.click();
+      const q = (s) => document.querySelector(s)?.textContent ?? '';
+      return { gl: q('[data-testid=tool-gitleaks] [data-testid=tool-status]'), clam: q('[data-testid=tool-clamav] [data-testid=tool-status]'), crowd: q('[data-testid=tools-section]'),
+        cfg: q('[data-testid="scan-project-${project.id}"] [data-testid=scan-config]'), mal: q('[data-testid="scan-project-${project.id}"] [data-testid=scan-malware]') };
+    })()`)
+  }
+  expect(/Verified/.test(shown?.gl) && /Not installed/.test(shown.clam) && /CrowdSec/.test(shown.crowd) && /with Trivy/.test(shown.cfg) && /Needs ClamAV/.test(shown.mal), `tools UI wrong: ${JSON.stringify(shown).slice(0, 400)}`)
+  await win.webContents.executeJavaScript(`document.querySelector('[data-testid=tools-section]')?.scrollIntoView()`)
+  await screenshot(win, 'tools')
+
+  // Optional: the real tools (DDCC_GITLEAKS_EXE / DDCC_TRIVY_EXE point to downloaded programs).
+  tl.setToolTestHooks({})
+  for (const [key, envName] of [['gitleaks', 'DDCC_GITLEAKS_EXE'], ['trivy', 'DDCC_TRIVY_EXE']] as const) {
+    const exe = process.env[envName]
+    if (!exe) continue
+    expect((await call('tools:set', { key, path: exe })).data?.ok, `${key}: location not accepted`)
+    const live = (await call('tools:verify', { key })).data
+    console.log(`SMOKE_TOOLSLIVE ${key} ${live?.ok ? 'ok' : 'issues'} ${live?.ok ? live.detail : live?.error}`)
+    expect(live?.ok, `${key} live verification failed: ${live?.error}`)
+    if (live?.ok) {
+      const r = key === 'gitleaks' ? (await call('security:scanSecrets', { projectId: project.id })).data : (await call('security:scanTool', { projectId: project.id, kind: 'config' })).data
+      expect(r?.ok && (key === 'gitleaks' ? r.summary.tools.includes('Gitleaks') : r.findings.some((f: any) => /ds-?0*2$/.test(f.rule))), `${key} live run wrong: ${JSON.stringify(r).slice(0, 300)}`)
+    }
+  }
+  await call('auth:logout')
+
+  await new Promise<void>((done) => { srv.closeAllConnections(); srv.close(() => done()) })
+  await prisma.website.deleteMany({})
+  await prisma.project.delete({ where: { id: project.id } })
+  await fs.rm(root, { recursive: true, force: true })
+  await prisma.setting.deleteMany({ where: { key: 'security.tools' } })
+  console.log(`SMOKE_TOOLS ${failures.length ? 'issues' : 'ok'}`)
+  return failures
+}
+
 /** Phase 12 step 9: Monitor / Protection / Repair modes and prepared fixes. */
 async function smokeTestModes(win: BrowserWindow): Promise<string[]> {
   const failures: string[] = []
@@ -3130,6 +3313,7 @@ async function smokeTestDatabase(win: BrowserWindow): Promise<string[]> {
   if (restarted.state === 'running') failures.push(...(await smokeTestAlerts(win)).map((f) => `alerts: ${f}`))
   if (restarted.state === 'running') failures.push(...(await smokeTestReports(win)).map((f) => `reports: ${f}`))
   if (restarted.state === 'running') failures.push(...(await smokeTestModes(win)).map((f) => `modes: ${f}`))
+  if (restarted.state === 'running') failures.push(...(await smokeTestTools(win)).map((f) => `tools: ${f}`))
 
   const stoppedAgain = await stopDatabase()
   if (stoppedAgain.state !== 'stopped') failures.push('database did not stop after restart')
@@ -3260,6 +3444,11 @@ function registerHandlers(): void {
   handle('websites:history', (req) => websiteHistory(req))
   handle('websites:setMode', (req, { actor }) => setWebsiteMode(actor!, req))
   handle('websites:repairPlan', (req) => websiteRepairPlan(req))
+  handle('websites:zapScan', (req, { actor }) => zapScanWebsite(actor!, req))
+  handle('security:scanTool', (req, { actor }) => scanProjectWithTool(actor!, req?.kind === 'malware' ? 'malware' : 'config', req))
+  handle('tools:list', () => toolsReport())
+  handle('tools:verify', (req, { actor }) => verifyTool(actor!, req))
+  handle('tools:set', (req, { actor }) => setTool(actor!, req))
   handle('alerts:centre', () => alertCentre())
   handle('alerts:saveSettings', (req, { actor }) => saveAlertSettings(actor!, req))
   handle('alerts:markRead', (req) => markAlertsRead(req))
@@ -3327,6 +3516,9 @@ if (!app.requestSingleInstanceLock()) {
       scanProject: async (id) => {
         await scanProjectSecrets(null, { projectId: id })
         await scanProjectPackages(null, { projectId: id })
+        // Optional tools take part only when installed and verified (otherwise these return a message and save nothing).
+        await scanProjectWithTool(null, 'config', { projectId: id })
+        await scanProjectWithTool(null, 'malware', { projectId: id })
       }
     })
 

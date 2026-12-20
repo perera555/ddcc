@@ -415,6 +415,7 @@ function SiteDetails({ s, findings, busy, onCheckAgain, onClose }: { s: WebsiteR
           </>
         )}
         {s.mode === 'REPAIR' && c && <RepairPlanView s={s} busy={busy} onCheckAgain={onCheckAgain} />}
+        {!s.archived && <ZapSection s={s} />}
         {history.length > 0 && (
           <div className="mt-4">
             <h4 className="mb-1 text-sm font-semibold">History (last {history.length} checks)</h4>
@@ -440,6 +441,57 @@ function SiteDetails({ s, findings, busy, onCheckAgain, onClose }: { s: WebsiteR
           </div>
         )}
       </div>
+    </div>
+  )
+}
+
+/** OWASP ZAP baseline (passive) scan, when ZAP is installed and verified. */
+function ZapSection({ s }: { s: WebsiteRow }) {
+  const [ready, setReady] = useState<boolean | null>(null)
+  const [running, setRunning] = useState(false)
+  const [msg, setMsg] = useState<string | null>(null)
+  const [last, setLast] = useState<WebsiteRow['lastZap']>(s.lastZap)
+  const [findings, setFindings] = useState<FindingRow[] | null>(null)
+  useEffect(() => {
+    void callBackend('tools:list').then((r) => r.ok && setReady(r.data.tools.some((t) => t.key === 'zap' && t.status === 'verified' && t.enabled)))
+  }, [])
+  useEffect(() => {
+    if (!last) return
+    void callBackend('security:findings', { scanId: last.scanId }).then((r) => r.ok && setFindings(r.data))
+  }, [last])
+  const runScan = async (): Promise<void> => {
+    setRunning(true)
+    setMsg('ZAP is looking at the site (up to about 3 minutes)…')
+    const r = await callBackend('websites:zapScan', { id: s.id })
+    setRunning(false)
+    if (!r.ok) setMsg(r.error)
+    else if (!r.data.ok) setMsg(r.data.error)
+    else {
+      setMsg(null)
+      setLast(r.data.website.lastZap)
+      setFindings(r.data.findings)
+    }
+  }
+  return (
+    <div className="mt-4" data-testid="website-zap">
+      <div className="mb-1 flex items-center gap-2">
+        <h4 className="text-sm font-semibold">OWASP ZAP baseline</h4>
+        {last && (
+          <span className="text-xs text-slate-400">
+            Last {new Date(last.at).toLocaleString()} · {last.urls} page(s)
+          </span>
+        )}
+        <button className="btn-secondary ml-auto text-xs" disabled={!ready || running} onClick={() => void runScan()} data-testid="website-zap-run">
+          {running ? 'Scanning…' : last ? 'Scan again' : 'Run ZAP baseline scan'}
+        </button>
+      </div>
+      <p className="text-xs text-slate-400">
+        {ready === false
+          ? 'Needs OWASP ZAP: install and verify it in Security › Tools.'
+          : 'ZAP browses the site like a visitor for up to 2 minutes and reports what it sees. It sends no attacks.'}
+      </p>
+      {msg && <p className="mt-1 text-xs text-amber-300">{msg}</p>}
+      {last && findings && <FindingsTable findings={findings} whereLabel="" />}
     </div>
   )
 }

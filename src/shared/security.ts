@@ -89,10 +89,13 @@ export interface FindingRow {
 }
 
 /** Project scan kinds (website checks are kind "website", stored per website). */
-export type ScanKind = 'secrets' | 'packages'
-export const SCAN_KINDS: Array<{ key: ScanKind; label: string; button: string }> = [
+export type ScanKind = 'secrets' | 'packages' | 'config' | 'malware'
+/** "tool": needs that optional tool to be installed and verified (Security › Tools). */
+export const SCAN_KINDS: Array<{ key: ScanKind; label: string; button: string; tool?: import('./tools').ToolKey }> = [
   { key: 'secrets', label: 'Secrets in files', button: 'Scan' },
-  { key: 'packages', label: 'Package vulnerabilities', button: 'Check packages' }
+  { key: 'packages', label: 'Package vulnerabilities', button: 'Check packages' },
+  { key: 'config', label: 'Config files (Trivy)', button: 'Check config', tool: 'trivy' },
+  { key: 'malware', label: 'Malware (ClamAV)', button: 'Scan for malware', tool: 'clamav' }
 ]
 
 export interface ScanSummary {
@@ -111,6 +114,8 @@ export interface ScanSummary {
   advisories?: number
   /** Things that could not be checked, in plain words. */
   notes?: string[]
+  /** Optional tools that took part, e.g. "Gitleaks 8.30.1". */
+  tools?: string[]
   /** Website check: what the site answered. */
   site?: import('./websites').SiteCheckSummary
 }

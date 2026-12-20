@@ -7,6 +7,7 @@ import type { FindingRow, ProjectScanRow, ScanKind, ScanRunResult, ScanSummary, 
 import type { Actor } from '../auth/auth-service'
 import { getPrisma } from '../database/client'
 import { alertAfterProjectScan } from './alerts'
+import { readyTool, runClamscan, runGitleaks, runTrivyConfig } from './tools'
 import { checkWithOsv, collectPackages } from './package-scan'
 import { gitIgnores, scanFolder, trackedByGit, type SecretHit } from './secret-scan'
 
@@ -78,8 +79,23 @@ export async function scanProjectSecrets(actor: Actor | null, req: { projectId?:
     const started = new Date()
     const folder = await scanFolder(p.root)
     const hits = [...(await envProtection(p.root, folder.envFiles)), ...folder.hits]
-    const r = await saveScan(actor, p.project, 'secrets', started, hits, { filesChecked: folder.filesChecked, truncated: folder.truncated, envFiles: folder.envFiles }, 'security.secretScan', {
-      files: folder.filesChecked
+    // Gitleaks, when installed and verified: its extra findings are added (same file and line are reported once).
+    const notes: string[] = []
+    const tools: string[] = []
+    const gl = await readyTool('gitleaks')
+    if (gl) {
+      try {
+        const seen = new Set(hits.map((h) => `${h.file}|${h.line}`))
+        const extra = (await runGitleaks(gl, p.root)).filter((h) => !seen.has(`${h.file}|${h.line}`) && !/(^|\/)\.env(\.|$)/.test(h.file))
+        hits.push(...extra)
+        tools.push('Gitleaks')
+      } catch (e) {
+        notes.push(`Gitleaks could not finish, so only DDCC's own patterns were used: ${e instanceof Error ? e.message : String(e)}`)
+      }
+    }
+    const r = await saveScan(actor, p.project, 'secrets', started, hits, { filesChecked: folder.filesChecked, truncated: folder.truncated, envFiles: folder.envFiles, notes, tools }, 'security.secretScan', {
+      files: folder.filesChecked,
+      tools
     })
     if (r.ok) await alertAfterProjectScan(p.project, 'secrets', r.scanId, r.findings).catch(() => 0)
     return r
@@ -127,13 +143,48 @@ export async function scanProjectPackages(actor: Actor | null, req: { projectId?
   }
 }
 
+/**
+ * Optional-tool checks of a project folder: Trivy (config files) and ClamAV (malware). Read-only;
+ * only run when the tool passed verification in Security › Tools.
+ */
+export async function scanProjectWithTool(actor: Actor | null, kind: 'config' | 'malware', req: { projectId?: unknown } | undefined): Promise<ScanRunResult> {
+  const p = await projectFolder(req)
+  if ('error' in p) return { ok: false, error: p.error }
+  const toolKey = kind === 'config' ? 'trivy' : 'clamav'
+  const tool = await readyTool(toolKey)
+  if (!tool) return { ok: false, error: `${kind === 'config' ? 'Trivy' : 'ClamAV'} is not installed and verified yet. Open Security › Tools to install and verify it.` }
+  const key = `${kind}|${p.project.id}`
+  if (running.has(key)) return { ok: false, error: 'This check is already running for this project.' }
+  running.add(key)
+  try {
+    const started = new Date()
+    let hits: SecretHit[]
+    let files = 0
+    try {
+      if (kind === 'config') {
+        const r = await runTrivyConfig(tool, p.root)
+        hits = r.hits
+        files = r.files
+      } else hits = await runClamscan(tool, p.root)
+    } catch (e) {
+      return { ok: false, error: `${e instanceof Error ? e.message : String(e)} Nothing was saved.` }
+    }
+    const label = kind === 'config' ? 'Trivy' : 'ClamAV'
+    const r = await saveScan(actor, p.project, kind, started, hits, { filesChecked: files, truncated: false, tools: [label] }, kind === 'config' ? 'security.configScan' : 'security.malwareScan', { tool: label })
+    if (r.ok) await alertAfterProjectScan(p.project, kind, r.scanId, r.findings).catch(() => 0)
+    return r
+  } finally {
+    running.delete(key)
+  }
+}
+
 /** What a scan belongs to: a project (secrets, packages) or a website (website checks). */
 export type ScanTarget = { id: string; name: string; type?: 'Project' | 'Website' }
 
 export async function saveScan(
   actor: Actor | null,
   project: ScanTarget,
-  kind: ScanKind | 'website',
+  kind: ScanKind | 'website' | 'zap',
   started: Date,
   hits: SecretHit[],
   extra: Omit<ScanSummary, 'counts' | 'newCount' | 'resolvedCount'>,

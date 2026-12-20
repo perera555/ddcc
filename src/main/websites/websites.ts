@@ -22,6 +22,7 @@ import { getPrisma } from '../database/client'
 import { alertAfterWebsiteCheck } from '../security/alerts'
 import { projectScans, saveScan, scanFindings } from '../security/scans'
 import { buildRepairPlan } from './repair'
+import { readyTool, runZapBaseline } from '../security/tools'
 import { checkSite } from './site-check'
 
 type Fail = { ok: false; error: string; field?: keyof WebsiteInput }
@@ -65,14 +66,15 @@ async function toRows(sites: WebsiteRecord[]): Promise<WebsiteRow[]> {
   const scans = sites.some((s) => s.projectId) ? await projectScans() : []
   const ids = sites.map((s) => s.id)
   const since = new Date(Date.now() - 30 * 86400000)
-  const [latest, recent] = await Promise.all([
+  const [latest, recent, zaps] = await Promise.all([
     prisma.securityScan.findMany({
       where: { kind: 'website', ok: true, websiteId: { in: ids } },
       orderBy: { startedAt: 'desc' },
       distinct: ['websiteId'],
       select: { id: true, websiteId: true, startedAt: true, summary: true }
     }),
-    prisma.securityScan.findMany({ where: { kind: 'website', ok: true, websiteId: { in: ids }, startedAt: { gte: since } }, select: { websiteId: true, summary: true }, take: 50000 })
+    prisma.securityScan.findMany({ where: { kind: 'website', ok: true, websiteId: { in: ids }, startedAt: { gte: since } }, select: { websiteId: true, summary: true }, take: 50000 }),
+    prisma.securityScan.findMany({ where: { kind: 'zap', ok: true, websiteId: { in: ids } }, orderBy: { startedAt: 'desc' }, distinct: ['websiteId'], select: { id: true, websiteId: true, startedAt: true, summary: true } })
   ])
   return sites.map((s) => {
     const last = latest.find((x) => x.websiteId === s.id)
@@ -82,11 +84,14 @@ async function toRows(sites: WebsiteRecord[]): Promise<WebsiteRow[]> {
     const mine = recent.filter((x) => x.websiteId === s.id).map((x) => (x.summary as ScanSummary | null)?.site).filter((x): x is SiteCheckSummary => !!x)
     const times = mine.map((x) => x.responseMs).filter((x): x is number => typeof x === 'number')
     const uptime = mine.length ? { checks: mine.length, up: mine.filter((x) => x.status !== 'down').length, avgMs: times.length ? Math.round(times.reduce((a, b) => a + b, 0) / times.length) : null } : null
-    return { ...rowOf(s, scans), lastCheck, uptime }
+    const z = zaps.find((x) => x.websiteId === s.id)
+    const zs = (z?.summary ?? null) as ScanSummary | null
+    const lastZap: WebsiteRow['lastZap'] = z && zs ? { scanId: z.id, at: z.startedAt.toISOString(), counts: zs.counts, urls: zs.filesChecked, newCount: zs.newCount } : null
+    return { ...rowOf(s, scans), lastCheck, lastZap, uptime }
   })
 }
 
-function rowOf(s: WebsiteRecord, scans: Awaited<ReturnType<typeof projectScans>>): Omit<WebsiteRow, 'lastCheck' | 'uptime'> {
+function rowOf(s: WebsiteRecord, scans: Awaited<ReturnType<typeof projectScans>>): Omit<WebsiteRow, 'lastCheck' | 'lastZap' | 'uptime'> {
   {
     const scan = scans.find((p) => p.projectId === s.projectId)
     let projectFindings: WebsiteRow['projectFindings'] = null
@@ -232,6 +237,40 @@ export async function websiteRepairPlan(req: { id?: unknown } | undefined): Prom
 }
 
 const checking = new Set<string>()
+
+/**
+ * OWASP ZAP baseline scan of a site the administrator confirmed they own: ZAP browses it for up to
+ * 2 minutes and reports what it sees (passive). No attack requests. Only when ZAP passed verification.
+ */
+export async function zapScanWebsite(actor: Actor, req: { id?: unknown } | undefined): Promise<WebsiteCheckResult> {
+  const prisma = getPrisma()
+  const site = await prisma.website.findUnique({ where: { id: String(req?.id ?? '') }, include })
+  if (!site) return { ok: false, error: 'Website not found.' }
+  if (site.archivedAt) return { ok: false, error: 'This website is archived. Restore it before scanning it.' }
+  if (!site.ownershipConfirmedAt) return { ok: false, error: 'Ownership of this website has not been confirmed, so DDCC will not scan it.' }
+  const zap = await readyTool('zap')
+  if (!zap) return { ok: false, error: 'OWASP ZAP is not installed and verified yet. Open Security › Tools to install and verify it.' }
+  const key = `zap|${site.id}`
+  if (checking.has(key)) return { ok: false, error: 'A ZAP scan of this website is already running.' }
+  checking.add(key)
+  try {
+    const started = new Date()
+    let res: Awaited<ReturnType<typeof runZapBaseline>>
+    try {
+      res = await runZapBaseline(zap, site.url, site.id)
+    } catch (e) {
+      return { ok: false, error: `${e instanceof Error ? e.message : String(e)} Nothing was saved.` }
+    }
+    const saved = await saveScan(actor, { id: site.id, name: site.name, type: 'Website' }, 'zap', started, res.hits, { filesChecked: res.urls, truncated: false, tools: ['OWASP ZAP (baseline, passive)'] }, 'website.zapScan', {
+      url: site.url,
+      pages: res.urls
+    })
+    if (!saved.ok) return saved
+    return { ok: true, scanId: saved.scanId, findings: saved.findings, website: (await toRows([site]))[0]! }
+  } finally {
+    checking.delete(key)
+  }
+}
 
 /** Checks one website now (status, timing, http→https, security headers) and saves the result as history. */
 export async function checkWebsite(actor: Actor | null, req: { id?: unknown } | undefined): Promise<WebsiteCheckResult> {

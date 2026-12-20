@@ -147,7 +147,7 @@ export default function SystemPanel() {
   )
 }
 
-function JobList({ jobs }: { jobs: InstallJob[] }) {
+export function JobList({ jobs }: { jobs: InstallJob[] }) {
   return (
     <div className="space-y-2" data-testid="install-jobs">
       {jobs.map((j) => (
@@ -175,7 +175,7 @@ function JobList({ jobs }: { jobs: InstallJob[] }) {
   )
 }
 
-function FixDialog(props: { runtimeKey: string; installRunning: boolean; onClose: () => void; onStarted: (job: InstallJob) => void }) {
+export function FixDialog(props: { runtimeKey: string; installRunning: boolean; onClose: () => void; onStarted: (job: InstallJob) => void }) {
   const [plan, setPlan] = useState<FixPlan | null>(null)
   const [message, setMessage] = useState<string | null>(null)
   const [accept, setAccept] = useState(false)

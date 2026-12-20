@@ -11,6 +11,7 @@ import type { AddProjectInput, AddProjectResult, CloneJob, CloneRequest, Project
 import type { DatabaseCentreResult } from './databases'
 import type { AlertCentre, AlertSettings } from './alerts'
 import type { ReportRequest, ReportResult } from './reports'
+import type { ToolKey, ToolsReport, ToolVerifyResult } from './tools'
 import type { ProtectionModeKey, RepairPlanResult, WebsiteCheckResult, WebsiteHistoryRow, WebsiteInput, WebsiteResult, WebsiteRow, WebsiteUpdate } from './websites'
 import type {
   AddExternalResult,
@@ -233,6 +234,11 @@ export interface IpcContract {
   'websites:history': { request: { id: string }; response: WebsiteHistoryRow[] }
   'websites:setMode': { request: { id: string; mode: ProtectionModeKey }; response: ActionResult }
   'websites:repairPlan': { request: { id: string }; response: RepairPlanResult }
+  'websites:zapScan': { request: { id: string }; response: WebsiteCheckResult }
+  'security:scanTool': { request: { projectId: string; kind: 'config' | 'malware' }; response: ScanRunResult }
+  'tools:list': { request: void; response: ToolsReport }
+  'tools:verify': { request: { key: ToolKey }; response: ToolVerifyResult }
+  'tools:set': { request: { key: ToolKey; enabled?: boolean; path?: string | null }; response: ActionResult }
   'alerts:centre': { request: void; response: AlertCentre }
   'alerts:saveSettings': { request: Partial<AlertSettings>; response: ActionResult }
   'alerts:markRead': { request: { ids?: string[] }; response: ActionResult }
@@ -324,6 +330,11 @@ export const IPC_ACCESS: Readonly<Record<IpcChannel, Access>> = {
   'websites:history': 'admin',
   'websites:setMode': 'admin',
   'websites:repairPlan': 'admin',
+  'websites:zapScan': 'admin',
+  'security:scanTool': 'admin',
+  'tools:list': 'admin',
+  'tools:verify': 'admin',
+  'tools:set': 'admin',
   'alerts:centre': 'admin',
   'alerts:saveSettings': 'admin',
   'alerts:markRead': 'admin',

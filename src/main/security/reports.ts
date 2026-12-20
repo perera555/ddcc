@@ -68,12 +68,15 @@ export async function reportData(actor: Actor, req: ReportRequest): Promise<Repo
       }
       const up = await prisma.securityScan.findMany({ where: { websiteId: site.id, kind: 'website', startedAt: { gte: since } }, select: { summary: true } })
       if (up.length) facts.push(`Uptime (30 days): ${up.filter((u) => (u.summary as ScanSummary | null)?.site?.status !== 'down').length} of ${up.length} checks answered`)
+      const z = await latest({ websiteId: site.id, kind: 'zap' })
+      const checks: ReportSection['checks'] = [{ label: 'Website check', at: s?.startedAt.toISOString() ?? null, facts: s ? facts : ['Not checked yet.'] }]
+      if (z) checks.push({ label: 'OWASP ZAP baseline (passive)', at: z.startedAt.toISOString(), facts: [`${z.summary?.filesChecked ?? 0} page(s) looked at`] })
       sections.push({
         type: 'Website',
         name: site.name,
-        subtitle: `${site.url} · ${site.environment.toLowerCase()}${site.hosting ? ` · ${site.hosting}` : ''}${site.archivedAt ? ' · archived' : ''}`,
-        checks: [{ label: 'Website check', at: s?.startedAt.toISOString() ?? null, facts: s ? facts : ['Not checked yet.'] }],
-        findings: (s?.findings ?? []).map((f) => ({ severity: f.severity, title: f.title, where: f.file ?? site.url, evidence: f.evidence, recommendation: f.recommendation })).sort(sortF)
+        subtitle: `${site.url} · ${site.environment.toLowerCase()} · ${site.mode.toLowerCase()} mode${site.hosting ? ` · ${site.hosting}` : ''}${site.archivedAt ? ' · archived' : ''}`,
+        checks,
+        findings: [...(s?.findings ?? []), ...(z?.findings ?? [])].map((f) => ({ severity: f.severity, title: f.title, where: f.file ?? site.url, evidence: f.evidence, recommendation: f.recommendation })).sort(sortF)
       })
     }
   }
@@ -86,11 +89,17 @@ export async function reportData(actor: Actor, req: ReportRequest): Promise<Repo
       for (const k of SCAN_KINDS) {
         const s = await latest({ projectId: p.id, kind: k.key })
         const facts: string[] = []
-        if (!s) facts.push('Not run yet.')
+        if (!s) {
+          if (k.tool) continue
+          facts.push('Not run yet.')
+        } else if (k.key === 'config') facts.push(`${s.summary?.filesChecked ?? 0} config file(s) checked with Trivy`)
+        else if (k.key === 'malware') facts.push('Folder scanned with ClamAV')
         else if (k.key === 'secrets') facts.push(`${s.summary?.filesChecked ?? 0} files checked${s.summary?.truncated ? ' (limit reached; not every file was checked)' : ''}${s.summary?.envFiles?.length ? `; .env files found (not opened): ${s.summary.envFiles.length}` : ''}`)
         else facts.push(`${s.summary?.packages ?? 0} packages from ${s.summary?.lockFiles?.length ?? 0} lock file(s) checked against OSV.dev`, ...(s.summary?.notes ?? []))
         sec.checks.push({ label: k.label, at: s?.startedAt.toISOString() ?? null, facts })
-        for (const f of s?.findings ?? []) sec.findings.push({ severity: f.severity, title: `${k.key === 'secrets' ? 'Secret' : 'Package'}: ${f.title}`, where: f.file ? `${f.file}${f.line ? `:${f.line}` : ''}` : p.name, evidence: f.evidence, recommendation: f.recommendation })
+        if (s?.summary?.tools?.length) facts.push(`Tools used: ${s.summary.tools.join(', ')}`)
+        const prefix = { secrets: 'Secret', packages: 'Package', config: 'Config', malware: 'Malware' }[k.key]
+        for (const f of s?.findings ?? []) sec.findings.push({ severity: f.severity, title: `${prefix}: ${f.title}`, where: f.file ? `${f.file}${f.line ? `:${f.line}` : ''}` : p.name, evidence: f.evidence, recommendation: f.recommendation })
       }
       sec.findings.sort(sortF)
       sections.push(sec)

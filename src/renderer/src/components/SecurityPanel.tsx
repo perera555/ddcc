@@ -4,6 +4,9 @@ import type { AuditRow, CheckStatus, FindingRow, ProjectScanRow, ScanInfo, ScanK
 import { FindingsTable, SEV_CLS } from './FindingsTable'
 import { ALERT_RULES, PROJECT_INTERVALS, WEBSITE_INTERVALS, intervalLabel, type AlertCentre, type AlertSettings } from '../../../shared/alerts'
 import { REPORT_FORMATS, type ReportFormat, type ReportScope } from '../../../shared/reports'
+import { TOOLS, type ToolKey, type ToolRow, type ToolsReport } from '../../../shared/tools'
+import type { InstallJob } from '../../../shared/runtimes'
+import { FixDialog, JobList } from './SystemPanel'
 import { callBackend } from '../lib/backend'
 
 const STATUS: Record<CheckStatus, { icon: string; word: string; cls: string }> = {
@@ -125,6 +128,8 @@ export default function SecurityPanel() {
             </div>
           )}
 
+          <ToolsSection />
+
           <AlertsSection />
 
           <ReportsSection />
@@ -135,6 +140,149 @@ export default function SecurityPanel() {
         </>
       )}
     </section>
+  )
+}
+
+const TOOL_STATUS: Record<ToolRow['status'], { text: string; cls: string }> = {
+  verified: { text: '✓ Verified – in use', cls: 'text-emerald-300' },
+  found: { text: 'Installed – not verified yet', cls: 'text-amber-300' },
+  changed: { text: '! Changed since verified', cls: 'text-amber-300' },
+  failed: { text: '✕ Verification failed', cls: 'text-red-400' },
+  missing: { text: 'Not installed', cls: 'text-slate-400' }
+}
+
+/** Optional open-source tools: found, verified with a real test, then used by the checks. */
+function ToolsSection() {
+  const [report, setReport] = useState<ToolsReport | null>(null)
+  const [busy, setBusy] = useState<ToolKey | null>(null)
+  const [msg, setMsg] = useState<{ key: ToolKey; text: string; error?: boolean } | null>(null)
+  const [fix, setFix] = useState<ToolKey | null>(null)
+  const [jobs, setJobs] = useState<InstallJob[]>([])
+  const [pathEdit, setPathEdit] = useState<{ key: ToolKey; value: string } | null>(null)
+  const load = useCallback(async () => {
+    const [r, j] = await Promise.all([callBackend('tools:list'), callBackend('runtimes:jobs')])
+    if (r.ok) setReport(r.data)
+    if (j.ok) setJobs(j.data.filter((x) => TOOLS.some((t) => t.key === x.key)))
+  }, [])
+  useEffect(() => {
+    void load()
+  }, [load])
+  useEffect(() => {
+    if (!jobs.some((j) => j.state === 'running')) return
+    const t = setInterval(() => void load(), 3000)
+    return () => clearInterval(t)
+  }, [jobs, load])
+
+  const verify = async (key: ToolKey): Promise<void> => {
+    setBusy(key)
+    setMsg({ key, text: key === 'zap' ? 'Verifying… ZAP takes 1–3 minutes.' : key === 'trivy' ? 'Verifying… the first run downloads Trivy\'s rules (a minute or two).' : 'Verifying…' })
+    const r = await callBackend('tools:verify', { key })
+    setBusy(null)
+    setMsg(!r.ok ? { key, text: r.error, error: true } : r.data.ok ? { key, text: `Verified: ${r.data.detail}` } : { key, text: r.data.error, error: true })
+    void load()
+  }
+  const set = async (key: ToolKey, patch: { enabled?: boolean; path?: string | null }): Promise<void> => {
+    const r = await callBackend('tools:set', { key, ...patch })
+    if (!r.ok || !r.data.ok) setMsg({ key, text: r.ok ? (r.data as { error: string }).error : r.error, error: true })
+    else setPathEdit(null)
+    void load()
+  }
+  if (!report) return null
+  return (
+    <div data-testid="tools-section">
+      <h3 className="mb-1 font-semibold">Tools</h3>
+      <p className="mb-2 text-xs text-slate-400">
+        Free, open-source tools that make the checks stronger. DDCC finds them on this computer and runs each one on a small test of its own before using it; a tool
+        that changes must be verified again. They only read project files, or visit your own website like a visitor (ZAP baseline, no attacks). Installing goes
+        through winget only after you confirm.
+      </p>
+      {jobs.length > 0 && (
+        <div className="mb-2">
+          <JobList jobs={jobs} />
+        </div>
+      )}
+      <div className="grid gap-2 md:grid-cols-2">
+        {report.tools.map((t) => (
+          <div key={t.key} className="rounded-lg border border-slate-700 bg-slate-800/60 p-3 text-sm" data-testid={`tool-${t.key}`}>
+            <div className="flex items-center gap-2">
+              <b>{t.label}</b>
+              {t.version && <span className="text-xs text-slate-400">{t.version}</span>}
+              <span className={`ml-auto text-xs ${TOOL_STATUS[t.status].cls}`} data-testid="tool-status">
+                {TOOL_STATUS[t.status].text}
+                {t.status === 'verified' && !t.enabled && ' (switched off)'}
+              </span>
+            </div>
+            <p className="mt-1 text-xs text-slate-300">{t.purpose}</p>
+            <p className="text-xs text-slate-400">
+              Used for: {t.usedFor} · Licence {t.licence}
+            </p>
+            {t.needs && <p className="text-xs text-slate-400">Needs: {t.needs}</p>}
+            {t.path && <p className="truncate text-xs text-slate-500" title={t.path}>{t.path}</p>}
+            {t.lastError && <p className="mt-1 text-xs text-red-300">{t.lastError}</p>}
+            {t.notes.map((n) => (
+              <p key={n} className="text-xs text-amber-300/90">
+                {n}
+              </p>
+            ))}
+            {msg?.key === t.key && <p className={`mt-1 text-xs ${msg.error ? 'text-red-400' : 'text-emerald-300'}`} data-testid="tool-message">{msg.text}</p>}
+            <div className="mt-2 flex flex-wrap items-center gap-2">
+              {t.status !== 'missing' && (
+                <button className="btn-primary text-xs" disabled={busy !== null} onClick={() => void verify(t.key)} data-testid="tool-verify">
+                  {busy === t.key ? 'Verifying…' : t.status === 'verified' ? 'Verify again' : 'Verify'}
+                </button>
+              )}
+              {(t.status === 'missing' || t.status === 'failed') && (
+                <button className="btn-secondary text-xs" onClick={() => setFix(t.key)} data-testid="tool-install">
+                  {t.status === 'missing' ? 'Install…' : 'How to fix'}
+                </button>
+              )}
+              <button className="btn-secondary text-xs" onClick={() => setPathEdit({ key: t.key, value: t.customPath ?? '' })}>
+                Set location
+              </button>
+              {t.status === 'verified' && (
+                <label className="flex items-center gap-1 text-xs">
+                  <input type="checkbox" checked={t.enabled} onChange={(e) => void set(t.key, { enabled: e.target.checked })} data-testid="tool-enabled" /> Use it
+                </label>
+              )}
+            </div>
+            {pathEdit?.key === t.key && (
+              <div className="mt-2 flex gap-2">
+                <input
+                  className="flex-1 rounded-md border border-slate-600 bg-slate-900 px-2 py-1 text-xs"
+                  placeholder={t.key === 'zap' ? 'C:\\Program Files\\ZAP\\Zed Attack Proxy' : `C:\\Tools\\${t.key === 'clamav' ? 'clamscan' : t.key}.exe`}
+                  value={pathEdit.value}
+                  onChange={(e) => setPathEdit({ key: t.key, value: e.target.value })}
+                />
+                <button className="btn-primary text-xs" onClick={() => void set(t.key, { path: pathEdit.value.trim() || null })}>
+                  Save
+                </button>
+                <button className="btn-secondary text-xs" onClick={() => setPathEdit(null)}>
+                  Cancel
+                </button>
+              </div>
+            )}
+          </div>
+        ))}
+      </div>
+      <div className="mt-2 space-y-1">
+        {report.serverSide.map((x) => (
+          <p key={x.label} className="text-xs text-slate-400">
+            <b className="text-slate-300">{x.label}:</b> {x.detail}
+          </p>
+        ))}
+      </div>
+      {fix && (
+        <FixDialog
+          runtimeKey={fix}
+          installRunning={jobs.some((j) => j.state === 'running')}
+          onClose={() => setFix(null)}
+          onStarted={(job) => {
+            setFix(null)
+            setJobs([job, ...jobs])
+          }}
+        />
+      )}
+    </div>
   )
 }
 
@@ -316,9 +464,11 @@ function ProjectScans({ onScanned }: { onScanned: () => void }) {
   const [error, setError] = useState<string | null>(null)
   const [open, setOpen] = useState<{ key: string; findings: FindingRow[] } | null>(null)
 
+  const [ready, setReady] = useState<Partial<Record<ToolKey, boolean>>>({})
   const load = useCallback(async () => {
-    const r = await callBackend('security:projectScans')
+    const [r, t] = await Promise.all([callBackend('security:projectScans'), callBackend('tools:list')])
     if (r.ok) setRows(r.data)
+    if (t.ok) setReady(Object.fromEntries(t.data.tools.map((x) => [x.key, x.status === 'verified' && x.enabled])))
   }, [])
   useEffect(() => {
     void load()
@@ -328,7 +478,10 @@ function ProjectScans({ onScanned }: { onScanned: () => void }) {
     const key = `${projectId}|${kind}`
     setBusy(key)
     setError(null)
-    const r = await callBackend(kind === 'secrets' ? 'security:scanSecrets' : 'security:scanPackages', { projectId })
+    const r =
+      kind === 'config' || kind === 'malware'
+        ? await callBackend('security:scanTool', { projectId, kind })
+        : await callBackend(kind === 'secrets' ? 'security:scanSecrets' : 'security:scanPackages', { projectId })
     setBusy(null)
     if (!r.ok) setError(r.error)
     else if (!r.data.ok) setError(r.data.error)
@@ -365,8 +518,9 @@ function ProjectScans({ onScanned }: { onScanned: () => void }) {
               <span className="font-medium">{p.projectName}</span>
               {!p.folderFound && <span className="text-xs text-amber-300">folder not found</span>}
             </div>
-            {SCAN_KINDS.map(({ key: kind, label, button }) => {
+            {SCAN_KINDS.map(({ key: kind, label, button, tool }) => {
               const info = p.last[kind]
+              const toolReady = !tool || ready[tool]
               const s = info?.summary
               const total = s ? Object.values(s.counts).reduce((a, b) => a + b, 0) : 0
               const k = `${p.projectId}|${kind}`
@@ -376,8 +530,10 @@ function ProjectScans({ onScanned }: { onScanned: () => void }) {
                     <span className="w-44 shrink-0 text-slate-300">{label}</span>
                     <span className="mr-auto text-xs text-slate-400">
                       {info
-                        ? `Last ${new Date(info.at).toLocaleString()} · ${kind === 'packages' ? `${s?.packages ?? 0} packages in ${s?.filesChecked ?? 0} lock file(s)` : `${s?.filesChecked ?? 0} files`}`
-                        : 'Never checked'}
+                        ? `Last ${new Date(info.at).toLocaleString()} · ${kind === 'packages' ? `${s?.packages ?? 0} packages in ${s?.filesChecked ?? 0} lock file(s)` : kind === 'malware' ? 'folder scanned' : kind === 'config' ? `${s?.filesChecked ?? 0} config file(s)` : `${s?.filesChecked ?? 0} files`}${s?.tools?.length ? ` · with ${s.tools.join(', ')}` : ''}`
+                        : toolReady
+                          ? 'Never checked'
+                          : `Needs ${TOOLS.find((t) => t.key === tool)?.label} – install and verify it under Tools above`}
                     </span>
                     {s &&
                       SEVERITIES.filter((x) => s.counts[x.key] > 0).map((x) => (
@@ -391,7 +547,7 @@ function ProjectScans({ onScanned }: { onScanned: () => void }) {
                         {open?.key === k ? 'Hide' : 'Show findings'}
                       </button>
                     )}
-                    <button className="btn-primary text-xs" disabled={busy !== null || !p.folderFound} onClick={() => void scan(p.projectId, kind)} data-testid="scan-run">
+                    <button className="btn-primary text-xs" disabled={busy !== null || !p.folderFound || !toolReady} onClick={() => void scan(p.projectId, kind)} data-testid="scan-run">
                       {busy === k ? 'Checking…' : info ? `${button} again` : button}
                     </button>
                   </div>

@@ -82,6 +82,8 @@ export interface WebsiteRow {
   projectFindings: { counts: Record<SeverityKey, number>; checkedAt: string | null; kinds: string[] } | null
   /** Latest website check (real results only), null until checked. */
   lastCheck: { scanId: string; at: string; site: SiteCheckSummary; counts: Record<SeverityKey, number>; newCount: number; resolvedCount: number } | null
+  /** Latest OWASP ZAP baseline scan (only when ZAP is installed and verified). */
+  lastZap: { scanId: string; at: string; counts: Record<SeverityKey, number>; urls: number; newCount: number } | null
   /** Checks in the last 30 days. */
   uptime: { checks: number; up: number; avgMs: number | null } | null
 }

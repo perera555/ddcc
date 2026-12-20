@@ -14,6 +14,8 @@ import type { Actor } from '../auth/auth-service'
 import { installCommandLine, INSTALLS, runAllowed, runInstall, type AllowedCommand, type AllowedInstall, type InstallResult } from '../core/safe-exec'
 import { getPrisma } from '../database/client'
 import { getDbStatus } from '../database/postgres-manager'
+import type { ToolKey } from '../../shared/tools'
+import { toolPresence } from '../security/tools'
 
 interface Check {
   key: string
@@ -22,6 +24,8 @@ interface Check {
   commands: AllowedCommand[]
   required: boolean
   minVersion: string | null
+  /** Optional security tool: found through the security centre's own search (known install folders too). */
+  tool?: ToolKey
 }
 
 /** Tools DDCC looks for. Each is checked with a fixed "version" command from the allowlist. */
@@ -37,6 +41,15 @@ const CHECKS: Check[] = [
   { key: 'dotnet', label: '.NET SDK', purpose: 'Builds C# / .NET projects', commands: ['dotnet.version'], required: false, minVersion: '10.0' },
   { key: 'docker', label: 'Docker', purpose: 'Optional: runs projects in containers', commands: ['docker.version'], required: false, minVersion: null }
 ]
+
+/** Optional security tools (Security › Tools). Not part of the System tab list; installable from the security centre. */
+const TOOL_CHECKS: Check[] = [
+  { key: 'gitleaks', label: 'Gitleaks', purpose: 'Finds secrets in project files', commands: [], required: false, minVersion: '8.19', tool: 'gitleaks' },
+  { key: 'trivy', label: 'Trivy', purpose: 'Finds risky settings in config files', commands: [], required: false, minVersion: null, tool: 'trivy' },
+  { key: 'clamav', label: 'ClamAV', purpose: 'Looks for malware in project folders', commands: [], required: false, minVersion: null, tool: 'clamav' },
+  { key: 'zap', label: 'OWASP ZAP', purpose: 'Passive website scan (baseline)', commands: [], required: false, minVersion: null, tool: 'zap' }
+]
+const ALL_CHECKS = (): Check[] => [...CHECKS, ...TOOL_CHECKS]
 
 const AFTER_INSTALL = 'When it has finished, close and reopen DDCC (Windows only gives the new PATH to programs started afterwards), then press "Check again".'
 
@@ -59,6 +72,17 @@ const FIXES: Record<string, { url: string; install: AllowedInstall | null; extra
   },
   java: { url: 'https://adoptium.net/temurin/releases/', install: 'install.java', extra: ['Temurin 21 (LTS) is a free, open-source Java build.'] },
   dotnet: { url: 'https://dotnet.microsoft.com/download', install: 'install.dotnet', extra: ['Install the SDK (not only the runtime).'] },
+  gitleaks: { url: 'https://github.com/gitleaks/gitleaks/releases', install: 'install.gitleaks', extra: ['Then press "Verify" in Security › Tools: DDCC runs it on a small test before using it.'] },
+  trivy: { url: 'https://trivy.dev/latest/getting-started/installation/', install: 'install.trivy', extra: ['Then press "Verify" in Security › Tools. The first run downloads its rule set from the internet.'] },
+  clamav: {
+    url: 'https://docs.clamav.net/manual/Installing/Windows.html',
+    install: 'install.clamav',
+    extra: [
+      'After installing, set up its update tool once: in the ClamAV folder copy conf_examples\\freshclam.conf.sample to freshclam.conf, delete the line "Example", then run freshclam.exe to download the virus database.',
+      'Then press "Verify" in Security › Tools.'
+    ]
+  },
+  zap: { url: 'https://www.zaproxy.org/download/', install: 'install.zap', extra: ['ZAP needs Java 17 or newer (see the System tab).', 'Then press "Verify" in Security › Tools.'] },
   docker: {
     url: 'https://docs.docker.com/desktop/setup/install/windows-install/',
     install: 'install.docker',
@@ -101,6 +125,10 @@ function info(c: Check, found: boolean, version: string | null, path: string | n
 }
 
 async function check(c: Check): Promise<RuntimeInfo> {
+  if (c.tool) {
+    const t = await toolPresence(c.tool)
+    return t ? info(c, !!t.version, t.version, t.path, t.version ? null : t.error) : info(c, false, null, null, 'Not installed (or not in a known folder).')
+  }
   let storeStub: string | null = null
   let failed: { path: string; error: string | null } | null = null
   for (const command of c.commands) {
@@ -184,7 +212,7 @@ export type FixPlanResult = { ok: true; plan: FixPlan } | { ok: false; error: st
 
 /** Looks again at one tool and explains how to fix it. Changes nothing. */
 export async function getFixPlan(actor: Actor, req: { key?: unknown } | undefined): Promise<FixPlanResult> {
-  const c = CHECKS.find((x) => x.key === req?.key)
+  const c = ALL_CHECKS().find((x) => x.key === req?.key)
   const fix = c ? FIXES[c.key] : undefined
   if (!c || !fix) return { ok: false, error: 'Unknown runtime.' }
   const [r, winget] = await Promise.all([check(c), detectWinget()])
@@ -252,7 +280,7 @@ export async function startInstall(actor: Actor, req: Partial<InstallRequest> | 
   }
   if (req?.acceptLicence !== true) return { ok: false, error: 'Tick the box to accept the package licence first.' }
   if (jobs.some((j) => j.state === 'running')) return { ok: false, error: 'Another installation is still running. Wait for it to finish.' }
-  const c = CHECKS.find((x) => x.key === key)
+  const c = ALL_CHECKS().find((x) => x.key === key)
   const installId = FIXES[key]?.install
   if (!c || !installId) return { ok: false, error: 'DDCC does not install this tool automatically.' }
   tokens.delete(token)
