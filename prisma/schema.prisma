@@ -244,6 +244,35 @@ model Project {
   apps          AppUnit[]
   databases     ProjectDatabase[]
   securityScans SecurityScan[]
+  websites      Website[]
+}
+
+enum SiteEnvironment {
+  PRODUCTION
+  STAGING
+  DEVELOPMENT
+  OTHER
+}
+
+/// A website the administrator manages. Checks (later steps) only run on sites whose ownership was confirmed.
+model Website {
+  id                     String          @id @default(cuid())
+  name                   String
+  url                    String          @unique // normalised: lower-case scheme and host, no trailing slash, no query
+  domain                 String // host name, lower case
+  environment            SiteEnvironment @default(PRODUCTION)
+  hosting                String? // Vercel, Cloudflare, VPS… (free text from a list)
+  projectId              String?
+  project                Project?        @relation(fields: [projectId], references: [id], onDelete: SetNull)
+  notes                  String?
+  ownershipConfirmedAt   DateTime
+  ownershipConfirmedById String?
+  createdById            String?
+  archivedAt             DateTime?
+  createdAt              DateTime        @default(now())
+  updatedAt              DateTime        @updatedAt
+
+  @@index([domain])
 }
 
 enum Severity {

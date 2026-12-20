@@ -21,6 +21,7 @@ import { getUserDetail } from './users/user-detail'
 import { adminOverview, markNotificationsRead, userOverview } from './users/overview'
 import { auditLog, endSession, recordWindowPreferences, securityReport, unlockSignIn } from './security/security'
 import { projectScans, scanFindings, scanProjectPackages, scanProjectSecrets } from './security/scans'
+import { addWebsite, listWebsites, openWebsite, setWebsiteArchived, updateWebsite } from './websites/websites'
 import { addProject, listCloneJobs, listProjects, pickFolder, scanProject, startClone } from './projects/projects'
 import { detectRuntimes, getFixPlan, listInstallJobs, openDownloadPage, startInstall } from './system/runtimes'
 import { inspectDatabases } from './database/inspector'
@@ -2022,6 +2023,152 @@ async function smokeTestPackageScan(win: BrowserWindow): Promise<string[]> {
   return failures
 }
 
+/** Phase 12 step 4: websites registry and dashboard. */
+async function smokeTestWebsites(win: BrowserWindow): Promise<string[]> {
+  const failures: string[] = []
+  const call = (channel: string, req?: unknown): Promise<any> =>
+    win.webContents.executeJavaScript(`window.ddcc.invoke(${JSON.stringify(channel)}, ${JSON.stringify(req ?? null)})`)
+  const expect = (cond: boolean, msg: string): void => {
+    if (!cond) failures.push(msg)
+  }
+  const prisma = (await import('./database/client')).getPrisma()
+  const { normaliseSiteUrl, suggestSiteName } = await import('../shared/websites')
+
+  // Address rules.
+  const n = (u: string): string => {
+    const r = normaliseSiteUrl(u)
+    return r.ok ? r.url : `ERR ${r.error}`
+  }
+  expect(n('HTTPS://Shop.Example.COM/') === 'https://shop.example.com', `normalise 1: ${n('HTTPS://Shop.Example.COM/')}`)
+  expect(n('example.com/blog/?utm=1#top') === 'https://example.com/blog', `normalise 2: ${n('example.com/blog/?utm=1#top')}`)
+  expect(n('http://localhost:3000') === 'http://localhost:3000' && n('http://192.168.1.10:8080/') === 'http://192.168.1.10:8080', 'local addresses refused')
+  expect(n('https://bücher.example').startsWith('https://xn--'), 'international domain not converted')
+  for (const bad of ['', 'ftp://example.com', 'javascript:alert(1)', 'file:///C:/x', 'https://user:pass@example.com', 'https://intranet', 'https://exa mple.com', 'https://' + 'a'.repeat(2050) + '.com']) {
+    expect(n(bad).startsWith('ERR'), `bad address accepted: ${bad.slice(0, 40)}`)
+  }
+  expect(suggestSiteName('www.shop.example.com') === 'Shop' && suggestSiteName('example.com') === 'Example', 'name suggestion wrong')
+
+  const owner = await prisma.user.findUniqueOrThrow({ where: { username: 'owner' } })
+  const project = await prisma.project.create({
+    data: { name: 'Shop app', slug: `shop-app-${Date.now()}`, ownerId: owner.id,
+      analysis: { details: { name: 'shop', description: null, version: null, license: null, author: null, homepage: 'https://shop.example.org/', repository: null }, dataFiles: [] } }
+  })
+  // A real (saved) package check result for the linked project, so the card has findings to show.
+  await prisma.securityScan.create({ data: { kind: 'packages', projectId: project.id, ok: true,
+    summary: { counts: { CRITICAL: 1, HIGH: 2, MEDIUM: 0, LOW: 1, INFO: 0 }, filesChecked: 1, truncated: false, newCount: 4, resolvedCount: 0 } } })
+
+  // Permissions.
+  expect(!(await call('websites:list', {})).ok && !(await call('websites:add', { url: 'https://a.example.com', ownershipConfirmed: true })).ok, 'websites open while signed out')
+  await call('auth:login', { mode: 'user', login: 'expiring', password: 'Us3r-Passw0rd!' })
+  expect(!(await call('websites:list', {})).ok && !(await call('websites:add', { url: 'https://a.example.com', ownershipConfirmed: true })).ok, 'normal user managed websites')
+  await call('auth:logout')
+  expect((await prisma.website.count()) === 0, 'website created without permission')
+
+  await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+  const noOwner = (await call('websites:add', { url: 'https://shop.example.org' })).data
+  expect(noOwner?.ok === false && noOwner.field === 'ownershipConfirmed', 'site added without ownership confirmation')
+  const badUrl = (await call('websites:add', { url: 'ftp://shop.example.org', ownershipConfirmed: true })).data
+  expect(badUrl?.ok === false && badUrl.field === 'url', 'ftp address added')
+  const badProject = (await call('websites:add', { url: 'https://x.example.org', ownershipConfirmed: true, projectId: 'nope' })).data
+  expect(badProject?.ok === false && badProject.field === 'projectId', 'unknown project accepted')
+  const badEnv = (await call('websites:add', { url: 'https://x.example.org', ownershipConfirmed: true, environment: 'LIVE' })).data
+  expect(badEnv?.ok === false && badEnv.field === 'environment', 'unknown environment accepted')
+
+  const a = (await call('websites:add', { url: 'HTTPS://Shop.Example.org/', ownershipConfirmed: true, hosting: 'Vercel', projectId: project.id })).data
+  expect(a?.ok === true && a.website.url === 'https://shop.example.org' && a.website.name === 'Shop' && a.website.environment === 'PRODUCTION' && a.website.projectName === 'Shop app',
+    `first site wrong: ${JSON.stringify(a)}`)
+  expect(a?.website?.projectFindings?.counts?.CRITICAL === 1 && a.website.projectFindings.counts.HIGH === 2 && a.website.projectFindings.kinds.join() === 'packages',
+    `project findings not shown: ${JSON.stringify(a?.website?.projectFindings)}`)
+  const dup = (await call('websites:add', { url: 'https://shop.example.org/', ownershipConfirmed: true })).data
+  expect(dup?.ok === false && dup.field === 'url' && /already in the list/.test(dup.error), 'duplicate site added')
+  const b = (await call('websites:add', { url: 'staging.example.org', name: 'Shop staging', environment: 'STAGING', ownershipConfirmed: true })).data
+  const c = (await call('websites:add', { url: 'http://localhost:5173', name: 'Local dev', environment: 'DEVELOPMENT', hosting: 'This computer (DDCC)', ownershipConfirmed: true })).data
+  expect(b?.ok && c?.ok && b.website.url === 'https://staging.example.org' && c.website.projectFindings === null, 'other sites wrong')
+
+  const up = (await call('websites:update', { id: b?.website?.id, name: 'Staging shop', hosting: 'Netlify', notes: 'Preview builds' })).data
+  expect(up?.ok === true && up.website.name === 'Staging shop' && up.website.hosting === 'Netlify' && up.website.url === 'https://staging.example.org', 'update failed')
+  expect((await call('websites:update', { id: b?.website?.id, url: 'https://evil.example.com' })).data?.website?.url === 'https://staging.example.org', 'address changed by update')
+  expect((await call('websites:update', { id: 'nope', name: 'x' })).data?.ok === false, 'unknown site updated')
+
+  expect((await call('websites:archive', { id: c?.website?.id, archived: true })).data?.ok === true, 'archive failed')
+  expect((await call('websites:archive', { id: c?.website?.id, archived: true })).data?.ok === false, 'archived twice')
+  const listed = (await call('websites:list', {})).data
+  const all = (await call('websites:list', { archived: true })).data
+  expect(listed?.length === 2 && all?.length === 3 && all.find((s: any) => s.id === c?.website?.id)?.archived === true, 'archived site handling wrong')
+  expect((await prisma.website.count()) === 3, 'archiving deleted a site')
+  expect((await call('websites:open', { id: a?.website?.id })).data?.ok === true && (await call('websites:open', { id: 'nope' })).data?.ok === false, 'open site wrong')
+  const sameAgain = (await call('websites:add', { url: 'http://localhost:5173', ownershipConfirmed: true })).data
+  expect(sameAgain?.ok === false && /archived/.test(sameAgain.error), 'archived duplicate not explained')
+
+  // Deleting the project keeps the website, just unlinked.
+  for (const k of ['website.added', 'website.updated', 'website.archived']) expect((await prisma.auditLog.count({ where: { action: k } })) >= 1, `${k} not audit-logged`)
+  expect((await prisma.auditLog.count({ where: { action: 'website.added' } })) === 3, 'website.added count wrong')
+
+  // UI: dashboard tiles, cards, search, list view, add dialog filled in automatically.
+  await win.webContents.reload()
+  let shown: any = null
+  for (let i = 0; i < 120 && !(shown?.cards === 2); i++) {
+    await new Promise((r) => setTimeout(r, 250))
+    shown = await win.webContents.executeJavaScript(`(() => {
+      const tab = [...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'Websites');
+      if (tab && !document.querySelector('[data-testid=websites-panel]')) tab.click();
+      const t = (k) => document.querySelector('[data-testid="website-tile-' + k + '"]')?.textContent ?? '';
+      return { cards: document.querySelectorAll('[data-testid^=website-card-]').length, sites: t('sites'), production: t('production'), linked: t('linked'), issues: t('issues'),
+        shop: document.querySelector('[data-testid="website-card-shop.example.org"]')?.textContent ?? '' };
+    })()`)
+  }
+  expect(shown?.cards === 2 && /^2/.test(shown.sites) && /^1/.test(shown.production) && /^1/.test(shown.linked) && /^3/.test(shown.issues), `dashboard tiles/cards wrong: ${JSON.stringify(shown)}`)
+  expect(/Shop app/.test(shown?.shop) && /1 Critical/.test(shown.shop) && /2 High/.test(shown.shop) && /Vercel/.test(shown.shop) && /Not checked yet/.test(shown.shop), `shop card wrong: ${shown?.shop}`)
+  await screenshot(win, 'websites')
+  const ui = await win.webContents.executeJavaScript(`(async () => {
+    const wait = (ms) => new Promise(r => setTimeout(r, ms));
+    const setValue = (el, v) => { const p = Object.getPrototypeOf(el); Object.getOwnPropertyDescriptor(p, 'value').set.call(el, v); el.dispatchEvent(new Event(el.tagName === 'SELECT' ? 'change' : 'input', { bubbles: true })); };
+    setValue(document.querySelector('[data-testid=website-search]'), 'staging'); await wait(300);
+    const searched = document.querySelectorAll('[data-testid^=website-card-]').length;
+    setValue(document.querySelector('[data-testid=website-search]'), ''); await wait(200);
+    document.querySelector('[data-testid=website-view-list]').click(); await wait(300);
+    const rows = document.querySelectorAll('[data-testid=website-row]').length;
+    document.querySelector('[data-testid=website-view-grid]').click(); await wait(200);
+    document.querySelector('[data-testid=website-add]').click(); await wait(300);
+    setValue(document.querySelector('[data-testid=website-url]'), 'HTTPS://Blog.Example.NET/?x=1'); await wait(200);
+    const hint = document.querySelector('[data-testid=website-url-hint]')?.textContent ?? '';
+    const name = document.querySelector('[data-testid=website-name]').value;
+    const saveDisabled = document.querySelector('[data-testid=website-save]').disabled;
+    document.querySelector('[data-testid=website-owner]').click(); await wait(200);
+    const saveEnabled = !document.querySelector('[data-testid=website-save]').disabled;
+    document.querySelector('[data-testid=website-save]').click();
+    for (let i = 0; i < 40 && document.querySelector('[data-testid=website-dialog]'); i++) await wait(100);
+    await wait(300);
+    return { searched, rows, hint, name, saveDisabled, saveEnabled, closed: !document.querySelector('[data-testid=website-dialog]'),
+      cards: document.querySelectorAll('[data-testid^=website-card-]').length, message: document.querySelector('[data-testid=websites-message]')?.textContent ?? '' };
+  })()`)
+  expect(ui.searched === 1 && ui.rows === 2, `search or list view wrong: ${JSON.stringify(ui)}`)
+  expect(ui.hint === 'Will be saved as https://blog.example.net' && ui.name === 'Blog' && ui.saveDisabled === true && ui.saveEnabled === true, `add dialog not filled in: ${JSON.stringify(ui)}`)
+  expect(ui.closed && ui.cards === 3 && /Blog added/.test(ui.message), `adding from the dialog failed: ${JSON.stringify(ui)}`)
+  // Picking a project fills in its homepage address.
+  const pick = await win.webContents.executeJavaScript(`(async () => {
+    const wait = (ms) => new Promise(r => setTimeout(r, ms));
+    document.querySelector('[data-testid=website-add]').click(); await wait(300);
+    const sel = document.querySelector('[data-testid=website-project]');
+    Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(sel, ${JSON.stringify(project.id)});
+    sel.dispatchEvent(new Event('change', { bubbles: true })); await wait(300);
+    const url = document.querySelector('[data-testid=website-url]').value;
+    const name = document.querySelector('[data-testid=website-name]').value;
+    [...document.querySelectorAll('[data-testid=website-dialog] button')].find(b => b.textContent === 'Cancel').click();
+    return { url, name };
+  })()`)
+  expect(pick.url === 'https://shop.example.org' && pick.name === 'Shop', `project homepage not filled in: ${JSON.stringify(pick)}`)
+  await call('auth:logout')
+
+  await prisma.project.delete({ where: { id: project.id } })
+  const kept = await prisma.website.findUnique({ where: { url: 'https://shop.example.org' } })
+  expect(!!kept && kept.projectId === null, 'deleting a project removed or kept the link to its website')
+  await prisma.website.deleteMany({})
+
+  console.log(`SMOKE_WEBSITES ${failures.length ? 'issues' : 'ok'}`)
+  return failures
+}
+
 /** Phase 3 step 3: per-project databases with their own login, isolated from DDCC's data. */
 async function smokeTestProjectDatabases(win: BrowserWindow): Promise<string[]> {
   const failures: string[] = []
@@ -2248,6 +2395,7 @@ async function smokeTestDatabase(win: BrowserWindow): Promise<string[]> {
   if (restarted.state === 'running') failures.push(...(await smokeTestSecurity(win)))
   if (restarted.state === 'running') failures.push(...(await smokeTestSecretScan(win)))
   if (restarted.state === 'running') failures.push(...(await smokeTestPackageScan(win)).map((f) => `packages: ${f}`))
+  if (restarted.state === 'running') failures.push(...(await smokeTestWebsites(win)).map((f) => `websites: ${f}`))
 
   const stoppedAgain = await stopDatabase()
   if (stoppedAgain.state !== 'stopped') failures.push('database did not stop after restart')
@@ -2368,6 +2516,11 @@ function registerHandlers(): void {
   handle('security:scanSecrets', (req, { actor }) => scanProjectSecrets(actor!, req))
   handle('security:scanPackages', (req, { actor }) => scanProjectPackages(actor!, req))
   handle('security:findings', (req) => scanFindings(req))
+  handle('websites:list', (req) => listWebsites(req))
+  handle('websites:add', (req, { actor }) => addWebsite(actor!, req))
+  handle('websites:update', (req, { actor }) => updateWebsite(actor!, req))
+  handle('websites:archive', (req, { actor }) => setWebsiteArchived(actor!, req))
+  handle('websites:open', (req) => openWebsite(req))
   handle('runtimes:fixPlan', (req, { actor }) => getFixPlan(actor!, req))
   handle('runtimes:install', (req, { actor }) => startInstall(actor!, req))
   handle('runtimes:jobs', () => listInstallJobs())
