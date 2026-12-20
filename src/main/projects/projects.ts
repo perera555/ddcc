@@ -3,18 +3,22 @@ import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { app, BrowserWindow, dialog, type WebContents } from 'electron'
 import {
+  PART_LABELS,
+  PART_ROLES,
   PROJECT_NAME_MAX,
   PROJECT_NAME_MIN,
   parseRepoUrl,
   slugify,
   validateBranch,
   validateFolderName,
+  type AddPartsInput,
   type AddProjectInput,
   type AddProjectResult,
   type CloneJob,
   type CloneRequest,
   type StartCloneResult,
   type DetectedApp,
+  type PartRole,
   type ProjectAnalysis,
   type ProjectDetails,
   type ProjectRow,
@@ -164,6 +168,134 @@ export async function addProject(actor: Actor, raw: AddProjectInput | undefined)
   return { ok: true, id: project.id, apps: a.apps.length, database: db.database, databaseNote: db.note }
 }
 
+// ── A project in separate parts (admin, backend, user) ──────────────────────
+
+const sameOrInside = (a: string, b: string): boolean => {
+  const x = a.toLowerCase().replace(/[\\/]+$/, '')
+  const y = b.toLowerCase().replace(/[\\/]+$/, '')
+  return x === y || x.startsWith(`${y}\\`) || y.startsWith(`${x}\\`)
+}
+
+/**
+ * Saves a project whose admin panel, backend and user app live in separate folders or repositories
+ * (two or three of them). Each folder is read again here, nothing in it is changed or run, and no
+ * script is approved. The backend starts first, owns the database migrations, and the other parts
+ * are recorded as needing it.
+ */
+export async function addProjectFromParts(actor: Actor, raw: AddPartsInput | undefined): Promise<AddProjectResult> {
+  const prisma = getPrisma()
+  const name = String(raw?.name ?? '').trim()
+  if (name.length < PROJECT_NAME_MIN || name.length > PROJECT_NAME_MAX) return { ok: false, error: `Project name must be ${PROJECT_NAME_MIN}–${PROJECT_NAME_MAX} characters.` }
+  const list = Array.isArray(raw?.parts) ? raw!.parts : []
+  if (list.length < 2 || list.length > 3) return { ok: false, error: 'Choose at least two of the three parts (admin panel, backend, user app).' }
+  const parts: Array<{ role: PartRole; path: string }> = []
+  for (const p of list) {
+    const role = String(p?.role ?? '') as PartRole
+    if (!PART_ROLES.includes(role)) return { ok: false, error: 'Unknown part.' }
+    if (parts.some((x) => x.role === role)) return { ok: false, error: `The ${PART_LABELS[role].toLowerCase()} is listed twice.` }
+    const folder = await checkFolder(p?.path, forbiddenFolders())
+    if (!folder.ok) return { ok: false, error: `${PART_LABELS[role]}: ${folder.error}` }
+    const other = parts.find((x) => sameOrInside(x.path, folder.path))
+    if (other) return { ok: false, error: `${PART_LABELS[role]} and ${PART_LABELS[other.role].toLowerCase()} must be separate folders (one may not be inside the other).` }
+    parts.push({ role, path: folder.path })
+  }
+  // A folder can belong to one project only (as its folder or as one of its apps).
+  const projects = await prisma.project.findMany({ select: { name: true, rootPath: true, apps: { select: { path: true } } } })
+  for (const part of parts) {
+    const clash = projects.find((p) => (p.rootPath && sameOrInside(p.rootPath, part.path)) || p.apps.some((a) => a.path.toLowerCase() === part.path.toLowerCase()))
+    if (clash) return { ok: false, error: `${PART_LABELS[part.role]}: this folder already belongs to the project "${clash.name}".` }
+  }
+  if (!isAdmin(actor)) {
+    const used = await prisma.project.count({ where: { ownerId: actor.id } })
+    const limit = await limitDenied(actor.id, 'maxProjects', used)
+    if (limit) return { ok: false, error: limit }
+  }
+
+  const read: Array<{ role: PartRole; path: string; a: ProjectAnalysis; app: DetectedApp }> = []
+  for (const part of parts) {
+    const scan = await analyzeFolder(part.path)
+    if (!scan.ok) return { ok: false, error: `${PART_LABELS[part.role]}: ${scan.error}` }
+    const app = scan.analysis.apps.find((x) => x.relPath === '') ?? scan.analysis.apps[0]
+    if (!app) return { ok: false, error: `${PART_LABELS[part.role]}: no application was found in this folder.` }
+    read.push({ ...part, a: scan.analysis, app })
+  }
+  const order: Record<PartRole, number> = { BACKEND: 0, ADMIN: 1, USER: 2 }
+  read.sort((x, y) => order[x.role] - order[y.role])
+  const backend = read.find((r) => r.role === 'BACKEND')
+  const lead = backend ?? read[0]!
+  const dbFrom = read.find((r) => r.role === 'BACKEND' && r.a.databasePlan.engine) ?? read.find((r) => r.a.databasePlan.canCreate) ?? lead
+  const description = String(raw?.description ?? '').trim().slice(0, 500) || lead.a.details.description
+  const slug = await uniqueSlug(name)
+  const now = new Date()
+  const stored = {
+    layout: 'parts',
+    details: lead.a.details,
+    git: lead.a.git,
+    envFiles: read.flatMap((r) => r.a.envFiles.map((f) => `${PART_LABELS[r.role]}: ${f}`)),
+    envExampleKeys: [...new Set(read.flatMap((r) => r.a.envExampleKeys))],
+    hasDocker: read.some((r) => r.a.hasDocker),
+    fileCount: read.reduce((n, r) => n + r.a.fileCount, 0),
+    sizeBytes: read.reduce((n, r) => n + r.a.sizeBytes, 0),
+    truncated: read.some((r) => r.a.truncated),
+    warnings: read.flatMap((r) => r.a.warnings.map((w) => `${PART_LABELS[r.role]}: ${w}`)),
+    databasePlan: dbFrom.a.databasePlan,
+    dataFiles: read.flatMap((r) => r.a.dataFiles.map((f) => `${r.role.toLowerCase()}/${f}`)),
+    parts: read.map((r) => ({ role: r.role, path: r.path, git: r.a.git, details: r.a.details, appsInFolder: r.a.apps.length }))
+  }
+
+  const project = await prisma.$transaction(async (tx) => {
+    const p = await tx.project.create({ data: { name, slug, description, ownerId: actor.id, rootPath: null, analysis: stored as never, lastAnalyzedAt: now } })
+    const ids: Partial<Record<PartRole, string>> = {}
+    const used = new Set<string>()
+    for (const r of read) {
+      let appName = r.app.name
+      if (used.has(appName.toLowerCase())) appName = `${appName} (${PART_LABELS[r.role].toLowerCase()})`
+      used.add(appName.toLowerCase())
+      const created = await tx.appUnit.create({
+        data: {
+          projectId: p.id,
+          name: appName,
+          role: r.role,
+          sourceType: clonedByDdcc(actor, r.path) ? 'GITHUB' : 'LOCAL',
+          path: r.app.relPath ? join(r.path, ...r.app.relPath.split('/')) : r.path,
+          repoUrl: r.a.git?.remote ?? null,
+          branch: r.a.git?.branch ?? null,
+          framework: r.app.frameworkKey,
+          language: r.app.language,
+          packageManager: r.app.packageManager,
+          startCommand: startCommand(r.app, r.app.startScript),
+          buildCommand: startCommand(r.app, r.app.buildScript),
+          port: r.app.port,
+          startOrder: order[r.role],
+          ownsMigrations: r === dbFrom && !!r.a.databasePlan.engine,
+          commandsApproved: false,
+          analysis: r.app as never,
+          lastAnalyzedAt: now
+        }
+      })
+      ids[r.role] = created.id
+    }
+    if (ids.BACKEND) {
+      for (const role of ['ADMIN', 'USER'] as const) {
+        if (ids[role]) await tx.appDependency.create({ data: { appId: ids[role]!, dependsOnId: ids.BACKEND } })
+      }
+    }
+    await tx.auditLog.create({
+      data: {
+        actorId: actor.id,
+        action: 'project.added',
+        targetType: 'Project',
+        targetId: p.id,
+        details: { name, layout: 'parts', parts: read.map((r) => ({ role: r.role, path: r.path, app: `${r.app.name} (${r.app.framework})`, repository: r.a.git?.remote ?? null })) }
+      }
+    })
+    return p
+  })
+
+  const db = raw?.createDatabase ? await arrangeDatabase(actor, project.id, name, dbFrom.a) : { database: null, note: null }
+  return { ok: true, id: project.id, apps: read.length, database: db.database, databaseNote: db.note }
+}
+
 // ── Import from GitHub ───────────────────────────────────────────────────────
 
 interface CloneJobInternal extends CloneJob {
@@ -277,12 +409,16 @@ function clonedByDdcc(actor: Actor, path: string): boolean {
 export async function listProjects(actor: Actor): Promise<ProjectRow[]> {
   const rows = await getPrisma().project.findMany({
     where: isAdmin(actor) ? {} : { ownerId: actor.id },
-    include: { owner: { select: { fullName: true } }, apps: { orderBy: [{ startOrder: 'asc' }, { name: 'asc' }] }, _count: { select: { databases: true } } },
+    include: {
+      owner: { select: { fullName: true } },
+      apps: { orderBy: [{ startOrder: 'asc' }, { name: 'asc' }], include: { dependsOn: { include: { dependsOn: { select: { name: true } } } } } },
+      _count: { select: { databases: true } }
+    },
     orderBy: { createdAt: 'desc' },
     take: 500
   })
   return rows.map((p) => {
-    const analysis = (p.analysis ?? null) as { details?: ProjectDetails; dataFiles?: string[] } | null
+    const analysis = (p.analysis ?? null) as { details?: ProjectDetails; dataFiles?: string[]; layout?: string } | null
     return {
       id: p.id,
       name: p.name,
@@ -292,7 +428,7 @@ export async function listProjects(actor: Actor): Promise<ProjectRow[]> {
       ownerName: p.owner.fullName,
       createdAt: p.createdAt.toISOString(),
       lastAnalyzedAt: p.lastAnalyzedAt?.toISOString() ?? null,
-      folderFound: p.rootPath ? existsSync(p.rootPath) : true,
+      folderFound: p.rootPath ? existsSync(p.rootPath) : p.apps.every((x) => existsSync(x.path)),
       apps: p.apps.map((x) => ({
         id: x.id,
         name: x.name,
@@ -303,12 +439,16 @@ export async function listProjects(actor: Actor): Promise<ProjectRow[]> {
         packageManager: x.packageManager,
         startCommand: x.startCommand,
         buildCommand: x.buildCommand,
-        commandsApproved: x.commandsApproved
+        commandsApproved: x.commandsApproved,
+        repoUrl: x.repoUrl,
+        source: x.sourceType === 'GITHUB' ? ('GITHUB' as const) : ('LOCAL' as const),
+        needs: x.dependsOn.map((d) => d.dependsOn.name)
       })),
       databases: p._count.databases,
       details: analysis?.details ?? null,
       dataFiles: analysis?.dataFiles ?? [],
-      source: p.apps.some((x) => x.sourceType === 'GITHUB') ? 'GITHUB' : 'LOCAL'
+      source: p.apps.some((x) => x.sourceType === 'GITHUB') ? 'GITHUB' : 'LOCAL',
+      layout: analysis?.layout === 'parts' ? 'parts' : 'single'
     }
   })
 }

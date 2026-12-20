@@ -7,7 +7,7 @@ import type { UserDetailResult } from './user-detail'
 import type { AdminOverview, UserOverview } from './overview'
 import type { FixPlan, InstallJob, InstallRequest, RuntimeReport, StartInstallResult } from './runtimes'
 import type { AuditPage, AuditQuery, FindingRow, ProjectScanRow, ScanRunResult, ScanSecretsResult, SecurityReport } from './security'
-import type { AddProjectInput, AddProjectResult, CloneJob, CloneRequest, ProjectRow, ScanResult, StartCloneResult } from './projects'
+import type { AddPartsInput, AddProjectInput, AddProjectResult, CloneJob, CloneRequest, ProjectRow, ScanResult, StartCloneResult } from './projects'
 import type { DatabaseCentreResult } from './databases'
 import type { AlertCentre, AlertSettings } from './alerts'
 import type { ReportRequest, ReportResult } from './reports'
@@ -215,6 +215,7 @@ export interface IpcContract {
   'projects:pickFolder': { request: void; response: string | null }
   'projects:scan': { request: { path: string }; response: ScanResult }
   'projects:add': { request: AddProjectInput; response: AddProjectResult }
+  'projects:addParts': { request: AddPartsInput; response: AddProjectResult }
   'projects:list': { request: void; response: ProjectRow[] }
   'projects:clone': { request: CloneRequest; response: StartCloneResult }
   'projects:cloneJobs': { request: void; response: CloneJob[] }
@@ -330,6 +331,7 @@ export const IPC_ACCESS: Readonly<Record<IpcChannel, Access>> = {
   'projects:pickFolder': { module: 'projects' },
   'projects:scan': { module: 'projects' },
   'projects:add': { module: 'projects' },
+  'projects:addParts': { module: 'projects' },
   'projects:list': { module: 'projects' },
   'projects:clone': { module: 'projects' },
   'projects:cloneJobs': { module: 'projects' },

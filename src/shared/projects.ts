@@ -93,6 +93,20 @@ export interface AddProjectInput {
   createDatabase?: boolean
 }
 
+/** The three parts of a project kept in separate folders or repositories. */
+export const PART_ROLES = ['ADMIN', 'BACKEND', 'USER'] as const
+export type PartRole = (typeof PART_ROLES)[number]
+export const PART_LABELS: Record<PartRole, string> = { ADMIN: 'Admin panel', BACKEND: 'Backend', USER: 'User app' }
+
+export interface AddPartsInput {
+  name: string
+  description?: string
+  /** Two or three parts, each in its own folder (a folder DDCC downloaded counts as from GitHub). */
+  parts: Array<{ role: PartRole; path: string }>
+  /** Create a database for the backend (administrators; only when its plan allows it). */
+  createDatabase?: boolean
+}
+
 export type AddProjectResult =
   | {
       ok: true
@@ -116,6 +130,10 @@ export interface ProjectAppRow {
   startCommand: string | null
   buildCommand: string | null
   commandsApproved: boolean
+  repoUrl: string | null
+  source: 'LOCAL' | 'GITHUB'
+  /** Names of the apps this one needs running first (e.g. the backend). */
+  needs: string[]
 }
 
 export interface ProjectRow {
@@ -135,6 +153,8 @@ export interface ProjectRow {
   dataFiles: string[]
   /** GITHUB when DDCC downloaded it from a repository, else LOCAL. */
   source: 'LOCAL' | 'GITHUB'
+  /** 'parts' when admin, backend and user come from separate folders or repositories. */
+  layout: 'single' | 'parts'
 }
 
 // ── Import from GitHub (and GitLab / Bitbucket) ─────────────────────────────

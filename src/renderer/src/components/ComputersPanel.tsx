@@ -26,7 +26,7 @@ const left = (iso: string): string => {
 
 type Reply = Awaited<ReturnType<typeof callBackend<'computers:rename'>>>
 
-/** Computers (Phase 7): this computer and the ones paired with it (up to three). */
+/** Computers (Phase 7): this computer and the ones paired with it (up to COMPUTER_LIMIT). */
 export default function ComputersPanel() {
   const [view, setView] = useState<ComputersView | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -82,7 +82,7 @@ export default function ComputersPanel() {
   const join = view?.join ?? null
   const full = !!view && rows.filter((c) => c.status !== 'REVOKED').length >= view.limit
   const tiles = [
-    { key: 'count', label: `Computers (of ${view?.limit ?? 3})`, value: String(rows.length) },
+    { key: 'count', label: `Computers (of ${view?.limit ?? 5})`, value: String(rows.length) },
     { key: 'paired', label: 'Paired', value: String(rows.filter((c) => c.status === 'APPROVED').length) },
     { key: 'waiting', label: 'Waiting for approval', value: String(rows.filter((c) => c.status === 'PENDING').length) },
     { key: 'main', label: 'Main computer', value: main?.name ?? 'Not chosen' },
@@ -94,7 +94,7 @@ export default function ComputersPanel() {
       <div className="flex flex-wrap items-center gap-3">
         <div className="mr-auto">
           <h2 className="text-xl font-semibold">Computers</h2>
-          <p className="text-sm text-slate-400">Up to three computers that share DDCC. Pair them on your own network; you approve every one.</p>
+          <p className="text-sm text-slate-400">Up to {view?.limit ?? 5} computers that share DDCC. Pair them on your own network; you approve every one.</p>
         </div>
         {!pairing && !full && (
           <button className="btn-primary" disabled={busy} onClick={() => void openPairing()} data-testid="pairing-open">

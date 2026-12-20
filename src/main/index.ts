@@ -28,7 +28,7 @@ import { listComputers, renameComputer, setMainComputer } from './computers/comp
 import { approveComputer, cancelJoin, closePairing, joinComputer, openPairing, rejectComputer, stopPairing } from './computers/pairing'
 import { alertCentre, markAlertsRead, saveAlertSettings, startScheduler, stopScheduler } from './security/alerts'
 import { addWebsite, checkAllWebsites, checkWebsite, listWebsites, openWebsite, setWebsiteArchived, setWebsiteMode, updateWebsite, websiteHistory, websiteRepairPlan, zapScanWebsite } from './websites/websites'
-import { addProject, listCloneJobs, listProjects, pickFolder, scanProject, startClone } from './projects/projects'
+import { addProject, addProjectFromParts, listCloneJobs, listProjects, pickFolder, scanProject, startClone } from './projects/projects'
 import { detectRuntimes, getFixPlan, listInstallJobs, openDownloadPage, startInstall } from './system/runtimes'
 import { inspectDatabases } from './database/inspector'
 import {
@@ -2346,6 +2346,142 @@ async function smokeTestSslDns(win: BrowserWindow): Promise<string[]> {
   return failures
 }
 
+/** Projects in 3 parts: admin, backend and user from separate folders or repositories. */
+async function smokeTestParts(win: BrowserWindow): Promise<string[]> {
+  const failures: string[] = []
+  const call = (channel: string, req?: unknown): Promise<any> =>
+    win.webContents.executeJavaScript(`window.ddcc.invoke(${JSON.stringify(channel)}, ${JSON.stringify(req ?? null)})`)
+  const expect = (cond: boolean, msg: string): void => {
+    if (!cond) failures.push(msg)
+  }
+  const fs = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const prisma = (await import('./database/client')).getPrisma()
+  const base = join(tmpdir(), `ddcc-parts-${process.pid}`)
+  const put = (rel: string, content: string): void => {
+    const p = join(base, ...rel.split('/'))
+    fs.mkdirSync(join(p, '..'), { recursive: true })
+    fs.writeFileSync(p, content)
+  }
+  const json = (o: unknown): string => JSON.stringify(o, null, 2)
+  put('shop-admin/package.json', json({ name: 'shop-admin', scripts: { dev: 'vite --port 5174', build: 'vite build' }, dependencies: { react: '19.0.0' }, devDependencies: { vite: '6.0.0' } }))
+  put('shop-admin/sub/package.json', json({ name: 'inner', dependencies: { express: '5.0.0' } }))
+  put('shop-backend/package.json', json({ name: 'shop-backend', description: 'Shop API', scripts: { dev: 'node src/index.js' }, dependencies: { express: '5.0.0', pg: '8.0.0', '@prisma/client': '6.0.0' } }))
+  put('shop-backend/prisma/schema.prisma', 'datasource db {\n  provider = "postgresql"\n  url = env("DATABASE_URL")\n}\n')
+  put('shop-user/package.json', json({ name: 'shop-user', scripts: { dev: 'next dev -p 3001' }, dependencies: { next: '15.0.0', react: '19.0.0' } }))
+  const P = (n: string): string => join(base, n)
+
+  expect(!(await call('projects:addParts', { name: 'Shop', parts: [] })).ok, 'parts allowed while signed out')
+  await call('auth:login', { mode: 'user', login: 'freebie', password: 'Fr33-Us3r-Pass!' })
+  expect(/does not include Projects/.test((await call('projects:addParts', { name: 'Shop', parts: [] })).error ?? ''), 'user without Projects could add parts')
+  await call('auth:logout')
+  await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+
+  // Refused: too few, repeated, nested, unknown, missing folder, short name.
+  const bad: Array<[unknown, RegExp, string]> = [
+    [{ name: 'Shop', parts: [{ role: 'ADMIN', path: P('shop-admin') }] }, /at least two/, 'one part'],
+    [{ name: 'Shop', parts: [{ role: 'ADMIN', path: P('shop-admin') }, { role: 'ADMIN', path: P('shop-user') }] }, /twice/, 'same role twice'],
+    [{ name: 'Shop', parts: [{ role: 'ADMIN', path: P('shop-admin') }, { role: 'BACKEND', path: P('shop-admin') }] }, /separate folders/, 'same folder twice'],
+    [{ name: 'Shop', parts: [{ role: 'ADMIN', path: P('shop-admin') }, { role: 'BACKEND', path: join(P('shop-admin'), 'sub') }] }, /separate folders/, 'nested folder'],
+    [{ name: 'Shop', parts: [{ role: 'ADMIN', path: P('shop-admin') }, { role: 'WORKER', path: P('shop-user') }] }, /Unknown part/, 'unknown role'],
+    [{ name: 'Shop', parts: [{ role: 'ADMIN', path: P('shop-admin') }, { role: 'USER', path: P('missing') }] }, /User app/, 'missing folder'],
+    [{ name: 'S', parts: [{ role: 'ADMIN', path: P('shop-admin') }, { role: 'USER', path: P('shop-user') }] }, /Project name/, 'short name']
+  ]
+  for (const [req, why, what] of bad) {
+    const r = (await call('projects:addParts', req)).data
+    expect(r?.ok === false && why.test(r.error), `accepted or wrong message (${what}): ${JSON.stringify(r)}`)
+  }
+
+  // The user app comes from a repository (a local one stands in for github.com).
+  const { setGitTestConfig, findOnPath } = await import('./core/safe-exec')
+  const { pathToFileURL } = await import('node:url')
+  const { execFileSync } = await import('node:child_process')
+  const git = findOnPath('git')
+  let userPath = P('shop-user')
+  if (git) {
+    const run = (cwd: string, ...args: string[]): void => void execFileSync(git, ['-c', 'user.name=DDCC Test', '-c', 'user.email=test@ddcc.invalid', ...args], { cwd, stdio: 'ignore' })
+    run(P('shop-user'), 'init', '-q', '-b', 'main')
+    run(P('shop-user'), 'add', '-A')
+    run(P('shop-user'), 'commit', '-q', '-m', 'first')
+    fs.mkdirSync(P('remotes'))
+    run(base, 'clone', '-q', '--bare', P('shop-user'), join(P('remotes'), 'shop-user.git'))
+    setGitTestConfig([`url.${pathToFileURL(P('remotes')).href}/.insteadOf=https://github.com/ddcc-parts/`, 'protocol.file.allow=always'])
+    fs.mkdirSync(P('downloads'))
+    const started = (await call('projects:clone', { url: 'https://github.com/ddcc-parts/shop-user', branch: '', parentFolder: P('downloads'), folderName: 'shop-user' })).data
+    let j: any = null
+    for (let i = 0; i < 150 && (!j || j.state === 'running'); i++) {
+      await new Promise((r) => setTimeout(r, 200))
+      j = (await call('projects:cloneJobs')).data?.find((x: any) => x.id === started?.job?.id)
+    }
+    expect(j?.state === 'done', `user part not downloaded: ${JSON.stringify(j).slice(0, 300)}`)
+    userPath = join(P('downloads'), 'shop-user')
+  } else console.log('[smoke] Git not installed: GitHub part not exercised')
+
+  const added = (await call('projects:addParts', { name: 'Shop Parts', description: '', parts: [{ role: 'USER', path: userPath }, { role: 'ADMIN', path: P('shop-admin') }, { role: 'BACKEND', path: P('shop-backend') }] })).data
+  expect(added?.ok && added.apps === 3, `parts not added: ${JSON.stringify(added)}`)
+  const proj = await prisma.project.findUnique({ where: { id: added?.id ?? '' }, include: { apps: { include: { dependsOn: { include: { dependsOn: true } } } } } })
+  const app = (role: string): any => proj?.apps.find((x) => x.role === role)
+  expect(proj?.rootPath === null && proj.description === 'Shop API' && (proj.analysis as any)?.layout === 'parts', `project wrong: ${JSON.stringify({ root: proj?.rootPath, d: proj?.description })}`)
+  expect(app('BACKEND')?.startOrder === 0 && app('BACKEND').ownsMigrations && app('BACKEND').framework === 'express' && app('BACKEND').path === P('shop-backend') &&
+    app('ADMIN')?.framework === 'vite-react' && app('ADMIN').path === P('shop-admin') && app('ADMIN').startOrder === 1 && !app('ADMIN').ownsMigrations &&
+    app('USER')?.framework === 'nextjs' && app('USER').startOrder === 2 && proj!.apps.every((x) => !x.commandsApproved), `apps wrong: ${JSON.stringify(proj?.apps.map((x) => [x.role, x.framework, x.startOrder, x.ownsMigrations]))}`)
+  expect(app('ADMIN')?.dependsOn.map((d: any) => d.dependsOn.role).join() === 'BACKEND' && app('USER')?.dependsOn.map((d: any) => d.dependsOn.role).join() === 'BACKEND' && app('BACKEND')?.dependsOn.length === 0, 'dependencies wrong')
+  if (git) expect(app('USER')?.sourceType === 'GITHUB' && app('USER').repoUrl === 'https://github.com/ddcc-parts/shop-user.git' && app('ADMIN')?.sourceType === 'LOCAL', `sources wrong: ${app('USER')?.sourceType} ${app('USER')?.repoUrl}`)
+  expect(((proj?.analysis as any)?.databasePlan?.engine) === 'postgresql', 'database plan not taken from the backend')
+  const audit = await prisma.auditLog.findFirst({ where: { action: 'project.added', targetId: proj?.id } })
+  expect((audit?.details as any)?.layout === 'parts' && (audit?.details as any)?.parts?.length === 3, 'parts not audit-logged')
+  const again = (await call('projects:addParts', { name: 'Shop Again', parts: [{ role: 'ADMIN', path: P('shop-admin') }, { role: 'BACKEND', path: P('shop-backend') }] })).data
+  expect(again?.ok === false && /already belongs to the project "Shop Parts"/.test(again.error), `folder used twice: ${JSON.stringify(again)}`)
+  const row = (await call('projects:list')).data?.find((p: any) => p.id === proj?.id)
+  expect(row?.layout === 'parts' && row.folderFound && row.apps.find((a: any) => a.role === 'ADMIN')?.needs.join() === app('BACKEND')?.name && row.apps[0].role === 'BACKEND', `list wrong: ${JSON.stringify(row?.apps)}`)
+
+  // UI: the parts dialog reads two folders.
+  await win.webContents.reload()
+  const ui = (js: string): Promise<any> => win.webContents.executeJavaScript(`(() => {
+      const tab = [...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'Projects');
+      if (tab && !document.querySelector('[data-testid=projects-panel]')) tab.click();
+      const set = (id, v) => { const el = document.querySelector('[data-testid=' + id + ']'); if (el && el.value !== v) {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(el, v); el.dispatchEvent(new Event('input', { bubbles: true })); } };
+      ${js}
+    })()`)
+  let found = 0
+  for (let i = 0; i < 120 && found < 2; i++) {
+    await new Promise((r) => setTimeout(r, 250))
+    found = await ui(`
+      if (document.querySelector('[data-testid=projects-panel]') && !document.querySelector('[data-testid=parts-dialog]')) document.querySelector('[data-testid=import-parts-folder]')?.click();
+      if (!document.querySelector('[data-testid=parts-dialog]')) return 0;
+      set('part-ADMIN-path', ${JSON.stringify(P('shop-admin'))});
+      set('part-BACKEND-path', ${JSON.stringify(P('shop-backend'))});
+      for (const r of ['ADMIN', 'BACKEND']) if (!document.querySelector('[data-testid=part-' + r + '-found]')) document.querySelector('[data-testid=part-' + r + '-read]')?.click();
+      return document.querySelectorAll('[data-testid$=-found]').length;`)
+  }
+  const dlg = await ui(`return { text: document.querySelector('[data-testid=parts-dialog]')?.textContent ?? '', name: document.querySelector('[data-testid=parts-details] input')?.value ?? '' }`)
+  expect(found === 2 && /Vite/.test(dlg.text) && /Express/.test(dlg.text) && /2 of 3 parts read/.test(dlg.text) && dlg.name === 'Shop', `parts dialog wrong: found=${found} name=${dlg.name} ${dlg.text.slice(0, 200)}`)
+  await screenshot(win, 'project-parts')
+  await ui(`[...document.querySelectorAll('[data-testid=parts-dialog] button')].find(b => b.textContent === 'Cancel')?.click()`)
+  await screenshot(win, 'projects-list-parts')
+
+  // Clean up.
+  await prisma.project.delete({ where: { id: proj!.id } })
+  setGitTestConfig([])
+  await call('auth:logout')
+  const writable = (d: string): void => {
+    for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+      const p = join(d, e.name)
+      if (e.isDirectory()) writable(p)
+      else fs.chmodSync(p, 0o666)
+    }
+  }
+  try {
+    writable(base)
+    fs.rmSync(base, { recursive: true, force: true })
+  } catch {
+    // Left in the temp folder; harmless.
+  }
+  console.log(`SMOKE_PARTS ${failures.length ? 'issues' : 'ok'}`)
+  return failures
+}
+
 /** Phase 7 step 2: pairing (both sides) with stand-in computers on 127.0.0.1. */
 async function smokeTestPairing(win: BrowserWindow): Promise<string[]> {
   const failures: string[] = []
@@ -2433,7 +2569,11 @@ async function smokeTestPairing(win: BrowserWindow): Promise<string[]> {
   const base2 = `http://127.0.0.1:${o2.pairing.port}`
   const tablet = { id: randomUUID(), name: 'Laptop', key: P.newIdentityKey() }
   expect((await helloAs(base2, await getInfo(base2), tablet, o2.pairing.code)).status === 200 && (await prisma.computer.findUniqueOrThrow({ where: { id: tablet.id } })).name === 'Laptop (2)', 'duplicate name not made unique')
-  expect(!(await call('computers:openPairing')).data?.ok, 'a fourth computer could be added')
+  // Fill the remaining places (limit 5): no further computer can be added.
+  const fillers = [randomUUID(), randomUUID()]
+  await prisma.computer.createMany({ data: fillers.map((id, i) => ({ id, machineId: id, name: `Filler ${i}`, status: 'PENDING' as const })) })
+  expect(!(await call('computers:openPairing')).data?.ok, 'a sixth computer could be added')
+  await prisma.computer.deleteMany({ where: { id: { in: fillers } } })
   expect((await call('computers:closePairing')).data?.ok && (await view()).pairing === null, 'pairing not closed')
   expect((await fetch(`${base2}/ddcc/pair/info`).then(() => 'answered', () => 'closed')) === 'closed', 'listener still answering after close')
   const ap = (await call('computers:approve', { id: tablet.id })).data
@@ -2615,7 +2755,7 @@ async function smokeTestComputers(win: BrowserWindow): Promise<string[]> {
 
   // List: this computer first, activity counted.
   const list = (await call('computers:list')).data
-  expect(list?.thisId === me.id && list.limit === 3 && list.rows.length === 3 && list.rows[0].isThisComputer && list.rows[0].isCentral && list.rows[0].activity.signIns > 0 && list.rows[0].activity.auditEntries > 0 && !list.replacedCopy,
+  expect(list?.thisId === me.id && list.limit === 5 && list.rows.length === 3 && list.rows[0].isThisComputer && list.rows[0].isCentral && list.rows[0].activity.signIns > 0 && list.rows[0].activity.auditEntries > 0 && !list.replacedCopy,
     `list wrong: ${JSON.stringify(list?.rows?.[0])}`)
 
   // UI.
@@ -2631,7 +2771,7 @@ async function smokeTestComputers(win: BrowserWindow): Promise<string[]> {
       return p ? { cards: p.querySelectorAll('[data-testid^=computer-card-]').length, add: !!p.querySelector('[data-testid=computer-add-card]'), count: p.querySelector('[data-testid=computers-tile-count]')?.textContent, text: p.textContent } : null;
     })()`)
   }
-  expect(shown?.cards === 1 && shown.add && /^1Computers \(of 3\)$/.test(shown.count) && /Office PC/.test(shown.text) && /This computer/.test(shown.text) && /Main computer/.test(shown.text) && /2 free/.test(shown.text),
+  expect(shown?.cards === 1 && shown.add && /^1Computers \(of 5\)$/.test(shown.count) && /Office PC/.test(shown.text) && /This computer/.test(shown.text) && /Main computer/.test(shown.text) && /4 free/.test(shown.text),
     `computers UI wrong: ${JSON.stringify(shown).slice(0, 300)}`)
   await screenshot(win, 'computers')
   await call('auth:logout')
@@ -3884,6 +4024,7 @@ async function smokeTestDatabase(win: BrowserWindow): Promise<string[]> {
   if (restarted.state === 'running') failures.push(...(await smokeTestIntegrity(win)).map((f) => `integrity: ${f}`))
   if (restarted.state === 'running') failures.push(...(await smokeTestComputers(win)).map((f) => `computers: ${f}`))
   if (restarted.state === 'running') failures.push(...(await smokeTestPairing(win)).map((f) => `pairing: ${f}`))
+  if (restarted.state === 'running') failures.push(...(await smokeTestParts(win)).map((f) => `parts: ${f}`))
 
   const stoppedAgain = await stopDatabase()
   if (stoppedAgain.state !== 'stopped') failures.push('database did not stop after restart')
@@ -3993,6 +4134,7 @@ function registerHandlers(): void {
   handle('projects:pickFolder', (_req, { event }) => pickFolder(event.sender))
   handle('projects:scan', (req) => scanProject(req))
   handle('projects:add', (req, { actor }) => addProject(actor!, req))
+  handle('projects:addParts', (req, { actor }) => addProjectFromParts(actor!, req))
   handle('projects:list', (_req, { actor }) => listProjects(actor!))
   handle('projects:clone', (req, { actor }) => startClone(actor!, req))
   handle('projects:cloneJobs', (_req, { actor }) => listCloneJobs(actor!))

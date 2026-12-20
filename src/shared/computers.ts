@@ -1,4 +1,4 @@
-/** Phase 7: the computers DDCC runs on (up to three, kept in sync later). */
+/** Phase 7: the computers DDCC runs on (up to five, kept in sync later). */
 
 export type ComputerStatusKey = 'PENDING' | 'APPROVED' | 'REVOKED'
 
@@ -36,7 +36,8 @@ export interface ComputersView {
   limit: number
 }
 
-export const COMPUTER_LIMIT = 3
+/** Raised from 3 to 5 at the user's request (2026-12-20). */
+export const COMPUTER_LIMIT = 5
 export const COMPUTER_NAME_MAX = 60
 
 export interface PairingInfo {
