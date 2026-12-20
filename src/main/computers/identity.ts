@@ -3,6 +3,7 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { safeStorage } from 'electron'
 import { paths } from '../core/paths'
+import { newIdentityKey } from './pair-protocol'
 
 /**
  * This computer's permanent DDCC identity (a random id, created once).
@@ -45,4 +46,41 @@ export function loadIdentity(file: string): ComputerIdentity {
 export function thisComputer(): ComputerIdentity {
   cached ??= loadIdentity(join(paths.config, 'computer-id.bin'))
   return cached
+}
+
+export interface ComputerKey {
+  publicKey: string
+  privateKey: string
+}
+
+let cachedKey: ComputerKey | null = null
+
+/**
+ * This computer's signing key (Ed25519) for pairing and sync. Encrypted like the identity; a copy from
+ * another computer cannot be read, so a new key is made (the other computers then no longer trust it,
+ * which is the point: they must pair with the new computer again).
+ */
+export function loadKey(file: string): ComputerKey & { created: boolean } {
+  const protect = safeStorage.isEncryptionAvailable()
+  if (existsSync(file)) {
+    try {
+      const raw = readFileSync(file)
+      const k = JSON.parse(protect ? safeStorage.decryptString(raw) : raw.toString('utf8')) as ComputerKey
+      if (typeof k.publicKey === 'string' && typeof k.privateKey === 'string') return { ...k, created: false }
+    } catch {
+      // Not readable here: a new key follows.
+    }
+  }
+  const k = newIdentityKey()
+  const text = JSON.stringify(k)
+  writeFileSync(file, protect ? safeStorage.encryptString(text) : text)
+  return { ...k, created: true }
+}
+
+export function thisComputerKey(): ComputerKey {
+  if (!cachedKey) {
+    const { publicKey, privateKey } = loadKey(join(paths.config, 'computer-key.bin'))
+    cachedKey = { publicKey, privateKey }
+  }
+  return cachedKey
 }

@@ -3,7 +3,9 @@ import { COMPUTER_LIMIT, COMPUTER_NAME_MAX, type ComputerRow, type ComputersView
 import type { ActionResult } from '../../shared/ipc'
 import type { Actor } from '../auth/auth-service'
 import { getPrisma } from '../database/client'
-import { thisComputer } from './identity'
+import { thisComputer, thisComputerKey } from './identity'
+import { fingerprintOf } from './pair-protocol'
+import { joinInfo, pairingInfo } from './pairing'
 
 /**
  * The Computers list (Phase 7). This step records this computer only; other computers appear once they
@@ -25,7 +27,8 @@ function facts(): { hostname: string; os: string; cpu: string; ramMb: number } {
 export async function registerThisComputer(): Promise<void> {
   const me = thisComputer()
   const prisma = getPrisma()
-  const f = facts()
+  const key = thisComputerKey()
+  const f = { ...facts(), publicKey: key.publicKey, certFingerprint: fingerprintOf(key.publicKey) }
   const now = new Date()
   const existing = await prisma.computer.findUnique({ where: { id: me.id } })
   await prisma.$transaction(async (tx) => {
@@ -36,7 +39,7 @@ export async function registerThisComputer(): Promise<void> {
       await tx.computer.update({ where: { id: me.id }, data: { ...f, isThisComputer: true, lastSeenAt: now } })
       return
     }
-    await tx.computer.create({ data: { id: me.id, machineId: me.id, name: f.hostname || 'This computer', isThisComputer: true, status: 'APPROVED', lastSeenAt: now, ...f } })
+    await tx.computer.create({ data: { id: me.id, machineId: me.id, name: f.hostname || 'This computer', pairedAt: now, isThisComputer: true, status: 'APPROVED', lastSeenAt: now, ...f } })
     await tx.auditLog.create({
       data: { action: 'computer.registered', targetType: 'Computer', targetId: me.id, details: { name: f.hostname, replacedCopy: me.replacedCopy } }
     })
@@ -54,6 +57,8 @@ export async function listComputers(): Promise<ComputersView> {
     thisId: me.id,
     replacedCopy: me.replacedCopy,
     limit: COMPUTER_LIMIT,
+    pairing: pairingInfo(),
+    join: joinInfo(),
     rows: rows.map(
       (r): ComputerRow => ({
         id: r.id,
@@ -66,6 +71,8 @@ export async function listComputers(): Promise<ComputersView> {
         cpu: r.cpu,
         ramMb: r.ramMb,
         lastAddress: r.lastAddress,
+        fingerprint: r.certFingerprint,
+        pairedAt: r.pairedAt?.toISOString() ?? null,
         lastSeenAt: r.lastSeenAt?.toISOString() ?? null,
         createdAt: r.createdAt.toISOString(),
         activity: { auditEntries: count(audits, r.id), signIns: count(signIns, r.id) }

@@ -25,6 +25,7 @@ import { setTool, toolsReport, verifyTool } from './security/tools'
 import { exportReport, showReport } from './security/reports'
 import { addConnection, connectionResources, linkWebsite, listConnections, removeConnection, testConnection } from './hosting/hosting'
 import { listComputers, renameComputer, setMainComputer } from './computers/computers'
+import { approveComputer, cancelJoin, closePairing, joinComputer, openPairing, rejectComputer, stopPairing } from './computers/pairing'
 import { alertCentre, markAlertsRead, saveAlertSettings, startScheduler, stopScheduler } from './security/alerts'
 import { addWebsite, checkAllWebsites, checkWebsite, listWebsites, openWebsite, setWebsiteArchived, setWebsiteMode, updateWebsite, websiteHistory, websiteRepairPlan, zapScanWebsite } from './websites/websites'
 import { addProject, listCloneJobs, listProjects, pickFolder, scanProject, startClone } from './projects/projects'
@@ -2345,6 +2346,205 @@ async function smokeTestSslDns(win: BrowserWindow): Promise<string[]> {
   return failures
 }
 
+/** Phase 7 step 2: pairing (both sides) with stand-in computers on 127.0.0.1. */
+async function smokeTestPairing(win: BrowserWindow): Promise<string[]> {
+  const failures: string[] = []
+  const call = (channel: string, req?: unknown): Promise<any> =>
+    win.webContents.executeJavaScript(`window.ddcc.invoke(${JSON.stringify(channel)}, ${JSON.stringify(req ?? null)})`)
+  const expect = (cond: boolean, msg: string): void => {
+    if (!cond) failures.push(msg)
+  }
+  const http = await import('node:http')
+  const { randomUUID, randomBytes } = await import('node:crypto')
+  const P = await import('./computers/pair-protocol')
+  const pairing = await import('./computers/pairing')
+  const { thisComputer, thisComputerKey } = await import('./computers/identity')
+  const prisma = (await import('./database/client')).getPrisma()
+  const me = thisComputer()
+  const myKey = thisComputerKey()
+  pairing.setPairingTestHooks({ port: 0, pollMs: 200 })
+  const view = async (): Promise<any> => (await call('computers:list')).data
+  const post = async (url: string, body: unknown): Promise<{ status: number; data: any }> => {
+    const r = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
+    return { status: r.status, data: await r.json() }
+  }
+  const getInfo = async (base: string): Promise<any> => (await fetch(`${base}/ddcc/pair/info`)).json()
+  const helloAs = async (base: string, info: any, who: { id: string; name: string; key: { publicKey: string } }, code: string): Promise<{ status: number; data: any; shared: Buffer; nonce: string }> => {
+    const shared = await P.pairingKey(P.normaliseCode(code)!, info.salt)
+    const nonce = randomBytes(18).toString('base64url')
+    const r = await post(`${base}/ddcc/pair/hello`, { v: 1, id: who.id, name: who.name, hostname: 'LAPTOP-1', os: 'Windows 11', publicKey: who.key.publicKey, nonce, proof: P.helloProof(shared, info.id, who.id, who.key.publicKey, nonce) })
+    return { ...r, shared, nonce }
+  }
+  const statusAs = (base: string, who: { id: string; key: { privateKey: string } }, ts = Date.now(), sigFor = me.id): Promise<{ status: number; data: any }> =>
+    post(`${base}/ddcc/pair/status`, { id: who.id, ts, sig: P.signText(who.key.privateKey, P.statusText(sigFor, who.id, ts)) })
+  const genuineReply = (r: { data: any }, bId: string): boolean => P.verifyText(myKey.publicKey, P.statusReplyText(me.id, bId, r.data.status, r.data.central, r.data.ts), r.data.sig)
+  const waitFor = async (check: () => Promise<boolean>, ms = 8000): Promise<boolean> => {
+    for (let t = 0; t < ms; t += 200) {
+      if (await check()) return true
+      await new Promise((res) => setTimeout(res, 200))
+    }
+    return false
+  }
+
+  // Pure parts.
+  expect(P.isPrivateAddress('192.168.1.5') && P.isPrivateAddress('10.0.0.1') && P.isPrivateAddress('172.20.1.1') && P.isPrivateAddress('::ffff:127.0.0.1') && P.isPrivateAddress('fd12::1') && P.isPrivateAddress('100.101.1.2') &&
+    !P.isPrivateAddress('8.8.8.8') && !P.isPrivateAddress('172.32.0.1') && !P.isPrivateAddress('2001:4860::8888') && !P.isPrivateAddress('example.com'), 'private address check wrong')
+  expect(P.normaliseCode(' k7mqx-3htpa ') === 'K7MQX3HTPA' && P.normaliseCode('K7MQX-3HTP0') === null && P.normaliseCode('short') === null, 'code check wrong')
+  expect(JSON.stringify(P.parseAddress('192.168.1.20')) === '{"host":"192.168.1.20","port":54340}' && P.parseAddress('office-pc:54341')?.port === 54341 && P.parseAddress('[fd00::5]:1234')?.host === 'fd00::5' &&
+    P.parseAddress('a b') === null && P.parseAddress('host:99999') === null && P.parseAddress('http://x') === null, 'address parsing wrong')
+
+  // Permissions.
+  await call('auth:logout')
+  expect(!(await call('computers:openPairing')).ok && !(await call('computers:join', { address: '127.0.0.1', code: 'x' })).ok, 'pairing open while signed out')
+  await call('auth:login', { mode: 'user', login: 'expiring', password: 'Us3r-Passw0rd!' })
+  expect(!(await call('computers:openPairing')).ok && !(await call('computers:approve', { id: 'x' })).ok && !(await call('computers:join', { address: '127.0.0.1', code: 'x' })).ok, 'normal user reached pairing')
+  await call('auth:logout')
+  await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+
+  // ── This computer shows a code; a stand-in laptop joins it. ──
+  const o = (await call('computers:openPairing')).data
+  expect(o?.ok && /^[A-HJKMNP-Z2-9]{5}-[A-HJKMNP-Z2-9]{5}$/.test(o.pairing.code) && o.pairing.port > 0 && o.pairing.codeUnused, `pairing not opened: ${JSON.stringify(o)}`)
+  const base = `http://127.0.0.1:${o?.pairing?.port}`
+  const info = await getInfo(base)
+  expect(info.v === 1 && info.id === me.id && info.publicKey === myKey.publicKey && typeof info.salt === 'string' && !JSON.stringify(info).includes(o.pairing.code.replace('-', '')), 'info wrong or leaks the code')
+  const laptop = { id: randomUUID(), name: 'Laptop', key: P.newIdentityKey() }
+  const wrong = await helloAs(base, info, laptop, P.newPairingCode())
+  expect(wrong.status === 403 && /Wrong code \(4 tries left\)/.test(wrong.data.error) && (await view()).pairing.wrongAttempts === 1, `wrong code not refused: ${JSON.stringify(wrong.data)}`)
+  expect((await post(`${base}/ddcc/pair/hello`, { v: 1, id: 'x' })).status === 400, 'malformed hello accepted')
+  const ok = await helloAs(base, info, laptop, o.pairing.code)
+  expect(ok.status === 200 && ok.data.id === me.id && ok.data.publicKey === myKey.publicKey && ok.data.proof === P.welcomeProof(ok.shared, me.id, myKey.publicKey, laptop.id, ok.nonce), `hello failed: ${JSON.stringify(ok.data)}`)
+  const lrow = await prisma.computer.findUnique({ where: { id: laptop.id } })
+  expect(lrow?.status === 'PENDING' && lrow.publicKey === laptop.key.publicKey && lrow.certFingerprint === P.fingerprintOf(laptop.key.publicKey) && lrow.lastAddress === '127.0.0.1' && lrow.name === 'Laptop' && lrow.hostname === 'LAPTOP-1',
+    `laptop not recorded: ${JSON.stringify(lrow)}`)
+  expect((await helloAs(base, info, { ...laptop, id: randomUUID() }, o.pairing.code)).status === 410 && !(await view()).pairing.codeUnused, 'code used twice')
+  const s1 = await statusAs(base, laptop)
+  expect(s1.status === 200 && s1.data.status === 'PENDING' && genuineReply(s1, laptop.id), `status not pending/signed: ${JSON.stringify(s1.data)}`)
+  expect((await statusAs(base, { ...laptop, key: P.newIdentityKey() })).status === 403 && (await statusAs(base, laptop, Date.now() - 5 * 60000)).status === 400, 'forged or old status accepted')
+  const stranger = { id: randomUUID(), key: P.newIdentityKey() }
+  const s2 = await statusAs(base, stranger)
+  expect(s2.data.status === 'UNKNOWN' && genuineReply(s2, stranger.id), 'unknown computer not answered UNKNOWN')
+  expect((await call('computers:approve', { id: laptop.id })).data?.ok, 'approve failed')
+  const s3 = await statusAs(base, laptop)
+  expect(s3.data.status === 'APPROVED' && s3.data.central === true && genuineReply(s3, laptop.id) && (await prisma.computer.findUniqueOrThrow({ where: { id: laptop.id } })).approvedById !== null, `approval not reported: ${JSON.stringify(s3.data)}`)
+  expect(!(await call('computers:approve', { id: laptop.id })).data?.ok && !(await call('computers:approve', { id: me.id })).data?.ok, 'approved twice or approved itself')
+
+  // Approval needs open pairing; rejecting deletes the request.
+  const o2 = (await call('computers:openPairing')).data
+  const base2 = `http://127.0.0.1:${o2.pairing.port}`
+  const tablet = { id: randomUUID(), name: 'Laptop', key: P.newIdentityKey() }
+  expect((await helloAs(base2, await getInfo(base2), tablet, o2.pairing.code)).status === 200 && (await prisma.computer.findUniqueOrThrow({ where: { id: tablet.id } })).name === 'Laptop (2)', 'duplicate name not made unique')
+  expect(!(await call('computers:openPairing')).data?.ok, 'a fourth computer could be added')
+  expect((await call('computers:closePairing')).data?.ok && (await view()).pairing === null, 'pairing not closed')
+  expect((await fetch(`${base2}/ddcc/pair/info`).then(() => 'answered', () => 'closed')) === 'closed', 'listener still answering after close')
+  const ap = (await call('computers:approve', { id: tablet.id })).data
+  expect(!ap?.ok && /closed/.test(ap?.error), 'approved while pairing closed')
+  expect((await call('computers:reject', { id: tablet.id })).data?.ok && !(await prisma.computer.findUnique({ where: { id: tablet.id } })), 'reject failed')
+
+  // Five wrong codes close pairing.
+  const o3 = (await call('computers:openPairing')).data
+  const base3 = `http://127.0.0.1:${o3.pairing.port}`
+  const info3 = await getInfo(base3)
+  let last: any = null
+  for (let i = 0; i < 5; i++) last = await helloAs(base3, info3, { id: randomUUID(), name: 'Guess', key: P.newIdentityKey() }, P.newPairingCode())
+  expect(/Too many wrong codes/.test(last?.data?.error) && (await view()).pairing === null, 'pairing not closed after 5 wrong codes')
+  await waitFor(async () => (await prisma.auditLog.count({ where: { action: 'computer.pairingClosed', details: { path: ['reason'], equals: '5 wrong codes' } } })) > 0)
+  const closedAudit = await prisma.auditLog.findFirst({ where: { action: 'computer.pairingClosed' }, orderBy: { createdAt: 'desc' } })
+  expect((closedAudit?.details as any)?.reason === '5 wrong codes', 'closing reason not logged')
+
+  // ── This computer joins a stand-in main computer. ──
+  const fake = { id: randomUUID(), key: P.newIdentityKey(), salt: randomBytes(16).toString('base64url'), code: P.newPairingCode(), status: 'PENDING' as string, mitm: false, b: null as any }
+  const fakeShared = await P.pairingKey(fake.code, fake.salt)
+  const send = (res: import('node:http').ServerResponse, code: number, body: unknown): void => {
+    res.writeHead(code, { 'content-type': 'application/json' })
+    res.end(JSON.stringify(body))
+  }
+  const srv = http.createServer((req, res) => {
+    let body = ''
+    req.on('data', (c) => (body += c))
+    req.on('end', () => {
+      const b = body ? JSON.parse(body) : null
+      if (req.url === '/ddcc/pair/info') return send(res, 200, { v: 1, id: fake.id, name: 'Main PC', publicKey: fake.key.publicKey, salt: fake.salt })
+      if (req.url === '/ddcc/pair/hello') {
+        if (b.proof !== P.helloProof(fakeShared, fake.id, b.id, b.publicKey, b.nonce)) return send(res, 403, { error: 'Wrong code (4 tries left).' })
+        fake.b = b
+        return send(res, 200, { ok: true, id: fake.id, name: 'Main PC', publicKey: fake.key.publicKey, proof: fake.mitm ? 'forged' : P.welcomeProof(fakeShared, fake.id, fake.key.publicKey, b.id, b.nonce) })
+      }
+      if (req.url === '/ddcc/pair/status') {
+        if (!fake.b || !P.verifyText(fake.b.publicKey, P.statusText(fake.id, b.id, b.ts), b.sig)) return send(res, 403, { error: 'Signature not valid.' })
+        const ts = Date.now()
+        return send(res, 200, { status: fake.status, central: true, ts, sig: P.signText(fake.key.privateKey, P.statusReplyText(fake.id, b.id, fake.status as never, true, ts)) })
+      }
+      send(res, 404, {})
+    })
+  })
+  await new Promise<void>((done) => srv.listen(0, '127.0.0.1', () => done()))
+  const fakeAddr = `127.0.0.1:${(srv.address() as { port: number }).port}`
+  const joinWith = async (address: string, code: string): Promise<any> => (await call('computers:join', { address, code })).data
+
+  expect(/own network/.test((await joinWith('8.8.8.8', fake.code))?.error) && /10 letters/.test((await joinWith(fakeAddr, 'abc'))?.error) && /address shown/.test((await joinWith('a b', fake.code))?.error), 'bad join input accepted')
+  const self = (await call('computers:openPairing')).data
+  expect(/same computer/.test((await joinWith(`127.0.0.1:${self.pairing.port}`, self.pairing.code))?.error), 'joined itself')
+  await call('computers:closePairing')
+  expect(/Wrong code/.test((await joinWith(fakeAddr, P.newPairingCode()))?.error), 'wrong code error not shown')
+  fake.mitm = true
+  expect(/could not prove/.test((await joinWith(fakeAddr, fake.code))?.error) && !(await prisma.computer.findUnique({ where: { id: fake.id } })), 'impostor accepted')
+  fake.mitm = false
+  fake.status = 'UNKNOWN'
+  expect((await joinWith(fakeAddr, fake.code))?.ok, 'join (to be rejected) failed')
+  expect(await waitFor(async () => (await view()).join?.state === 'failed') && !(await prisma.computer.findUnique({ where: { id: fake.id } })), 'rejection not handled')
+  await call('computers:cancelJoin')
+  fake.status = 'PENDING'
+  expect((await joinWith(fakeAddr, fake.code))?.ok && (await view()).join?.state === 'waiting', 'join (to be cancelled) failed')
+  expect((await call('computers:cancelJoin')).data?.ok && !(await prisma.computer.findUnique({ where: { id: fake.id } })) && (await view()).join === null, 'cancel failed')
+
+  // UI: open pairing with the button, a request arrives, reject it with the button.
+  await win.webContents.reload()
+  const ui = async (js: string): Promise<any> => win.webContents.executeJavaScript(`(() => {
+      const tab = [...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'Computers');
+      if (tab && !document.querySelector('[data-testid=computers-panel]')) tab.click();
+      ${js}
+    })()`)
+  expect(await waitFor(async () => !!(await ui(`const b = document.querySelector('[data-testid=pairing-open]'); b?.click(); return !!b;`)), 30000), 'pairing button missing')
+  let shownCode = ''
+  await waitFor(async () => /^[A-Z0-9]{5}-[A-Z0-9]{5}$/.test((shownCode = (await ui(`return document.querySelector('[data-testid=pairing-code]')?.textContent ?? ''`)) ?? '')))
+  const pv = (await view()).pairing
+  expect(!!pv && shownCode === pv.code, `code not shown: "${shownCode}"`)
+  const phone = { id: randomUUID(), name: 'Home PC', key: P.newIdentityKey() }
+  const bu = `http://127.0.0.1:${pv?.port}`
+  expect((await helloAs(bu, await getInfo(bu), phone, pv?.code ?? '')).status === 200, 'UI pairing hello failed')
+  expect(await waitFor(async () => !!(await ui(`return document.querySelector('[data-testid=computer-approve]') && /Home PC/.test(document.querySelector('[data-testid=computers-panel]').textContent)`))), 'request not shown with Approve')
+  await screenshot(win, 'computers-pairing')
+  await ui(`document.querySelector('[data-testid=computer-reject]')?.click()`)
+  expect(await waitFor(async () => !(await prisma.computer.findUnique({ where: { id: phone.id } }))), 'Reject button did not work')
+  await ui(`document.querySelector('[data-testid=pairing-close]')?.click()`)
+  expect(await waitFor(async () => (await view()).pairing === null), 'Stop button did not close pairing')
+
+  // Proper join: approved by the stand-in main computer, which becomes the main computer here too.
+  expect((await joinWith(fakeAddr, ` ${fake.code.toLowerCase().slice(0, 5)}-${fake.code.toLowerCase().slice(5)} `))?.ok, 'join failed')
+  const pend = await prisma.computer.findUnique({ where: { id: fake.id } })
+  expect(pend?.status === 'PENDING' && pend.name === 'Main PC' && pend.publicKey === fake.key.publicKey && pend.lastAddress === fakeAddr && fake.b?.publicKey === myKey.publicKey, `pending main not recorded: ${JSON.stringify(pend)}`)
+  fake.status = 'APPROVED'
+  expect(await waitFor(async () => (await view()).join?.state === 'approved'), `approval not received: ${JSON.stringify((await view()).join)}`)
+  const joined = await prisma.computer.findUniqueOrThrow({ where: { id: fake.id } })
+  const mine = await prisma.computer.findUniqueOrThrow({ where: { id: me.id } })
+  expect(joined.status === 'APPROVED' && joined.isCentral && !mine.isCentral && !!joined.pairedAt && (await prisma.auditLog.count({ where: { action: 'computer.joined', targetId: fake.id } })) === 1, 'join result not saved')
+  const actions = new Set((await prisma.auditLog.findMany({ where: { action: { startsWith: 'computer.' } } })).map((a) => a.action))
+  expect(['computer.pairingOpened', 'computer.pairingClosed', 'computer.joinRequested', 'computer.approved', 'computer.rejected', 'computer.joinSent', 'computer.joined', 'computer.joinRefused', 'computer.joinCancelled'].every((a) => actions.has(a)), `audit missing: ${[...actions]}`)
+  await win.webContents.reload()
+  await waitFor(async () => !!(await ui(`return document.querySelectorAll('[data-testid^=computer-card-]').length === 3`)), 30000)
+  await screenshot(win, 'computers-paired')
+
+  // Clean up.
+  await call('computers:cancelJoin')
+  await new Promise<void>((done) => { srv.closeAllConnections(); srv.close(() => done()) })
+  await prisma.computer.deleteMany({ where: { id: { in: [laptop.id, fake.id] } } })
+  await call('computers:setMain', { id: me.id })
+  pairing.setPairingTestHooks({ port: null, pollMs: 3000 })
+  await call('auth:logout')
+  console.log(`SMOKE_PAIRING ${failures.length ? 'issues' : 'ok'}`)
+  return failures
+}
+
 /** Phase 7 step 1: this computer's identity, the computer stamp on audit entries and sessions, the Computers tab. */
 async function smokeTestComputers(win: BrowserWindow): Promise<string[]> {
   const failures: string[] = []
@@ -2428,10 +2628,10 @@ async function smokeTestComputers(win: BrowserWindow): Promise<string[]> {
       const tab = [...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'Computers');
       if (tab && !document.querySelector('[data-testid=computers-panel]')) tab.click();
       const p = document.querySelector('[data-testid=computers-panel]');
-      return p ? { cards: p.querySelectorAll('[data-testid^=computer-]').length && p.querySelectorAll('[data-testid=computer-name]').length, text: p.textContent } : null;
+      return p ? { cards: p.querySelectorAll('[data-testid^=computer-card-]').length, add: !!p.querySelector('[data-testid=computer-add-card]'), count: p.querySelector('[data-testid=computers-tile-count]')?.textContent, text: p.textContent } : null;
     })()`)
   }
-  expect(shown?.cards === 1 && /Office PC/.test(shown.text) && /This computer/.test(shown.text) && /Main computer/.test(shown.text) && /1 of 3 computers/.test(shown.text) && /Free place for computer 3/.test(shown.text),
+  expect(shown?.cards === 1 && shown.add && /^1Computers \(of 3\)$/.test(shown.count) && /Office PC/.test(shown.text) && /This computer/.test(shown.text) && /Main computer/.test(shown.text) && /2 free/.test(shown.text),
     `computers UI wrong: ${JSON.stringify(shown).slice(0, 300)}`)
   await screenshot(win, 'computers')
   await call('auth:logout')
@@ -3683,6 +3883,7 @@ async function smokeTestDatabase(win: BrowserWindow): Promise<string[]> {
   if (restarted.state === 'running') failures.push(...(await smokeTestHosting(win)).map((f) => `hosting: ${f}`))
   if (restarted.state === 'running') failures.push(...(await smokeTestIntegrity(win)).map((f) => `integrity: ${f}`))
   if (restarted.state === 'running') failures.push(...(await smokeTestComputers(win)).map((f) => `computers: ${f}`))
+  if (restarted.state === 'running') failures.push(...(await smokeTestPairing(win)).map((f) => `pairing: ${f}`))
 
   const stoppedAgain = await stopDatabase()
   if (stoppedAgain.state !== 'stopped') failures.push('database did not stop after restart')
@@ -3824,6 +4025,12 @@ function registerHandlers(): void {
   handle('computers:list', () => listComputers())
   handle('computers:rename', (req, { actor }) => renameComputer(actor!, req))
   handle('computers:setMain', (req, { actor }) => setMainComputer(actor!, req))
+  handle('computers:openPairing', (_req, { actor }) => openPairing(actor!))
+  handle('computers:closePairing', (_req, { actor }) => closePairing(actor!))
+  handle('computers:approve', (req, { actor }) => approveComputer(actor!, req))
+  handle('computers:reject', (req, { actor }) => rejectComputer(actor!, req))
+  handle('computers:join', (req, { actor }) => joinComputer(actor!, req))
+  handle('computers:cancelJoin', (_req, { actor }) => cancelJoin(actor!))
   handle('hosting:add', (req, { actor }) => addConnection(actor!, req))
   handle('hosting:test', (req, { actor }) => testConnection(actor!, req))
   handle('hosting:remove', (req, { actor }) => removeConnection(actor!, req))
@@ -3856,6 +4063,7 @@ app.on('before-quit', (event) => {
   event.preventDefault()
   quitting = true
   stopScheduler()
+  stopPairing()
   void stopDatabase().finally(() => app.quit())
 })
 

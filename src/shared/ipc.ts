@@ -12,7 +12,7 @@ import type { DatabaseCentreResult } from './databases'
 import type { AlertCentre, AlertSettings } from './alerts'
 import type { ReportRequest, ReportResult } from './reports'
 import type { ToolKey, ToolsReport, ToolVerifyResult } from './tools'
-import type { ComputersView } from './computers'
+import type { ComputersView, PairingResult } from './computers'
 import type { HostingConnectionRow, HostingProviderKey, HostingResourcesResult, HostingResult } from './hosting'
 import type { ProtectionModeKey, RepairPlanResult, WebsiteCheckResult, WebsiteHistoryRow, WebsiteInput, WebsiteResult, WebsiteRow, WebsiteUpdate } from './websites'
 import type {
@@ -247,6 +247,12 @@ export interface IpcContract {
   'computers:list': { request: void; response: ComputersView }
   'computers:rename': { request: { id: string; name: string }; response: ActionResult }
   'computers:setMain': { request: { id: string }; response: ActionResult }
+  'computers:openPairing': { request: void; response: PairingResult }
+  'computers:closePairing': { request: void; response: ActionResult }
+  'computers:approve': { request: { id: string }; response: ActionResult }
+  'computers:reject': { request: { id: string }; response: ActionResult }
+  'computers:join': { request: { address: string; code: string }; response: ActionResult }
+  'computers:cancelJoin': { request: void; response: ActionResult }
   'hosting:add': { request: { provider: HostingProviderKey; token: string; label?: string }; response: HostingResult }
   'hosting:test': { request: { id: string }; response: HostingResult }
   'hosting:remove': { request: { id: string; confirm: boolean }; response: ActionResult }
@@ -356,6 +362,12 @@ export const IPC_ACCESS: Readonly<Record<IpcChannel, Access>> = {
   'computers:list': 'admin',
   'computers:rename': 'admin',
   'computers:setMain': 'admin',
+  'computers:openPairing': 'admin',
+  'computers:closePairing': 'admin',
+  'computers:approve': 'admin',
+  'computers:reject': 'admin',
+  'computers:join': 'admin',
+  'computers:cancelJoin': 'admin',
   'hosting:add': 'admin',
   'hosting:test': 'admin',
   'hosting:remove': 'admin',

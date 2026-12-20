@@ -197,7 +197,9 @@ model Computer {
   isThisComputer  Boolean        @default(false)
   isCentral       Boolean        @default(false)
   status          ComputerStatus @default(PENDING)
-  certFingerprint String? // TLS certificate fingerprint for mutual auth
+  certFingerprint String? // fingerprint of publicKey, shown on both screens
+  publicKey       String? // Ed25519 public key (base64 DER): messages from this computer must be signed with it
+  pairedAt        DateTime?
   hostname        String?
   os              String?
   cpu             String?
