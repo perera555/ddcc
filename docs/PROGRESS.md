@@ -10,7 +10,7 @@ _Last updated: 2026-12-20_
 | 8 – Administrator and FREE/PAID user management | ✅ All 6 steps done (2026-12-19). Left for later phases: device-limit check at sign-in (with computer sync), storage/build counters (with those features) |
 | 3 – Local runtime and database management | ✅ All 5 steps done (2026-12-20). Left for later phases: Prisma migrations for imported projects (Phase 4), database backups and restore (Phase 16). |
 | 4 – Project import and analysis | 🟡 Started: steps 1–2 of 5 done |
-| 12 – Security centre (extended with the user's "Website protection & cybersecurity" plan, 2026-12-20) | 🟡 Started: steps 1–12 of 12 built (1–5 fully tested; full smoke run pending) |
+| 12 – Security centre (extended with the user's "Website protection & cybersecurity" plan, 2026-12-20) | ✅ All 12 steps done (2026-12-20), full smoke suite passed (Gitleaks and Trivy run live). Not yet tried: ClamAV and OWASP ZAP (not installed here), hosting with real accounts |
 | 5–7, 9–11, 13–17 | ⬜ Not started |
 | 18 – Digital Marketing & Promotion Centre (added by the user 2026-12-20; to be done after the security steps) | ⬜ Planned |
 
@@ -23,13 +23,13 @@ Every result must come from a real check; external tools are reported as working
 | 3 | Package vulnerabilities for projects (OSV.dev database, from lock files), severity Critical–Informational | ✅ Done – smoke test pass, live OSV.dev check OK |
 | 4 | Websites: register sites (address, project, hosting, environment) and a Websites dashboard (site cards, design references saved) | ✅ Done – smoke test pass |
 | 5 | Uptime and response time, HTTPS redirect and security-header checks, history | ✅ Done – smoke test pass, live check OK |
-| 6 | SSL certificate (expiry, errors), DNS records with change detection, domain expiry (RDAP) | ✅ Built – live check OK; smoke test written, full run at the end of the phase |
-| 7 | Alerts: in-app alerts and schedules for downtime, SSL, DNS, domain, secrets, vulnerabilities (failed backups come with Phase 16; email/SMS need an outside service – not built) | ✅ Built – smoke test written ("ALERTS"), full run at the end of the phase |
-| 8 | Reports: HTML, CSV and PDF with findings, evidence, recommendations, status and history | ✅ Built – smoke test written ("REPORTS"), full run at the end of the phase |
-| 9 | Monitor / Protection / Repair modes: suggested fixes with preview, backup first, apply only after approval, verify after | ✅ Built – smoke test written ("MODES"), full run at the end of the phase. Fixes are prepared, applied by you, then verified; applying them through DDCC needs hosting connections (step 11) |
-| 10 | Optional tools, each verified before use: Gitleaks, Trivy, OWASP ZAP (needs Java), ClamAV; CrowdSec is server-side (Linux hosting) | ✅ Built – Gitleaks 8.30.1 and Trivy 0.77.0 checked live; ClamAV and ZAP not installed on this PC (their verification runs on your computer once installed); smoke test written ("TOOLS"), full run at the end of the phase |
-| 11 | Hosting connections (Vercel, Cloudflare, VPS) with tokens stored encrypted – overlaps Phase 13 | ✅ Built (read-only: Vercel, Netlify, Cloudflare, GitHub) – tested against stand-in APIs in the smoke test ("HOSTING"), not yet with real accounts; full run at the end of the phase. VPS (SSH) and applying fixes after approval belong to Phase 13 |
-| 12 | File-integrity monitoring and backup verification – overlaps Phase 16 | ✅ Built – checked live on test folders; smoke test written ("INTEGRITY"). Backup *making* and restore belong to Phase 16 |
+| 6 | SSL certificate (expiry, errors), DNS records with change detection, domain expiry (RDAP) | ✅ Built – live check OK; smoke test pass |
+| 7 | Alerts: in-app alerts and schedules for downtime, SSL, DNS, domain, secrets, vulnerabilities (failed backups come with Phase 16; email/SMS need an outside service – not built) | ✅ Built – smoke test pass |
+| 8 | Reports: HTML, CSV and PDF with findings, evidence, recommendations, status and history | ✅ Built – smoke test pass |
+| 9 | Monitor / Protection / Repair modes: suggested fixes with preview, backup first, apply only after approval, verify after | ✅ Built – smoke test pass. Fixes are prepared, applied by you, then verified; applying them through DDCC needs hosting connections (step 11) |
+| 10 | Optional tools, each verified before use: Gitleaks, Trivy, OWASP ZAP (needs Java), ClamAV; CrowdSec is server-side (Linux hosting) | ✅ Built – Gitleaks 8.30.1 and Trivy 0.77.0 checked live; ClamAV and ZAP not installed on this PC (their verification runs on your computer once installed); smoke test pass |
+| 11 | Hosting connections (Vercel, Cloudflare, VPS) with tokens stored encrypted – overlaps Phase 13 | ✅ Built (read-only: Vercel, Netlify, Cloudflare, GitHub) – smoke test pass against stand-in APIs, not yet with real accounts. VPS (SSH) and applying fixes after approval belong to Phase 13 |
+| 12 | File-integrity monitoring and backup verification – overlaps Phase 16 | ✅ Built – checked live on test folders; smoke test pass. Backup *making* and restore belong to Phase 16 |
 
 ### Phase 18 steps (planned, small pieces) – Digital Marketing & Promotion Centre
 Rules from the user's plan: official platform APIs only, following each platform's policies; nothing is published, no bulk message sent, no advert launched and no money spent without administrator approval, with the cost shown first; no promise of free boosting; social logins via official OAuth with tokens encrypted (never passwords); only real data from connected platforms or configured tracking; paid or external services (AI, advert platforms, API subscriptions) clearly marked; free/local tools preferred.
@@ -217,4 +217,4 @@ Rules from the user's plan: official platform APIs only, following each platform
 - Fixed: two garbled characters in the setup wizard ("·" and "…"), caused by a PowerShell edit. Source files must be edited with UTF-8-safe tools only.
 
 ## Next step
-The full smoke run that ends Phase 12 (covers "SSLDNS", "ALERTS", "REPORTS", "MODES", "TOOLS", "HOSTING", "INTEGRITY" and the updated step 5 test; for a live tools run set DDCC_GITLEAKS_EXE / DDCC_TRIVY_EXE). Then Phase 11, Phase 16, Phase 4 steps 3–5. Or resume Phase 2 when the internet connection is stable: `npm install -D --save-exact electron-builder@26.18.0` with the retry flags.
+Phase 12 is finished. Next: Phase 7 (sync between the 3 computers) or another phase the user picks – Phase 4 steps 3–5, Phase 16 (backups, reuses the backup checks), Phase 11, Phase 13. Phase 2 resumes when the internet connection is stable: `npm install -D --save-exact electron-builder@26.18.0` with the retry flags.

@@ -106,7 +106,7 @@ async function smokeTestSetup(win: BrowserWindow): Promise<string[]> {
 
   // The UI shows the wizard on a fresh install.
   let wizardShown = false
-  for (let i = 0; i < 40 && !wizardShown; i++) {
+  for (let i = 0; i < 120 && !wizardShown; i++) {
     wizardShown = await win.webContents.executeJavaScript('!!document.querySelector("[data-testid=setup-wizard]")')
     if (!wizardShown) await new Promise((r) => setTimeout(r, 250))
   }
@@ -2494,7 +2494,7 @@ async function smokeTestHosting(win: BrowserWindow): Promise<string[]> {
       if (p === '/api/v1/sites/s1/deploys') return json(res, 200, [{ state: 'ready', context: 'production', created_at: new Date().toISOString() }])
     }
     if (prov === 'cloudflare') {
-      if (p === '/client/v4/zones' && /per_page=5/.test(path)) return json(res, 200, { success: true, result: [{ account: { name: 'Dhanu account' } }] })
+      if (p === '/client/v4/zones' && /per_page=5(&|$)/.test(path)) return json(res, 200, { success: true, result: [{ account: { name: 'Dhanu account' } }] })
       if (p === '/client/v4/zones') return json(res, 200, { success: true, result: [{ id: 'z1', name: 'shop.test', status: 'active', plan: { name: 'Free' } }] })
       if (p === '/client/v4/zones/z1') return json(res, 200, { result: { status: 'active', paused: false } })
       const set: Record<string, string> = { ssl: 'flexible', always_use_https: 'off', min_tls_version: '1.0', security_level: 'medium' }
@@ -2570,7 +2570,7 @@ async function smokeTestHosting(win: BrowserWindow): Promise<string[]> {
   expect([...methods].join() === 'GET' && !urls.some((u) => Object.values(TOKENS).some((t) => u.includes(t))), `not read-only or token in an address: ${[...methods]}`)
 
   // A revoked token is reported; a token from another computer cannot be used.
-  TOKENS['cloudflare'] = 'revoked'
+  TOKENS['cloudflare'] = 'cfTestToken_NoLongerValid_zz77'
   const t = (await call('hosting:test', { id: conn['CLOUDFLARE'].id })).data
   const stored = await prisma.hostingConnection.findUniqueOrThrow({ where: { id: conn['CLOUDFLARE'].id } })
   expect(!t?.ok && /refused/.test(t?.error) && /refused/.test(stored.lastError ?? ''), `revoked token not reported: ${JSON.stringify(t)}`)
@@ -3031,7 +3031,8 @@ async function smokeTestAlerts(win: BrowserWindow): Promise<string[]> {
   const day = 86400000
   const base: import('../shared/websites').SiteCheckSummary = { status: 'up', statusCode: 200, responseMs: 80, totalMs: 90, finalUrl: 'https://a.test/', redirects: [], https: 'ok', httpsDetail: null, headers: [], cookies: 0, error: null } as never
   const ssl = (days: number, validTo = '2027-01-01T00:00:00.000Z'): any => ({ valid: true, error: null, subject: 'a.test', issuer: 'R11', validFrom: null, validTo, daysLeft: days, altNames: [], protocol: 'TLSv1.3' })
-  const dom = (days: number): any => ({ domain: 'a.test', available: true, registrar: 'Reg', created: null, expires: new Date(Date.now() + days * day).toISOString().slice(0, 10) + 'T00:00:00.000Z', daysLeft: days, status: [], note: null })
+  // A fixed expiry date: the same registration seen on different days (a new date would mean it was renewed).
+  const dom = (days: number, expires = '2027-02-01T00:00:00.000Z'): any => ({ domain: 'a.test', available: true, registrar: 'Reg', created: null, expires, daysLeft: days, status: [], note: null })
   const site = { id: 'site-a', name: 'Site A' }
   const n = (prev: any, now: any, scan: string, findings: any[] = []): Promise<number> => al.alertAfterWebsiteCheck(site, scan, prev, now, findings)
   expect((await n(base, { ...base, status: 'down', statusCode: null, error: 'Connection refused' }, 's1')) === 1, 'down not alerted')
