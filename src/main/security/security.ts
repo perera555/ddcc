@@ -7,6 +7,7 @@ import { allowlistSummary } from '../core/safe-exec'
 import { getPrisma } from '../database/client'
 import { getDbStatus } from '../database/postgres-manager'
 import { scanStatus } from './scans'
+import { websiteStatus } from '../websites/websites'
 
 const LOCAL = new Set(['127.0.0.1', 'localhost', '::1'])
 
@@ -48,6 +49,7 @@ export async function securityReport(actor: Actor): Promise<SecurityReport> {
   const locked = lockedLogins()
   const db = getDbStatus()
   const [secretStatus, pkgStatus] = await Promise.all([scanStatus('secrets'), scanStatus('packages')])
+  const site = await websiteStatus()
   const windowSafe =windowPrefs.length > 0 && windowPrefs.every((p) => p.contextIsolation === true && p.sandbox === true && !p.nodeIntegration && p.webSecurity !== false)
   const allow = allowlistSummary()
 
@@ -145,6 +147,16 @@ export async function securityReport(actor: Actor): Promise<SecurityReport> {
         : !pkgStatus.scanned
           ? `None of the ${pkgStatus.projects} project(s) has had its packages checked yet. Use "Check packages" below (uses the free OSV.dev database online).`
           : `${pkgStatus.scanned} of ${pkgStatus.projects} project(s) checked against OSV.dev. Latest results: ${pkgStatus.critical} critical, ${pkgStatus.high} high, ${pkgStatus.other} medium/low.`
+    },
+    {
+      key: 'websites',
+      label: 'Websites',
+      status: !site.sites ? 'info' : !site.checked ? 'info' : site.down || site.critical ? 'problem' : site.high || site.medium || site.warning ? 'warning' : 'ok',
+      detail: !site.sites
+        ? 'No websites registered yet. Add your sites in the Websites tab.'
+        : !site.checked
+          ? `${site.sites} website(s) registered, none checked yet. Use "Check now" in the Websites tab.`
+          : `${site.checked} of ${site.sites} website(s) checked: ${site.up} up, ${site.warning} with a warning, ${site.down} down. Latest findings: ${site.critical} critical, ${site.high} high, ${site.medium} medium.`
     },
     {
       key: 'backups',

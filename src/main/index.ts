@@ -21,7 +21,7 @@ import { getUserDetail } from './users/user-detail'
 import { adminOverview, markNotificationsRead, userOverview } from './users/overview'
 import { auditLog, endSession, recordWindowPreferences, securityReport, unlockSignIn } from './security/security'
 import { projectScans, scanFindings, scanProjectPackages, scanProjectSecrets } from './security/scans'
-import { addWebsite, listWebsites, openWebsite, setWebsiteArchived, updateWebsite } from './websites/websites'
+import { addWebsite, checkAllWebsites, checkWebsite, listWebsites, openWebsite, setWebsiteArchived, updateWebsite, websiteHistory } from './websites/websites'
 import { addProject, listCloneJobs, listProjects, pickFolder, scanProject, startClone } from './projects/projects'
 import { detectRuntimes, getFixPlan, listInstallJobs, openDownloadPage, startInstall } from './system/runtimes'
 import { inspectDatabases } from './database/inspector'
@@ -2169,6 +2169,217 @@ async function smokeTestWebsites(win: BrowserWindow): Promise<string[]> {
   return failures
 }
 
+/** Phase 12 step 5: website checks (status, timing, http→https, security headers, cookies) with history. */
+async function smokeTestSiteChecks(win: BrowserWindow): Promise<string[]> {
+  const failures: string[] = []
+  const call = (channel: string, req?: unknown): Promise<any> =>
+    win.webContents.executeJavaScript(`window.ddcc.invoke(${JSON.stringify(channel)}, ${JSON.stringify(req ?? null)})`)
+  const expect = (cond: boolean, msg: string): void => {
+    if (!cond) failures.push(msg)
+  }
+  const http = await import('node:http')
+  const prisma = (await import('./database/client')).getPrisma()
+  const sc = await import('./websites/site-check')
+
+  // Header review on its own.
+  const good = {
+    'strict-transport-security': 'max-age=31536000; includeSubDomains',
+    'content-security-policy': "default-src 'self'; frame-ancestors 'self'",
+    'x-content-type-options': 'nosniff',
+    'referrer-policy': 'strict-origin-when-cross-origin',
+    'permissions-policy': 'camera=(), microphone=()',
+    server: 'nginx'
+  }
+  const g = sc.analyseHeaders(new Headers(good), true, 'Vercel')
+  expect(g.hits.length === 0 && g.results.length === 6 && g.results.every((r) => r.ok), `good headers flagged: ${JSON.stringify(g.hits.map((h) => h.rule))}`)
+  const weak = sc.analyseHeaders(new Headers({ 'strict-transport-security': 'max-age=600', 'content-security-policy': "script-src 'self' 'unsafe-inline'", 'x-frame-options': 'DENY',
+    'x-content-type-options': 'nosniff', 'referrer-policy': 'unsafe-url', 'permissions-policy': 'camera=()', 'x-powered-by': 'PHP/8.1.2' }), true, 'VPS')
+  expect(weak.hits.map((h) => h.rule).sort().join() === 'csp-unsafe-inline,hsts-short,referrer-unsafe,version-x-powered-by', `weak headers: ${weak.hits.map((h) => h.rule)}`)
+  const vercelHint = sc.analyseHeaders(new Headers({}), true, 'Vercel').hits.find((h) => h.rule === 'hsts-missing')?.recommendation ?? ''
+  expect(/vercel\.json/.test(vercelHint), 'hosting-specific advice missing')
+  const ck = new Headers()
+  ck.append('set-cookie', 'session_id=TOPSECRET999; Path=/')
+  ck.append('set-cookie', 'theme=dark; Secure; HttpOnly; SameSite=Lax')
+  const cookieHits = sc.analyseHeaders(ck, true, null).hits.filter((h) => h.rule.startsWith('cookie-'))
+  expect(cookieHits.length === 1 && cookieHits[0]!.severity === 'MEDIUM' && /Secure, HttpOnly, SameSite/.test(cookieHits[0]!.title) && !JSON.stringify(cookieHits).includes('TOPSECRET999'),
+    `cookie check wrong: ${JSON.stringify(cookieHits)}`)
+  expect(sc.analyseHeaders(new Headers({}), false, null).results.every((r) => r.name !== 'Strict-Transport-Security'), 'HSTS required on plain http')
+
+  // Local stand-in websites. Each records the requests it gets.
+  const requests: Array<{ method: string; ua: string; url: string }> = []
+  let badFixed = false
+  const serve = (handler: (req: import('node:http').IncomingMessage, res: import('node:http').ServerResponse) => void): Promise<{ port: number; close: () => Promise<void> }> =>
+    new Promise((resolve) => {
+      const s = http.createServer((req, res) => {
+        requests.push({ method: req.method ?? '', ua: String(req.headers['user-agent'] ?? ''), url: req.url ?? '' })
+        handler(req, res)
+      })
+      s.listen(0, '127.0.0.1', () =>
+        resolve({ port: (s.address() as { port: number }).port, close: () => new Promise<void>((r) => { s.closeAllConnections(); s.close(() => r()) }) })
+      )
+    })
+  const goodSite = await serve((req, res) => {
+    if (req.url === '/old') {
+      res.writeHead(308, { location: '/' })
+      return res.end()
+    }
+    res.writeHead(200, { ...good, 'set-cookie': 'session=SECRETVALUE1; Secure; HttpOnly; SameSite=Lax', 'content-type': 'text/html' })
+    res.end('<h1>ok</h1>')
+  })
+  const goodHttp = await serve((req, res) => {
+    res.writeHead(301, { location: `https://good.test${req.url}` })
+    res.end()
+  })
+  const badSite = await serve((_req, res) => {
+    if (badFixed) res.writeHead(200, { ...good, 'set-cookie': 'sessionid=TOPSECRET123; Secure; HttpOnly; SameSite=Strict' })
+    else res.writeHead(200, { server: 'nginx/1.18.0', 'set-cookie': 'sessionid=TOPSECRET123; Path=/' })
+    res.end('hello')
+  })
+  const badHttp = await serve((req, res) => {
+    if (badFixed) res.writeHead(301, { location: `https://bad.test${req.url}` })
+    else res.writeHead(200, { 'content-type': 'text/html' })
+    res.end()
+  })
+  const downSite = await serve((_req, res) => {
+    res.writeHead(503)
+    res.end('maintenance')
+  })
+  const privateSite = await serve((_req, res) => {
+    res.writeHead(401, { ...good, 'www-authenticate': 'Basic realm="staging"' })
+    res.end()
+  })
+  const plainSite = await serve((_req, res) => {
+    res.writeHead(200, { 'content-security-policy': "default-src 'self'", 'x-content-type-options': 'nosniff', 'x-frame-options': 'SAMEORIGIN', 'referrer-policy': 'no-referrer', 'permissions-policy': 'camera=()' })
+    res.end()
+  })
+  const closed = await serve(() => undefined)
+  const closedUrl = `http://127.0.0.1:${closed.port}`
+  await closed.close()
+  const at = (p: { port: number }): string => `http://127.0.0.1:${p.port}`
+  sc.setSiteCheckTestRoutes({
+    'https://good.test': at(goodSite), 'http://good.test': at(goodHttp),
+    'https://bad.test': at(badSite), 'http://bad.test': at(badHttp),
+    'https://down.test': at(downSite), 'http://down.test': closedUrl,
+    'https://gone.test': closedUrl, 'http://gone.test': closedUrl,
+    'https://private.test': at(privateSite), 'http://private.test': closedUrl,
+    'http://plain.test': at(plainSite), 'https://plain.test': closedUrl
+  })
+
+  const owner = await prisma.user.findUniqueOrThrow({ where: { username: 'owner' } })
+  const mk = (name: string, url: string, extra: Record<string, unknown> = {}): Promise<{ id: string }> =>
+    prisma.website.create({ data: { name, url, domain: new URL(url).hostname, ownershipConfirmedAt: new Date(), ownershipConfirmedById: owner.id, ...extra } })
+  const S = {
+    good: await mk('Good', 'https://good.test'),
+    old: await mk('Old page', 'https://good.test/old'),
+    bad: await mk('Bad', 'https://bad.test', { hosting: 'Netlify' }),
+    down: await mk('Down', 'https://down.test'),
+    gone: await mk('Gone', 'https://gone.test'),
+    priv: await mk('Private staging', 'https://private.test', { environment: 'STAGING' }),
+    plain: await mk('Plain', 'http://plain.test'),
+    arch: await mk('Archived', 'https://arch.test', { archivedAt: new Date() })
+  }
+
+  expect(!(await call('websites:check', { id: S.good.id })).ok && !(await call('websites:checkAll')).ok && !(await call('websites:history', { id: S.good.id })).ok, 'site check allowed while signed out')
+  await call('auth:login', { mode: 'user', login: 'expiring', password: 'Us3r-Passw0rd!' })
+  expect(!(await call('websites:check', { id: S.good.id })).ok && !(await call('websites:checkAll')).ok, 'normal user checked a site')
+  await call('auth:logout')
+  expect(requests.length === 0, 'a site was contacted before permission was checked')
+
+  await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+  const pre = (await call('security:report')).data?.checks.find((c: any) => c.key === 'websites')
+  expect(pre?.status === 'info' && /none checked yet/.test(pre.detail), `websites check before: ${JSON.stringify(pre)}`)
+  const run = async (id: string): Promise<any> => (await call('websites:check', { id })).data
+  const rules = (r: any): string => (r?.findings ?? []).map((f: any) => f.rule).sort().join()
+
+  const rGood = await run(S.good.id)
+  const gs = rGood?.website?.lastCheck?.site
+  expect(rGood?.ok && gs?.status === 'up' && gs.statusCode === 200 && gs.https === 'ok' && rGood.findings.length === 0 && gs.headers.length === 6 && gs.headers.every((h: any) => h.ok) && gs.cookies === 1,
+    `good site wrong: ${JSON.stringify(gs)} ${rules(rGood)}`)
+  expect(typeof gs?.responseMs === 'number' && gs.responseMs >= 0 && gs.finalUrl === 'https://good.test/', 'timing or final address missing')
+  const rOld = await run(S.old.id)
+  expect(rOld?.ok && rOld.website.lastCheck.site.redirects.length === 1 && rOld.website.lastCheck.site.redirects[0].status === 308 && rOld.website.lastCheck.site.finalUrl === 'https://good.test/' && rOld.findings.length === 0,
+    `redirect not followed: ${JSON.stringify(rOld?.website?.lastCheck?.site)}`)
+  const rBad = await run(S.bad.id)
+  expect(rBad?.ok && rBad.website.lastCheck.site.status === 'up' && rBad.website.lastCheck.site.https === 'missing'
+    && rules(rBad) === 'clickjacking,cookie-sessionid,csp-missing,hsts-missing,no-https-redirect,nosniff-missing,permissions-missing,referrer-missing,version-server',
+    `bad site findings: ${rules(rBad)} ${JSON.stringify(rBad?.website?.lastCheck?.site?.https)}`)
+  const bc = rBad?.website?.lastCheck?.counts
+  expect(bc?.MEDIUM === 5 && bc.LOW === 3 && bc.INFO === 1 && bc.HIGH === 0, `bad site counts: ${JSON.stringify(bc)}`)
+  expect(/_headers|netlify/.test(rBad?.findings?.find((f: any) => f.rule === 'hsts-missing')?.recommendation ?? ''), 'Netlify advice missing')
+  const rDown = await run(S.down.id)
+  expect(rDown?.ok && rDown.website.lastCheck.site.status === 'down' && rDown.website.lastCheck.site.statusCode === 503 && rules(rDown) === 'site-error' && rDown.website.lastCheck.site.https === 'not-served',
+    `down site wrong: ${rules(rDown)} ${JSON.stringify(rDown?.website?.lastCheck?.site)}`)
+  const rGone = await run(S.gone.id)
+  expect(rGone?.ok && rGone.website.lastCheck.site.status === 'down' && /refused/.test(rGone.website.lastCheck.site.error) && rules(rGone) === 'site-down', `unreachable site wrong: ${JSON.stringify(rGone?.website?.lastCheck?.site)}`)
+  const rPriv = await run(S.priv.id)
+  expect(rPriv?.ok && rPriv.website.lastCheck.site.status === 'warning' && rPriv.website.lastCheck.site.statusCode === 401 && rules(rPriv) === 'site-4xx' && /staging/.test(rPriv.findings[0].recommendation),
+    `401 site wrong: ${rules(rPriv)}`)
+  const rPlain = await run(S.plain.id)
+  expect(rPlain?.ok && rPlain.website.lastCheck.site.https === 'http-site' && rules(rPlain) === 'no-https' && /no working https/.test(rPlain.findings[0].evidence) && rPlain.website.lastCheck.site.headers.length === 5,
+    `http site wrong: ${rules(rPlain)} ${JSON.stringify(rPlain?.website?.lastCheck?.site?.headers)}`)
+  expect((await call('websites:check', { id: S.arch.id })).data?.ok === false && (await call('websites:check', { id: 'nope' })).data?.ok === false, 'archived or unknown site checked')
+  expect(requests.length > 0 && requests.every((r) => r.method === 'GET' && r.ua.startsWith('DDCC-SiteCheck')), `unexpected request: ${JSON.stringify(requests.find((r) => r.method !== 'GET' || !r.ua.startsWith('DDCC')))}`)
+  const rep = (await call('security:report')).data?.checks.find((c: any) => c.key === 'websites')
+  expect(rep?.status === 'problem' && /2 down/.test(rep.detail), `websites check after: ${JSON.stringify(rep)}`)
+
+  // UI: cards show the real status; the details window shows headers, findings and history.
+  await win.webContents.reload()
+  let shown: any = null
+  for (let i = 0; i < 120 && !(shown?.findings === 9 && shown.history === 1); i++) {
+    await new Promise((r) => setTimeout(r, 250))
+    shown = await win.webContents.executeJavaScript(`(() => {
+      const tab = [...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'Websites');
+      if (tab && !document.querySelector('[data-testid=websites-panel]')) tab.click();
+      const card = (d) => document.querySelector('[data-testid="website-card-' + d + '"]');
+      const bad = card('bad.test');
+      if (bad && !document.querySelector('[data-testid=website-details]')) bad.querySelector('[data-testid=website-details-open]')?.click();
+      const d = document.querySelector('[data-testid=website-details]');
+      return { bad: bad?.querySelector('[data-testid=website-status]')?.textContent ?? '', down: card('down.test')?.querySelector('[data-testid=website-status]')?.textContent ?? '',
+        badCounts: bad?.querySelector('[data-testid=website-check-counts]')?.textContent ?? '',
+        tiles: ['up','down'].map(k => document.querySelector('[data-testid="website-tile-' + k + '"]')?.textContent ?? ''),
+        details: d?.textContent ?? '', findings: d?.querySelectorAll('[data-testid=finding-row]').length ?? 0, history: d?.querySelectorAll('[data-testid=website-history] tr').length ?? 0 };
+    })()`)
+  }
+  expect(/Up/.test(shown?.bad) && /200/.test(shown.bad) && /ms/.test(shown.bad) && /Down/.test(shown.down) && /503/.test(shown.down), `card status wrong: ${JSON.stringify(shown)}`)
+  expect(/5 Medium/.test(shown?.badCounts) && /^5/.test(shown.tiles[0]) && /^2/.test(shown.tiles[1]), `card counts or tiles wrong: ${JSON.stringify(shown)}`)
+  expect(shown?.findings === 9 && shown.history === 1 && /No redirect/.test(shown.details) && /Missing/.test(shown.details) && /Strict-Transport-Security/.test(shown.details), `details wrong: ${JSON.stringify(shown).slice(0, 500)}`)
+  expect(!/TOPSECRET123|SECRETVALUE1/.test(shown?.details ?? ''), 'cookie value shown')
+  await screenshot(win, 'website-check')
+  await win.webContents.executeJavaScript(`[...document.querySelectorAll('[data-testid=website-details] button')].find(b => b.textContent === 'Close')?.click()`)
+
+  // The owner fixes the bad site: everything resolved, nothing new; history and uptime grow.
+  badFixed = true
+  const rFix = await run(S.bad.id)
+  expect(rFix?.ok && rFix.findings.length === 0 && rFix.website.lastCheck.resolvedCount === 9 && rFix.website.lastCheck.newCount === 0 && rFix.website.lastCheck.site.https === 'ok',
+    `fixed site wrong: ${JSON.stringify(rFix?.website?.lastCheck)}`)
+  const hist = (await call('websites:history', { id: S.bad.id })).data
+  expect(hist?.length === 2 && hist[0].scanId === rFix.scanId && hist[1].counts.MEDIUM === 5 && rFix.website.uptime?.checks === 2 && rFix.website.uptime.up === 2, `history wrong: ${JSON.stringify(hist)}`)
+  const oldFindings = (await call('security:findings', { scanId: hist?.[1]?.scanId })).data
+  expect(oldFindings?.length === 9, 'older check findings lost')
+
+  const all = (await call('websites:checkAll')).data
+  expect(all?.ok && all.checked === 7 && all.up === 4 && all.warning === 1 && all.down === 2 && all.errors.length === 0, `check all wrong: ${JSON.stringify(all)}`)
+  expect((await prisma.auditLog.count({ where: { action: 'website.checked' } })) === 15, `website.checked audit count ${await prisma.auditLog.count({ where: { action: 'website.checked' } })}`)
+  const stored = JSON.stringify(await prisma.securityScan.findMany({ where: { kind: 'website' }, include: { findings: true } })) + JSON.stringify(await prisma.auditLog.findMany({ where: { action: 'website.checked' } }))
+  expect(!/TOPSECRET123|SECRETVALUE1/.test(stored), 'cookie value stored')
+  await call('auth:logout')
+
+  // Optional live check of a real site (manual runs: DDCC_SITE_LIVE=https://example.com).
+  sc.setSiteCheckTestRoutes(null)
+  const live = process.env['DDCC_SITE_LIVE']
+  if (live) {
+    for (const url of live.split(',')) {
+      const r = await sc.checkSite(url.trim(), null)
+      console.log(`SMOKE_SITELIVE ${url} ${r.site.status} ${r.site.statusCode ?? ''} ${r.site.responseMs ?? ''}ms https=${r.site.https} headers ok=${r.site.headers.filter((h) => h.ok).length}/${r.site.headers.length} findings=${r.hits.map((h) => `${h.severity}:${h.rule}`).join(',')}${r.site.error ? ' error=' + r.site.error : ''}`)
+    }
+  }
+
+  for (const s of [goodSite, goodHttp, badSite, badHttp, downSite, privateSite, plainSite]) await s.close()
+  await prisma.website.deleteMany({})
+  console.log(`SMOKE_SITECHECKS ${failures.length ? 'issues' : 'ok'}`)
+  return failures
+}
+
 /** Phase 3 step 3: per-project databases with their own login, isolated from DDCC's data. */
 async function smokeTestProjectDatabases(win: BrowserWindow): Promise<string[]> {
   const failures: string[] = []
@@ -2396,6 +2607,7 @@ async function smokeTestDatabase(win: BrowserWindow): Promise<string[]> {
   if (restarted.state === 'running') failures.push(...(await smokeTestSecretScan(win)))
   if (restarted.state === 'running') failures.push(...(await smokeTestPackageScan(win)).map((f) => `packages: ${f}`))
   if (restarted.state === 'running') failures.push(...(await smokeTestWebsites(win)).map((f) => `websites: ${f}`))
+  if (restarted.state === 'running') failures.push(...(await smokeTestSiteChecks(win)).map((f) => `site checks: ${f}`))
 
   const stoppedAgain = await stopDatabase()
   if (stoppedAgain.state !== 'stopped') failures.push('database did not stop after restart')
@@ -2521,6 +2733,9 @@ function registerHandlers(): void {
   handle('websites:update', (req, { actor }) => updateWebsite(actor!, req))
   handle('websites:archive', (req, { actor }) => setWebsiteArchived(actor!, req))
   handle('websites:open', (req) => openWebsite(req))
+  handle('websites:check', (req, { actor }) => checkWebsite(actor!, req))
+  handle('websites:checkAll', (_req, { actor }) => checkAllWebsites(actor!))
+  handle('websites:history', (req) => websiteHistory(req))
   handle('runtimes:fixPlan', (req, { actor }) => getFixPlan(actor!, req))
   handle('runtimes:install', (req, { actor }) => startInstall(actor!, req))
   handle('runtimes:jobs', () => listInstallJobs())

@@ -122,10 +122,13 @@ export async function scanProjectPackages(actor: Actor, req: { projectId?: unkno
   }
 }
 
-async function saveScan(
+/** What a scan belongs to: a project (secrets, packages) or a website (website checks). */
+export type ScanTarget = { id: string; name: string; type?: 'Project' | 'Website' }
+
+export async function saveScan(
   actor: Actor,
-  project: ProjectRecord,
-  kind: ScanKind,
+  project: ScanTarget,
+  kind: ScanKind | 'website',
   started: Date,
   hits: SecretHit[],
   extra: Omit<ScanSummary, 'counts' | 'newCount' | 'resolvedCount'>,
@@ -133,9 +136,11 @@ async function saveScan(
   auditDetails: Record<string, unknown>
 ): Promise<ScanRunResult> {
   const prisma = getPrisma()
+  const isSite = project.type === 'Website'
+  const owner = isSite ? { websiteId: project.id } : { projectId: project.id }
   hits.sort((a, b) => ORDER.indexOf(a.severity) - ORDER.indexOf(b.severity) || a.file.localeCompare(b.file) || a.line - b.line || a.rule.localeCompare(b.rule))
   const previous = await prisma.securityScan.findFirst({
-    where: { projectId: project.id, kind, ok: true },
+    where: { ...owner, kind, ok: true },
     orderBy: { startedAt: 'desc' },
     include: { findings: { select: { fingerprint: true } } }
   })
@@ -152,7 +157,7 @@ async function saveScan(
 
   const scan = await prisma.$transaction(async (tx) => {
     const s = await tx.securityScan.create({
-      data: { kind, projectId: project.id, createdById: actor.id, startedAt: started, finishedAt: new Date(), ok: true, summary: summary as never }
+      data: { kind, ...owner, createdById: actor.id, startedAt: started, finishedAt: new Date(), ok: true, summary: summary as never }
     })
     if (hits.length) {
       await tx.securityFinding.createMany({
@@ -170,7 +175,13 @@ async function saveScan(
       })
     }
     await tx.auditLog.create({
-      data: { actorId: actor.id, action: auditAction, targetType: 'Project', targetId: project.id, details: { project: project.name, counts, ...auditDetails } as never }
+      data: {
+        actorId: actor.id,
+        action: auditAction,
+        targetType: isSite ? 'Website' : 'Project',
+        targetId: project.id,
+        details: { [isSite ? 'website' : 'project']: project.name, counts, ...auditDetails } as never
+      }
     })
     return s
   })
@@ -199,7 +210,7 @@ export async function scanFindings(req: { scanId?: unknown } | undefined): Promi
   const scan = await prisma.securityScan.findUnique({ where: { id: String(req?.scanId ?? '') } })
   if (!scan) return []
   const prev = await prisma.securityScan.findFirst({
-    where: { projectId: scan.projectId, kind: scan.kind, ok: true, startedAt: { lt: scan.startedAt } },
+    where: { projectId: scan.projectId, websiteId: scan.websiteId, kind: scan.kind, ok: true, startedAt: { lt: scan.startedAt } },
     orderBy: { startedAt: 'desc' },
     include: { findings: { select: { fingerprint: true } } }
   })

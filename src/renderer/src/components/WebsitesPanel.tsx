@@ -1,16 +1,48 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import type { ProjectRow } from '../../../shared/projects'
-import { SEVERITIES, type SeverityKey } from '../../../shared/security'
+import { SEVERITIES, type FindingRow } from '../../../shared/security'
 import {
   HOSTING_OPTIONS,
   normaliseSiteUrl,
   SITE_ENVIRONMENTS,
   suggestSiteName,
   type SiteEnvironmentKey,
+  type SiteStatus,
+  type WebsiteHistoryRow,
   type WebsiteInput,
   type WebsiteRow
 } from '../../../shared/websites'
 import { callBackend } from '../lib/backend'
+import { FindingsTable, SeverityCounts } from './FindingsTable'
+
+const STATUS: Record<SiteStatus, { icon: string; word: string; cls: string }> = {
+  up: { icon: '●', word: 'Up', cls: 'text-emerald-300' },
+  warning: { icon: '▲', word: 'Warning', cls: 'text-amber-300' },
+  down: { icon: '✕', word: 'Down', cls: 'text-red-300' }
+}
+
+function ago(iso: string): string {
+  const s = Math.max(0, Math.round((Date.now() - Date.parse(iso)) / 1000))
+  if (s < 60) return 'just now'
+  if (s < 3600) return `${Math.round(s / 60)} min ago`
+  if (s < 86400) return `${Math.round(s / 3600)} h ago`
+  return new Date(iso).toLocaleDateString()
+}
+
+function StatusLine({ s }: { s: WebsiteRow }) {
+  const c = s.lastCheck
+  if (!c) return <span className="text-slate-400">○ Not checked yet</span>
+  const st = STATUS[c.site.status]
+  return (
+    <span className={st.cls} data-testid="website-status" title={c.site.error ?? c.site.finalUrl ?? ''}>
+      {st.icon} {st.word}
+      <span className="text-slate-400">
+        {c.site.statusCode ? ` · ${c.site.statusCode}` : ''}
+        {c.site.responseMs !== null ? ` · ${c.site.responseMs} ms` : ''} · checked {ago(c.at)}
+      </span>
+    </span>
+  )
+}
 
 const ENV_CLS: Record<SiteEnvironmentKey, string> = {
   PRODUCTION: 'border-emerald-500/50 bg-emerald-500/10 text-emerald-200',
@@ -18,15 +50,9 @@ const ENV_CLS: Record<SiteEnvironmentKey, string> = {
   DEVELOPMENT: 'border-sky-500/50 bg-sky-500/10 text-sky-200',
   OTHER: 'border-slate-500/50 bg-slate-500/10 text-slate-300'
 }
-const SEV_CLS: Record<SeverityKey, string> = {
-  CRITICAL: 'border-red-500/60 bg-red-500/15 text-red-200',
-  HIGH: 'border-orange-500/60 bg-orange-500/15 text-orange-200',
-  MEDIUM: 'border-amber-500/60 bg-amber-500/15 text-amber-200',
-  LOW: 'border-sky-500/60 bg-sky-500/15 text-sky-200',
-  INFO: 'border-slate-500/60 bg-slate-500/15 text-slate-300'
-}
 const envLabel = (k: SiteEnvironmentKey): string => SITE_ENVIRONMENTS.find((e) => e.key === k)!.label
-const serious = (s: WebsiteRow): number => (s.projectFindings ? s.projectFindings.counts.CRITICAL + s.projectFindings.counts.HIGH : 0)
+const serious = (s: WebsiteRow): number =>
+  (s.projectFindings ? s.projectFindings.counts.CRITICAL + s.projectFindings.counts.HIGH : 0) + (s.lastCheck ? s.lastCheck.counts.CRITICAL + s.lastCheck.counts.HIGH : 0)
 
 /** Websites dashboard: every managed site as a card, with real data only. */
 export default function WebsitesPanel({ onOpenSecurity }: { onOpenSecurity: () => void }) {
@@ -38,6 +64,8 @@ export default function WebsitesPanel({ onOpenSecurity }: { onOpenSecurity: () =
   const [view, setView] = useState<'grid' | 'list'>('grid')
   const [showArchived, setShowArchived] = useState(false)
   const [dialog, setDialog] = useState<{ site: WebsiteRow | null } | null>(null)
+  const [details, setDetails] = useState<{ id: string; findings: FindingRow[] | null } | null>(null)
+  const [busy, setBusy] = useState<string | null>(null)
   const [message, setMessage] = useState<string | null>(null)
 
   const load = useCallback(async () => {
@@ -63,9 +91,39 @@ export default function WebsitesPanel({ onOpenSecurity }: { onOpenSecurity: () =
   const tiles = [
     { key: 'sites', label: 'Websites', value: active.length },
     { key: 'production', label: 'Production', value: active.filter((s) => s.environment === 'PRODUCTION').length },
+    { key: 'up', label: 'Up at last check', value: active.filter((s) => s.lastCheck && s.lastCheck.site.status !== 'down').length },
+    { key: 'down', label: 'Down at last check', value: active.filter((s) => s.lastCheck?.site.status === 'down').length },
     { key: 'linked', label: 'Linked to a project', value: active.filter((s) => s.projectId).length },
-    { key: 'issues', label: 'Critical / high in linked projects', value: active.reduce((n, s) => n + serious(s), 0) }
+    { key: 'issues', label: 'Critical / high (sites + projects)', value: active.reduce((n, s) => n + serious(s), 0) }
   ]
+
+  const check = async (s: WebsiteRow): Promise<void> => {
+    setBusy(s.id)
+    setMessage(null)
+    const r = await callBackend('websites:check', { id: s.id })
+    setBusy(null)
+    if (!r.ok) setMessage(r.error)
+    else if (!r.data.ok) setMessage(r.data.error)
+    else {
+      const c = r.data.website.lastCheck!
+      setMessage(`${s.name}: ${STATUS[c.site.status].word}${c.site.statusCode ? ` (${c.site.statusCode})` : ''}${c.site.responseMs !== null ? `, ${c.site.responseMs} ms` : ''}. ${c.newCount} new, ${c.resolvedCount} fixed since the last check.`)
+    }
+    void load()
+  }
+  const checkAll = async (): Promise<void> => {
+    setBusy('all')
+    setMessage('Checking all websites…')
+    const r = await callBackend('websites:checkAll')
+    setBusy(null)
+    setMessage(r.ok ? `Checked ${r.data.checked}: ${r.data.up} up, ${r.data.warning} with a warning, ${r.data.down} down.${r.data.errors.length ? ' ' + r.data.errors.join(' ') : ''}` : r.error)
+    void load()
+  }
+  const openDetails = async (s: WebsiteRow): Promise<void> => {
+    setDetails({ id: s.id, findings: null })
+    if (!s.lastCheck) return
+    const r = await callBackend('security:findings', { scanId: s.lastCheck.scanId })
+    setDetails({ id: s.id, findings: r.ok ? r.data : [] })
+  }
 
   const archive = async (s: WebsiteRow): Promise<void> => {
     const r = await callBackend('websites:archive', { id: s.id, archived: !s.archived })
@@ -81,13 +139,19 @@ export default function WebsitesPanel({ onOpenSecurity }: { onOpenSecurity: () =
     <section className="w-full max-w-6xl space-y-5" data-testid="websites-panel">
       <div className="flex items-center gap-3">
         <h2 className="mr-auto text-xl font-semibold">Websites</h2>
+        {active.length > 0 && (
+          <button className="btn-secondary text-sm" disabled={busy !== null} onClick={() => void checkAll()} data-testid="website-check-all">
+            {busy === 'all' ? 'Checking…' : 'Check all now'}
+          </button>
+        )}
         <button className="btn-primary text-sm" onClick={() => setDialog({ site: null })} data-testid="website-add">
           Add website
         </button>
       </div>
       <p className="text-xs text-slate-400">
-        The sites you manage and protect. Only add sites you own or have permission to test. Uptime, HTTPS, security-header, SSL, DNS and domain checks are
-        added in the next steps; until then a site shows "Not checked yet". Nothing on a site is ever changed without your approval.
+        The sites you manage and protect. Only add sites you own or have permission to test. "Check now" visits the site like a browser: is it up, how fast
+        it answers, does http:// move to https://, and which security headers it sends (no attack tests, nothing is changed). SSL, DNS and domain checks and
+        automatic checks on a schedule come in the next steps.
       </p>
       {message && (
         <p className="text-sm text-slate-300" role="status" data-testid="websites-message">
@@ -95,7 +159,7 @@ export default function WebsitesPanel({ onOpenSecurity }: { onOpenSecurity: () =
         </p>
       )}
 
-      <div className="grid grid-cols-2 gap-3 md:grid-cols-4" data-testid="website-tiles">
+      <div className="grid grid-cols-2 gap-3 md:grid-cols-3 lg:grid-cols-6" data-testid="website-tiles">
         {tiles.map((t) => (
           <div key={t.key} className="rounded-lg border border-slate-700 bg-slate-800/60 p-3" data-testid={`website-tile-${t.key}`}>
             <div className="text-2xl font-semibold">{t.value}</div>
@@ -140,7 +204,18 @@ export default function WebsitesPanel({ onOpenSecurity }: { onOpenSecurity: () =
       {view === 'grid' ? (
         <div className="grid gap-3 md:grid-cols-2 lg:grid-cols-3" data-testid="website-grid">
           {shown.map((s) => (
-            <SiteCard key={s.id} s={s} onEdit={() => setDialog({ site: s })} onArchive={() => void archive(s)} onOpen={() => void open(s)} onChecks={onOpenSecurity} />
+            <SiteCard
+              key={s.id}
+              s={s}
+              busy={busy === s.id}
+              disabled={busy !== null}
+              onCheck={() => void check(s)}
+              onDetails={() => void openDetails(s)}
+              onEdit={() => setDialog({ site: s })}
+              onArchive={() => void archive(s)}
+              onOpen={() => void open(s)}
+              onChecks={onOpenSecurity}
+            />
           ))}
           {!showArchived && (
             <button
@@ -179,8 +254,13 @@ export default function WebsitesPanel({ onOpenSecurity }: { onOpenSecurity: () =
                   <td className="px-3 py-2 text-slate-300">
                     {s.projectName ?? '—'} <Findings s={s} />
                   </td>
-                  <td className="px-3 py-2 text-xs text-slate-400">{s.archived ? 'Archived' : '○ Not checked yet'}</td>
+                  <td className="px-3 py-2 text-xs">{s.archived ? <span className="text-slate-400">Archived</span> : <StatusLine s={s} />}</td>
                   <td className="px-3 py-2 text-right whitespace-nowrap">
+                    {!s.archived && (
+                      <button className="btn-secondary mr-1 text-xs" disabled={busy !== null} onClick={() => void check(s)}>
+                        {busy === s.id ? 'Checking…' : 'Check now'}
+                      </button>
+                    )}
                     <button className="btn-secondary mr-1 text-xs" onClick={() => setDialog({ site: s })}>
                       Edit
                     </button>
@@ -195,6 +275,10 @@ export default function WebsitesPanel({ onOpenSecurity }: { onOpenSecurity: () =
         </div>
       )}
       {shown.length === 0 && sites.length > 0 && <p className="text-sm text-slate-400">No website matches the search or filter.</p>}
+
+      {details && sites.find((s) => s.id === details.id) && (
+        <SiteDetails s={sites.find((s) => s.id === details.id)!} findings={details.findings} onClose={() => setDetails(null)} />
+      )}
 
       {dialog && (
         <WebsiteDialog
@@ -216,20 +300,128 @@ function Findings({ s }: { s: WebsiteRow }) {
   if (!s.projectId) return null
   const f = s.projectFindings
   if (!f) return <span className="text-xs text-slate-500">(project not checked yet)</span>
-  const list = SEVERITIES.filter((x) => f.counts[x.key] > 0)
-  if (!list.length) return <span className="text-xs text-emerald-300">✓ no findings</span>
+  if (!SEVERITIES.some((x) => f.counts[x.key] > 0)) return <span className="text-xs text-emerald-300">✓ no findings</span>
   return (
     <span className="inline-flex flex-wrap gap-1">
-      {list.map((x) => (
-        <span key={x.key} className={`rounded border px-1.5 py-0.5 text-[11px] ${SEV_CLS[x.key]}`}>
-          {f.counts[x.key]} {x.label}
-        </span>
-      ))}
+      <SeverityCounts counts={f.counts} />
     </span>
   )
 }
 
-function SiteCard(props: { s: WebsiteRow; onEdit: () => void; onArchive: () => void; onOpen: () => void; onChecks: () => void }) {
+function SiteDetails({ s, findings, onClose }: { s: WebsiteRow; findings: FindingRow[] | null; onClose: () => void }) {
+  const [history, setHistory] = useState<WebsiteHistoryRow[]>([])
+  useEffect(() => {
+    void callBackend('websites:history', { id: s.id }).then((r) => r.ok && setHistory(r.data))
+  }, [s.id, s.lastCheck?.scanId])
+  const c = s.lastCheck
+  const pct = s.uptime ? Math.round((s.uptime.up / s.uptime.checks) * 1000) / 10 : null
+  return (
+    <div className="fixed inset-0 flex items-start justify-center overflow-y-auto bg-black/60 p-6" role="dialog" aria-modal="true">
+      <div className="w-full max-w-4xl rounded-xl border border-slate-600 bg-slate-800 p-6" data-testid="website-details">
+        <div className="mb-3 flex items-start gap-3">
+          <div>
+            <h3 className="text-lg font-semibold">{s.name}</h3>
+            <div className="text-xs text-slate-400">{s.url}</div>
+          </div>
+          <button className="btn-secondary ml-auto" onClick={onClose}>
+            Close
+          </button>
+        </div>
+        {!c ? (
+          <p className="text-sm text-slate-400">Not checked yet. Use "Check now" on the card.</p>
+        ) : (
+          <>
+            <div className="grid gap-3 md:grid-cols-4">
+              <Tile label="Status" value={<StatusLine s={s} />} />
+              <Tile label="First answer" value={c.site.responseMs !== null ? `${c.site.responseMs} ms` : '—'} sub={c.site.totalMs !== null ? `${c.site.totalMs} ms with redirects` : undefined} />
+              <Tile label="Uptime, last 30 days" value={pct !== null ? `${pct}%` : '—'} sub={s.uptime ? `${s.uptime.up} of ${s.uptime.checks} checks up · average ${s.uptime.avgMs ?? '—'} ms` : undefined} />
+              <Tile
+                label="http → https"
+                value={{ ok: '✓ Redirects', 'not-served': '✓ https only', missing: '✕ No redirect', 'http-site': '✕ Site uses http', skipped: 'Skipped', error: '! Not checked' }[c.site.https]}
+                sub={c.site.httpsDetail}
+              />
+            </div>
+            {c.site.error && <p className="mt-3 text-sm text-red-300">{c.site.error}</p>}
+            {c.site.redirects.length > 0 && (
+              <p className="mt-3 text-xs break-all text-slate-400" data-testid="website-redirects">
+                Redirects: {c.site.redirects.map((h) => `${h.url} (${h.status})`).join(' → ')} → {c.site.finalUrl}
+              </p>
+            )}
+            {c.site.headers.length > 0 && (
+              <div className="mt-4">
+                <h4 className="mb-1 text-sm font-semibold">Security headers</h4>
+                <div className="grid gap-1 md:grid-cols-2" data-testid="website-headers">
+                  {c.site.headers.map((h) => (
+                    <div key={h.name} className="flex gap-2 text-xs">
+                      <span className={`w-20 shrink-0 ${h.ok ? 'text-emerald-300' : h.present ? 'text-amber-300' : 'text-red-300'}`}>
+                        {h.ok ? '✓ OK' : h.present ? '! Weak' : '✕ Missing'}
+                      </span>
+                      <span className="text-slate-300">{h.name}</span>
+                    </div>
+                  ))}
+                </div>
+                {c.site.cookies > 0 && <p className="mt-1 text-xs text-slate-400">{c.site.cookies} cookie(s) set; only their names and flags were looked at.</p>}
+              </div>
+            )}
+            <h4 className="mt-4 text-sm font-semibold">
+              Findings{' '}
+              <span className="font-normal text-slate-400">
+                ({c.newCount} new, {c.resolvedCount} fixed since the check before)
+              </span>
+            </h4>
+            {findings === null ? <p className="text-sm text-slate-400">Loading…</p> : <FindingsTable findings={findings} whereLabel="" />}
+          </>
+        )}
+        {history.length > 0 && (
+          <div className="mt-4">
+            <h4 className="mb-1 text-sm font-semibold">History (last {history.length} checks)</h4>
+            <div className="max-h-56 overflow-y-auto rounded-lg border border-slate-700">
+              <table className="w-full text-left text-xs" data-testid="website-history">
+                <tbody>
+                  {history.map((h) => (
+                    <tr key={h.scanId} className="border-t border-slate-700 first:border-t-0">
+                      <td className="px-3 py-1.5 text-slate-300">{new Date(h.at).toLocaleString()}</td>
+                      <td className={`px-3 py-1.5 ${STATUS[h.status].cls}`}>
+                        {STATUS[h.status].icon} {STATUS[h.status].word}
+                      </td>
+                      <td className="px-3 py-1.5 text-slate-300">{h.statusCode ?? '—'}</td>
+                      <td className="px-3 py-1.5 text-slate-300">{h.responseMs !== null ? `${h.responseMs} ms` : '—'}</td>
+                      <td className="px-3 py-1.5">
+                        <SeverityCounts counts={h.counts} />
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  )
+}
+
+function Tile({ label, value, sub }: { label: string; value: React.ReactNode; sub?: string }) {
+  return (
+    <div className="rounded-lg border border-slate-700 bg-slate-900/50 p-3">
+      <div className="text-xs text-slate-400">{label}</div>
+      <div className="mt-1 text-sm font-medium">{value}</div>
+      {sub && <div className="mt-1 text-[11px] text-slate-400">{sub}</div>}
+    </div>
+  )
+}
+
+function SiteCard(props: {
+  s: WebsiteRow
+  busy: boolean
+  disabled: boolean
+  onCheck: () => void
+  onDetails: () => void
+  onEdit: () => void
+  onArchive: () => void
+  onOpen: () => void
+  onChecks: () => void
+}) {
   const { s } = props
   return (
     <div className={`flex flex-col rounded-lg border border-slate-700 bg-slate-800/60 p-4 ${s.archived ? 'opacity-60' : ''}`} data-testid={`website-card-${s.domain}`}>
@@ -249,14 +441,30 @@ function SiteCard(props: { s: WebsiteRow; onEdit: () => void; onArchive: () => v
         {s.archived && <span className="rounded border border-slate-500 px-1.5 py-0.5 text-slate-300">Archived</span>}
       </div>
       <div className="mt-3 space-y-1 text-xs">
-        <div className="text-slate-400" title="Uptime, HTTPS and SSL checks are added in the next steps.">
-          ○ Not checked yet
+        <div>
+          <StatusLine s={s} />
         </div>
+        {s.lastCheck && (
+          <div className="flex flex-wrap items-center gap-1 text-slate-300" data-testid="website-check-counts">
+            Site check:{' '}
+            {SEVERITIES.some((x) => s.lastCheck!.counts[x.key] > 0) ? <SeverityCounts counts={s.lastCheck.counts} /> : <span className="text-emerald-300">✓ no findings</span>}
+          </div>
+        )}
         <div className="text-slate-300">
           Project: {s.projectName ?? <span className="text-slate-500">not linked</span>} <Findings s={s} />
         </div>
       </div>
       <div className="mt-auto flex flex-wrap gap-2 pt-3">
+        {!s.archived && (
+          <button className="btn-primary text-xs" disabled={props.disabled} onClick={props.onCheck} data-testid="website-check">
+            {props.busy ? 'Checking…' : 'Check now'}
+          </button>
+        )}
+        {s.lastCheck && (
+          <button className="btn-secondary text-xs" onClick={props.onDetails} data-testid="website-details-open">
+            Details
+          </button>
+        )}
         <button className="btn-secondary text-xs" onClick={props.onOpen} data-testid="website-open">
           Open site
         </button>

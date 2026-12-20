@@ -271,6 +271,7 @@ model Website {
   archivedAt             DateTime?
   createdAt              DateTime        @default(now())
   updatedAt              DateTime        @updatedAt
+  scans                  SecurityScan[]
 
   @@index([domain])
 }
@@ -289,6 +290,8 @@ model SecurityScan {
   kind        String // "secrets", later "packages", "website"…
   projectId   String?
   project     Project?  @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  websiteId   String?
+  website     Website?  @relation(fields: [websiteId], references: [id], onDelete: Cascade)
   createdById String?
   startedAt   DateTime  @default(now())
   finishedAt  DateTime?
@@ -297,6 +300,7 @@ model SecurityScan {
   findings    SecurityFinding[]
 
   @@index([projectId, kind, startedAt])
+  @@index([websiteId, kind, startedAt])
 }
 
 /// A problem found by a scan. Never holds a secret value: only a masked hint and a one-way fingerprint.

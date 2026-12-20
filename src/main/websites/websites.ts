@@ -1,11 +1,14 @@
 import { shell } from 'electron'
 import type { ActionResult } from '../../shared/ipc'
-import { SEVERITIES, type SeverityKey } from '../../shared/security'
+import { SEVERITIES, type ScanSummary, type SeverityKey } from '../../shared/security'
 import {
   normaliseSiteUrl,
   SITE_ENVIRONMENTS,
   suggestSiteName,
+  type SiteCheckSummary,
   type SiteEnvironmentKey,
+  type WebsiteCheckResult,
+  type WebsiteHistoryRow,
   type WebsiteInput,
   type WebsiteResult,
   type WebsiteRow,
@@ -13,7 +16,8 @@ import {
 } from '../../shared/websites'
 import type { Actor } from '../auth/auth-service'
 import { getPrisma } from '../database/client'
-import { projectScans } from '../security/scans'
+import { projectScans, saveScan } from '../security/scans'
+import { checkSite } from './site-check'
 
 type Fail = { ok: false; error: string; field?: keyof WebsiteInput }
 
@@ -51,8 +55,33 @@ type WebsiteRecord = {
 }
 
 async function toRows(sites: WebsiteRecord[]): Promise<WebsiteRow[]> {
+  const prisma = getPrisma()
   const scans = sites.some((s) => s.projectId) ? await projectScans() : []
+  const ids = sites.map((s) => s.id)
+  const since = new Date(Date.now() - 30 * 86400000)
+  const [latest, recent] = await Promise.all([
+    prisma.securityScan.findMany({
+      where: { kind: 'website', ok: true, websiteId: { in: ids } },
+      orderBy: { startedAt: 'desc' },
+      distinct: ['websiteId'],
+      select: { id: true, websiteId: true, startedAt: true, summary: true }
+    }),
+    prisma.securityScan.findMany({ where: { kind: 'website', ok: true, websiteId: { in: ids }, startedAt: { gte: since } }, select: { websiteId: true, summary: true }, take: 50000 })
+  ])
   return sites.map((s) => {
+    const last = latest.find((x) => x.websiteId === s.id)
+    const sum = (last?.summary ?? null) as ScanSummary | null
+    const lastCheck: WebsiteRow['lastCheck'] =
+      last && sum?.site ? { scanId: last.id, at: last.startedAt.toISOString(), site: sum.site, counts: sum.counts, newCount: sum.newCount, resolvedCount: sum.resolvedCount } : null
+    const mine = recent.filter((x) => x.websiteId === s.id).map((x) => (x.summary as ScanSummary | null)?.site).filter((x): x is SiteCheckSummary => !!x)
+    const times = mine.map((x) => x.responseMs).filter((x): x is number => typeof x === 'number')
+    const uptime = mine.length ? { checks: mine.length, up: mine.filter((x) => x.status !== 'down').length, avgMs: times.length ? Math.round(times.reduce((a, b) => a + b, 0) / times.length) : null } : null
+    return { ...rowOf(s, scans), lastCheck, uptime }
+  })
+}
+
+function rowOf(s: WebsiteRecord, scans: Awaited<ReturnType<typeof projectScans>>): Omit<WebsiteRow, 'lastCheck' | 'uptime'> {
+  {
     const scan = scans.find((p) => p.projectId === s.projectId)
     let projectFindings: WebsiteRow['projectFindings'] = null
     if (scan && Object.keys(scan.last).length) {
@@ -79,7 +108,7 @@ async function toRows(sites: WebsiteRecord[]): Promise<WebsiteRow[]> {
       createdAt: s.createdAt.toISOString(),
       projectFindings
     }
-  })
+  }
 }
 
 const include = { project: { select: { name: true } } } as const
@@ -166,6 +195,88 @@ export async function setWebsiteArchived(actor: Actor, req: { id?: unknown; arch
     prisma.auditLog.create({ data: { actorId: actor.id, action: archive ? 'website.archived' : 'website.restored', targetType: 'Website', targetId: site.id, details: { url: site.url } } })
   ])
   return { ok: true }
+}
+
+const checking = new Set<string>()
+
+/** Checks one website now (status, timing, http→https, security headers) and saves the result as history. */
+export async function checkWebsite(actor: Actor, req: { id?: unknown } | undefined): Promise<WebsiteCheckResult> {
+  const prisma = getPrisma()
+  const site = await prisma.website.findUnique({ where: { id: String(req?.id ?? '') }, include })
+  if (!site) return { ok: false, error: 'Website not found.' }
+  if (site.archivedAt) return { ok: false, error: 'This website is archived. Restore it before checking it.' }
+  if (!site.ownershipConfirmedAt) return { ok: false, error: 'Ownership of this website has not been confirmed, so DDCC will not check it.' }
+  if (checking.has(site.id)) return { ok: false, error: 'This website is already being checked.' }
+  checking.add(site.id)
+  try {
+    const started = new Date()
+    const r = await checkSite(site.url, site.hosting)
+    const saved = await saveScan(
+      actor,
+      { id: site.id, name: site.name, type: 'Website' },
+      'website',
+      started,
+      r.hits,
+      { filesChecked: 0, truncated: false, site: r.site },
+      'website.checked',
+      { url: site.url, status: r.site.status, statusCode: r.site.statusCode, responseMs: r.site.responseMs }
+    )
+    if (!saved.ok) return saved
+    return { ok: true, scanId: saved.scanId, findings: saved.findings, website: (await toRows([site]))[0]! }
+  } finally {
+    checking.delete(site.id)
+  }
+}
+
+/** Checks every active website, a few at a time. */
+export async function checkAllWebsites(actor: Actor): Promise<{ ok: true; checked: number; up: number; warning: number; down: number; errors: string[] }> {
+  const sites = await getPrisma().website.findMany({ where: { archivedAt: null }, select: { id: true, name: true }, orderBy: { name: 'asc' }, take: 1000 })
+  let next = 0
+  const out = { ok: true as const, checked: 0, up: 0, warning: 0, down: 0, errors: [] as string[] }
+  await Promise.all(
+    Array.from({ length: 4 }, async () => {
+      while (next < sites.length) {
+        const s = sites[next++]!
+        const r = await checkWebsite(actor, { id: s.id })
+        if (!r.ok) {
+          out.errors.push(`${s.name}: ${r.error}`)
+          continue
+        }
+        out.checked++
+        out[r.website.lastCheck?.site.status ?? 'down']++
+      }
+    })
+  )
+  return out
+}
+
+/** For the security centre: latest check of every active website. */
+export async function websiteStatus(): Promise<{ sites: number; checked: number; up: number; warning: number; down: number; critical: number; high: number; medium: number }> {
+  const rows = await listWebsites({})
+  const out = { sites: rows.length, checked: 0, up: 0, warning: 0, down: 0, critical: 0, high: 0, medium: 0 }
+  for (const r of rows) {
+    if (!r.lastCheck) continue
+    out.checked++
+    out[r.lastCheck.site.status]++
+    out.critical += r.lastCheck.counts.CRITICAL
+    out.high += r.lastCheck.counts.HIGH
+    out.medium += r.lastCheck.counts.MEDIUM
+  }
+  return out
+}
+
+/** The last 50 checks of one website, newest first. */
+export async function websiteHistory(req: { id?: unknown } | undefined): Promise<WebsiteHistoryRow[]> {
+  const scans = await getPrisma().securityScan.findMany({
+    where: { websiteId: String(req?.id ?? ''), kind: 'website', ok: true },
+    orderBy: { startedAt: 'desc' },
+    take: 50,
+    select: { id: true, startedAt: true, summary: true }
+  })
+  return scans
+    .map((s) => ({ s, sum: s.summary as ScanSummary | null }))
+    .filter((x) => x.sum?.site)
+    .map(({ s, sum }) => ({ scanId: s.id, at: s.startedAt.toISOString(), status: sum!.site!.status, statusCode: sum!.site!.statusCode, responseMs: sum!.site!.responseMs, counts: sum!.counts }))
 }
 
 /** Opens a registered website in the normal browser (only addresses from the list, only http/https). */

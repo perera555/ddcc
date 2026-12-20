@@ -88,6 +88,7 @@ export interface FindingRow {
   isNew: boolean
 }
 
+/** Project scan kinds (website checks are kind "website", stored per website). */
 export type ScanKind = 'secrets' | 'packages'
 export const SCAN_KINDS: Array<{ key: ScanKind; label: string; button: string }> = [
   { key: 'secrets', label: 'Secrets in files', button: 'Scan' },
@@ -110,6 +111,8 @@ export interface ScanSummary {
   advisories?: number
   /** Things that could not be checked, in plain words. */
   notes?: string[]
+  /** Website check: what the site answered. */
+  site?: import('./websites').SiteCheckSummary
 }
 
 export interface ScanInfo {

@@ -42,9 +42,54 @@ export interface WebsiteRow {
   createdAt: string
   /** Open findings from the linked project's latest secrets and package checks (real results only). */
   projectFindings: { counts: Record<SeverityKey, number>; checkedAt: string | null; kinds: string[] } | null
+  /** Latest website check (real results only), null until checked. */
+  lastCheck: { scanId: string; at: string; site: SiteCheckSummary; counts: Record<SeverityKey, number>; newCount: number; resolvedCount: number } | null
+  /** Checks in the last 30 days. */
+  uptime: { checks: number; up: number; avgMs: number | null } | null
 }
 
-export type WebsiteResult = { ok: true; website: WebsiteRow } | { ok: false; error: string; field?: keyof WebsiteInput }
+export type WebsiteCheckResult =
+  | { ok: true; scanId: string; website: WebsiteRow; findings: import('./security').FindingRow[] }
+  | { ok: false; error: string }
+
+export type SiteStatus = 'up' | 'warning' | 'down'
+export type HttpsResult = 'ok' | 'missing' | 'not-served' | 'http-site' | 'skipped' | 'error'
+
+export interface HeaderResult {
+  name: string
+  present: boolean
+  ok: boolean
+  /** Shortened header value (never cookie values). */
+  value: string | null
+}
+
+/** What one website check saw. Stored in the scan summary. */
+export interface SiteCheckSummary {
+  status: SiteStatus
+  statusCode: number | null
+  /** Time until the first answer, in milliseconds. */
+  responseMs: number | null
+  /** Including redirects. */
+  totalMs: number | null
+  finalUrl: string | null
+  redirects: Array<{ url: string; status: number }>
+  https: HttpsResult
+  httpsDetail: string
+  headers: HeaderResult[]
+  cookies: number
+  error: string | null
+}
+
+export interface WebsiteHistoryRow {
+  scanId: string
+  at: string
+  status: SiteStatus
+  statusCode: number | null
+  responseMs: number | null
+  counts: Record<SeverityKey, number>
+}
+
+export type WebsiteResult ={ ok: true; website: WebsiteRow } | { ok: false; error: string; field?: keyof WebsiteInput }
 
 export const MAX_URL = 2048
 
