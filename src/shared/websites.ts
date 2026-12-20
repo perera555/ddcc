@@ -27,12 +27,50 @@ export interface WebsiteUpdate extends Partial<Omit<WebsiteInput, 'url' | 'owner
   id: string
 }
 
+export type ProtectionModeKey = 'MONITOR' | 'PROTECTION' | 'REPAIR'
+
+/** None of the modes changes a website by itself. */
+export const PROTECTION_MODES: Array<{ key: ProtectionModeKey; label: string; detail: string }> = [
+  { key: 'MONITOR', label: 'Monitor', detail: 'Checks and alerts as set in Security › Alerts & schedules.' },
+  { key: 'PROTECTION', label: 'Protection', detail: 'Checked at least every 15 minutes, and alerts also for new medium findings.' },
+  { key: 'REPAIR', label: 'Repair', detail: 'As Protection, plus a prepared fix for each finding (settings for your hosting) that you apply after review; then check again to verify.' }
+]
+
+/** Minutes between automatic checks for sites in Protection or Repair mode. */
+export const PROTECTED_INTERVAL = 15
+
+/** One prepared fix. DDCC never applies it to the site. */
+export interface RepairStep {
+  key: string
+  title: string
+  severity: import('./security').SeverityKey
+  /** Titles of the findings this step fixes. */
+  fixes: string[]
+  why: string
+  steps: string[]
+  snippet: { label: string; file: string; code: string } | null
+  /** Where the change has to be made by a person (registrar, DNS provider, hosting dashboard...). */
+  where: string
+}
+
+export interface RepairPlan {
+  websiteId: string
+  name: string
+  url: string
+  hosting: string | null
+  checkedAt: string | null
+  steps: RepairStep[]
+}
+
+export type RepairPlanResult = { ok: true; plan: RepairPlan } | { ok: false; error: string }
+
 export interface WebsiteRow {
   id: string
   name: string
   url: string
   domain: string
   environment: SiteEnvironmentKey
+  mode: ProtectionModeKey
   hosting: string | null
   projectId: string | null
   projectName: string | null

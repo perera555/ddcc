@@ -23,7 +23,7 @@ import { auditLog, endSession, recordWindowPreferences, securityReport, unlockSi
 import { projectScans, scanFindings, scanProjectPackages, scanProjectSecrets } from './security/scans'
 import { exportReport, showReport } from './security/reports'
 import { alertCentre, markAlertsRead, saveAlertSettings, startScheduler, stopScheduler } from './security/alerts'
-import { addWebsite, checkAllWebsites, checkWebsite, listWebsites, openWebsite, setWebsiteArchived, updateWebsite, websiteHistory } from './websites/websites'
+import { addWebsite, checkAllWebsites, checkWebsite, listWebsites, openWebsite, setWebsiteArchived, setWebsiteMode, updateWebsite, websiteHistory, websiteRepairPlan } from './websites/websites'
 import { addProject, listCloneJobs, listProjects, pickFolder, scanProject, startClone } from './projects/projects'
 import { detectRuntimes, getFixPlan, listInstallJobs, openDownloadPage, startInstall } from './system/runtimes'
 import { inspectDatabases } from './database/inspector'
@@ -2342,6 +2342,129 @@ async function smokeTestSslDns(win: BrowserWindow): Promise<string[]> {
   return failures
 }
 
+/** Phase 12 step 9: Monitor / Protection / Repair modes and prepared fixes. */
+async function smokeTestModes(win: BrowserWindow): Promise<string[]> {
+  const failures: string[] = []
+  const call = (channel: string, req?: unknown): Promise<any> =>
+    win.webContents.executeJavaScript(`window.ddcc.invoke(${JSON.stringify(channel)}, ${JSON.stringify(req ?? null)})`)
+  const expect = (cond: boolean, msg: string): void => {
+    if (!cond) failures.push(msg)
+  }
+  const http = await import('node:http')
+  const prisma = (await import('./database/client')).getPrisma()
+  const rep = await import('./websites/repair')
+  const al = await import('./security/alerts')
+
+  // Prepared fixes on their own.
+  const F = (rule: string, severity = 'MEDIUM', title = rule): any => ({ id: rule, severity, rule, title, file: null, line: null, evidence: null, recommendation: `advice for ${rule}`, isNew: true })
+  const fs1 = [F('csp-missing'), F('clickjacking'), F('nosniff-missing', 'LOW'), F('hsts-missing'), F('referrer-missing', 'LOW'), F('cookie-sid'), F('spf-missing', 'LOW'), F('caa-missing', 'INFO'), F('weird-rule', 'HIGH', 'Strange thing'), F('site-down', 'HIGH')]
+  const summary: any = { ssl: { issuer: 'R11' }, domain: { domain: 'shop.test', registrar: 'Example Registrar' }, dns: { domain: 'shop.test', records: { MX: [] } } }
+  const plan = (hosting: string | null): import('../shared/websites').RepairPlan => rep.buildRepairPlan({ id: 'w', name: 'Shop', url: 'https://shop.test', hosting }, new Date(), summary, fs1)
+  const v = plan('Vercel')
+  const vh = v.steps.find((x) => x.key === 'headers')
+  let vjson: any = null
+  try { vjson = JSON.parse(vh?.snippet?.code ?? '') } catch { /* checked below */ }
+  const vkeys = vjson?.headers?.[0]?.headers?.map((h: any) => h.key).sort().join() ?? ''
+  expect(vh?.snippet?.file === 'vercel.json' && vkeys === 'Content-Security-Policy-Report-Only,Referrer-Policy,Strict-Transport-Security,X-Content-Type-Options,X-Frame-Options', `Vercel header fix wrong: ${vkeys}`)
+  expect(v.steps.reduce((n, x) => n + x.fixes.length, 0) === fs1.length, 'a finding was left out or used twice')
+  expect(v.steps[0]!.severity === 'HIGH' && v.steps.some((x) => x.key === 'availability') && v.steps.some((x) => x.key === 'other-weird-rule' && x.steps[0] === 'advice for weird-rule'), 'order or fallback wrong')
+  expect(/v=spf1 -all/.test(v.steps.find((x) => x.key === 'spf')?.snippet?.code ?? '') && /CAA\s+0 issue "letsencrypt\.org"/.test(v.steps.find((x) => x.key === 'caa')?.snippet?.code ?? ''), 'DNS fixes wrong')
+  expect(plan('Netlify').steps.find((x) => x.key === 'headers')?.snippet?.file === '_headers' && /^\/\*\n  Strict-Transport-Security: max-age=31536000/.test(plan('Cloudflare Pages').steps.find((x) => x.key === 'headers')!.snippet!.code), '_headers fix wrong')
+  expect(/Header always set X-Frame-Options "SAMEORIGIN"/.test(plan('Shared hosting').steps.find((x) => x.key === 'headers')?.snippet?.code ?? '') &&
+    /add_header X-Frame-Options "SAMEORIGIN" always;/.test(plan('VPS').steps.find((x) => x.key === 'headers')?.snippet?.code ?? '') && /cannot send custom headers/.test(plan('GitHub Pages').steps.find((x) => x.key === 'headers')?.snippet?.label ?? ''),
+    'server header fixes wrong')
+
+  // A local site whose answers can be changed.
+  let headers: Record<string, string> = {}
+  let cookie: string | null = null
+  const srv = http.createServer((_req, res) => {
+    if (cookie) res.setHeader('set-cookie', cookie)
+    res.writeHead(200, headers)
+    res.end('ok')
+  })
+  await new Promise<void>((ok) => srv.listen(0, '127.0.0.1', () => ok()))
+  const port = (srv.address() as { port: number }).port
+  const owner = await prisma.user.findUniqueOrThrow({ where: { username: 'owner' } })
+  const site = await prisma.website.create({ data: { name: 'Mode site', url: `http://127.0.0.1:${port}`, domain: '127.0.0.1', ownershipConfirmedAt: new Date(), ownershipConfirmedById: owner.id } })
+  const other = await prisma.website.create({ data: { name: 'Plain monitor', url: `http://localhost:${port}`, domain: 'localhost', ownershipConfirmedAt: new Date(), ownershipConfirmedById: owner.id } })
+  await prisma.notification.deleteMany({ where: { category: 'security' } })
+
+  // Permissions.
+  expect(!(await call('websites:setMode', { id: site.id, mode: 'REPAIR' })).ok && !(await call('websites:repairPlan', { id: site.id })).ok, 'modes open while signed out')
+  await call('auth:login', { mode: 'user', login: 'expiring', password: 'Us3r-Passw0rd!' })
+  expect(!(await call('websites:setMode', { id: site.id, mode: 'REPAIR' })).ok && !(await call('websites:repairPlan', { id: site.id })).ok, 'normal user changed a mode')
+  await call('auth:logout')
+  await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+
+  const row0 = (await call('websites:list', {})).data?.find((x: any) => x.id === site.id)
+  expect(row0?.mode === 'MONITOR', `new site not in Monitor mode: ${row0?.mode}`)
+  // Monitor: medium findings do not alert.
+  const c1 = (await call('websites:check', { id: site.id })).data
+  expect(c1?.ok && c1.findings.some((f: any) => f.rule === 'csp-missing') && (await prisma.notification.count({ where: { category: 'security' } })) === 0, `Monitor mode alerted medium findings or check failed: ${JSON.stringify(c1).slice(0, 200)}`)
+  expect(!(await call('websites:setMode', { id: site.id, mode: 'AUTO' })).data?.ok && !(await call('websites:repairPlan', { id: site.id })).data?.ok, 'bad mode accepted or repair plan shown in Monitor mode')
+
+  // Protection: a new medium finding alerts.
+  expect((await call('websites:setMode', { id: site.id, mode: 'PROTECTION' })).data?.ok, 'Protection mode not set')
+  cookie = 'session_id=abc123; Path=/'
+  const c2 = (await call('websites:check', { id: site.id })).data
+  const medAlert = await prisma.notification.findFirst({ where: { category: 'security', source: `website:${site.id}` } })
+  expect(c2?.ok && /1 new medium finding/.test(medAlert?.title ?? ''), `Protection mode did not alert a new medium finding: ${medAlert?.title}`)
+
+  // Repair: prepared fixes for the real findings, then verify after "applying" them.
+  expect((await call('websites:setMode', { id: site.id, mode: 'REPAIR' })).data?.ok, 'Repair mode not set')
+  expect((await prisma.auditLog.count({ where: { action: 'website.modeChanged', targetId: site.id } })) === 2, 'mode changes not audit-logged')
+  const p1 = (await call('websites:repairPlan', { id: site.id })).data
+  const hs = p1?.plan?.steps.find((x: any) => x.key === 'headers')
+  expect(p1?.ok && /add_header X-Frame-Options "SAMEORIGIN" always;/.test(hs?.snippet?.code ?? '') && /Content-Security-Policy-Report-Only/.test(hs.snippet.code) && p1.plan.steps.some((x: any) => x.key === 'cookies' && x.fixes.length === 1),
+    `repair plan wrong: ${JSON.stringify(p1).slice(0, 400)}`)
+  const unchanged = await prisma.website.findUniqueOrThrow({ where: { id: site.id } })
+  expect(unchanged.url === site.url, 'repair plan changed the site record')
+  headers = { 'content-security-policy': "default-src 'self'; frame-ancestors 'self'", 'x-content-type-options': 'nosniff', 'x-frame-options': 'SAMEORIGIN', 'referrer-policy': 'strict-origin-when-cross-origin', 'permissions-policy': 'camera=()' }
+  cookie = 'session_id=abc123; Path=/; HttpOnly; SameSite=Lax'
+  const c3 = (await call('websites:check', { id: site.id })).data
+  const p2 = (await call('websites:repairPlan', { id: site.id })).data
+  expect(c3?.ok && c3.findings.length === 0 && p2?.ok && p2.plan.steps.length === 0, `after fixes: ${c3?.findings?.map((f: any) => f.rule)} steps=${p2?.plan?.steps?.length}`)
+
+  // Scheduler: with automatic checks off, Protection / Repair sites are still checked every 15 minutes; Monitor sites are not.
+  await prisma.setting.deleteMany({ where: { key: 'security.alerts' } })
+  al.setSchedulerRunner({ checkWebsite: (id) => checkWebsite(null, { id }), scanProject: async () => undefined })
+  const before = await prisma.securityScan.count({ where: { websiteId: other.id } })
+  expect((await al.runDueChecks(new Date(Date.now() + 5 * 60000))).websites === 0, 'protected site checked before 15 minutes')
+  const r = await al.runDueChecks(new Date(Date.now() + 16 * 60000))
+  expect(r.websites === 1 && (await prisma.securityScan.count({ where: { websiteId: other.id } })) === before, `scheduler modes wrong: ${JSON.stringify(r)}`)
+
+  // UI: mode on the card, repair plan in Details.
+  headers = {}
+  await call('websites:check', { id: site.id })
+  await win.webContents.reload()
+  let shown: any = null
+  for (let i = 0; i < 120 && !(shown?.repair && /headers/.test(shown.steps)); i++) {
+    await new Promise((res) => setTimeout(res, 250))
+    shown = await win.webContents.executeJavaScript(`(() => {
+      const tab = [...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'Websites');
+      if (tab && !document.querySelector('[data-testid=websites-panel]')) tab.click();
+      const card = document.querySelector('[data-testid="website-card-127.0.0.1"]');
+      const mode = card?.querySelector('[data-testid=website-mode]')?.value ?? '';
+      if (card && !document.querySelector('[data-testid=website-details]')) card.querySelector('[data-testid=website-details-open]')?.click();
+      const repair = document.querySelector('[data-testid=website-repair]')?.textContent ?? '';
+      const steps = [...document.querySelectorAll('[data-testid^=repair-step-]')].map(e => e.getAttribute('data-testid')).join(',');
+      const otherMode = document.querySelector('[data-testid="website-card-localhost"] [data-testid=website-mode]')?.value ?? '';
+      return { mode, otherMode, repair, steps, snippet: document.querySelector('[data-testid=repair-snippet]')?.textContent ?? '' };
+    })()`)
+  }
+  expect(shown?.mode === 'REPAIR' && shown.otherMode === 'MONITOR' && /does not change your site/.test(shown.repair) && /repair-step-headers/.test(shown.steps) && /add_header/.test(shown.snippet), `modes UI wrong: ${JSON.stringify(shown).slice(0, 400)}`)
+  await win.webContents.executeJavaScript(`document.querySelector('[data-testid=website-repair]')?.scrollIntoView()`)
+  await screenshot(win, 'repair-plan')
+  await win.webContents.executeJavaScript(`[...document.querySelectorAll('[data-testid=website-details] button')].find(b => b.textContent === 'Close')?.click()`)
+  await call('auth:logout')
+
+  await new Promise<void>((done) => { srv.closeAllConnections(); srv.close(() => done()) })
+  await prisma.website.deleteMany({})
+  await prisma.notification.deleteMany({ where: { category: 'security' } })
+  console.log(`SMOKE_MODES ${failures.length ? 'issues' : 'ok'}`)
+  return failures
+}
+
 /** Phase 12 step 8: security reports (HTML, CSV, PDF) from saved results. */
 async function smokeTestReports(win: BrowserWindow): Promise<string[]> {
   const failures: string[] = []
@@ -3006,6 +3129,7 @@ async function smokeTestDatabase(win: BrowserWindow): Promise<string[]> {
   if (restarted.state === 'running') failures.push(...(await smokeTestSslDns(win)).map((f) => `ssl/dns: ${f}`))
   if (restarted.state === 'running') failures.push(...(await smokeTestAlerts(win)).map((f) => `alerts: ${f}`))
   if (restarted.state === 'running') failures.push(...(await smokeTestReports(win)).map((f) => `reports: ${f}`))
+  if (restarted.state === 'running') failures.push(...(await smokeTestModes(win)).map((f) => `modes: ${f}`))
 
   const stoppedAgain = await stopDatabase()
   if (stoppedAgain.state !== 'stopped') failures.push('database did not stop after restart')
@@ -3134,6 +3258,8 @@ function registerHandlers(): void {
   handle('websites:check', (req, { actor }) => checkWebsite(actor!, req))
   handle('websites:checkAll', (_req, { actor }) => checkAllWebsites(actor!))
   handle('websites:history', (req) => websiteHistory(req))
+  handle('websites:setMode', (req, { actor }) => setWebsiteMode(actor!, req))
+  handle('websites:repairPlan', (req) => websiteRepairPlan(req))
   handle('alerts:centre', () => alertCentre())
   handle('alerts:saveSettings', (req, { actor }) => saveAlertSettings(actor!, req))
   handle('alerts:markRead', (req) => markAlertsRead(req))

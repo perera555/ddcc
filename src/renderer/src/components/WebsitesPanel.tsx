@@ -13,8 +13,9 @@ import {
   type WebsiteRow
 } from '../../../shared/websites'
 import { intervalLabel, type AlertCentre } from '../../../shared/alerts'
+import { PROTECTION_MODES, type ProtectionModeKey, type RepairPlan } from '../../../shared/websites'
 import { callBackend } from '../lib/backend'
-import { FindingsTable, SeverityCounts } from './FindingsTable'
+import { FindingsTable, SeverityBadge, SeverityCounts } from './FindingsTable'
 
 const STATUS: Record<SiteStatus, { icon: string; word: string; cls: string }> = {
   up: { icon: '●', word: 'Up', cls: 'text-emerald-300' },
@@ -141,6 +142,12 @@ export default function WebsitesPanel({ onOpenSecurity }: { onOpenSecurity: () =
     setMessage(!r.ok ? r.error : r.data.ok ? (s.archived ? `${s.name} restored.` : `${s.name} archived. Nothing was deleted; tick "Show archived" to see it.`) : r.data.error)
     void load()
   }
+  const setMode = async (s: WebsiteRow, mode: ProtectionModeKey): Promise<void> => {
+    const r = await callBackend('websites:setMode', { id: s.id, mode })
+    const m = PROTECTION_MODES.find((x) => x.key === mode)!
+    setMessage(!r.ok ? r.error : r.data.ok ? `${s.name}: ${m.label} mode. ${m.detail}` : r.data.error)
+    void load()
+  }
   const open = async (s: WebsiteRow): Promise<void> => {
     const r = await callBackend('websites:open', { id: s.id })
     if (!r.ok || !r.data.ok) setMessage(r.ok ? (r.data as { error: string }).error : r.error)
@@ -234,6 +241,7 @@ export default function WebsitesPanel({ onOpenSecurity }: { onOpenSecurity: () =
               onArchive={() => void archive(s)}
               onOpen={() => void open(s)}
               onChecks={onOpenSecurity}
+              onMode={(mode) => void setMode(s, mode)}
             />
           ))}
           {!showArchived && (
@@ -296,7 +304,19 @@ export default function WebsitesPanel({ onOpenSecurity }: { onOpenSecurity: () =
       {shown.length === 0 && sites.length > 0 && <p className="text-sm text-slate-400">No website matches the search or filter.</p>}
 
       {details && sites.find((s) => s.id === details.id) && (
-        <SiteDetails s={sites.find((s) => s.id === details.id)!} findings={details.findings} onClose={() => setDetails(null)} />
+        <SiteDetails
+          s={sites.find((s) => s.id === details.id)!}
+          findings={details.findings}
+          busy={busy !== null}
+          onCheckAgain={async () => {
+            const site = sites.find((x) => x.id === details.id)!
+            await check(site)
+            const fresh = await callBackend('websites:list', { archived: showArchived })
+            const row = fresh.ok ? fresh.data.find((x) => x.id === site.id) : null
+            if (row) void openDetails(row)
+          }}
+          onClose={() => setDetails(null)}
+        />
       )}
 
       {dialog && (
@@ -327,7 +347,7 @@ function Findings({ s }: { s: WebsiteRow }) {
   )
 }
 
-function SiteDetails({ s, findings, onClose }: { s: WebsiteRow; findings: FindingRow[] | null; onClose: () => void }) {
+function SiteDetails({ s, findings, busy, onCheckAgain, onClose }: { s: WebsiteRow; findings: FindingRow[] | null; busy: boolean; onCheckAgain: () => void; onClose: () => void }) {
   const [history, setHistory] = useState<WebsiteHistoryRow[]>([])
   useEffect(() => {
     void callBackend('websites:history', { id: s.id }).then((r) => r.ok && setHistory(r.data))
@@ -340,7 +360,9 @@ function SiteDetails({ s, findings, onClose }: { s: WebsiteRow; findings: Findin
         <div className="mb-3 flex items-start gap-3">
           <div>
             <h3 className="text-lg font-semibold">{s.name}</h3>
-            <div className="text-xs text-slate-400">{s.url}</div>
+            <div className="text-xs text-slate-400">
+              {s.url} · {PROTECTION_MODES.find((m) => m.key === s.mode)?.label} mode
+            </div>
           </div>
           <button className="btn-secondary ml-auto" onClick={onClose}>
             Close
@@ -392,6 +414,7 @@ function SiteDetails({ s, findings, onClose }: { s: WebsiteRow; findings: Findin
             {findings === null ? <p className="text-sm text-slate-400">Loading…</p> : <FindingsTable findings={findings} whereLabel="" />}
           </>
         )}
+        {s.mode === 'REPAIR' && c && <RepairPlanView s={s} busy={busy} onCheckAgain={onCheckAgain} />}
         {history.length > 0 && (
           <div className="mt-4">
             <h4 className="mb-1 text-sm font-semibold">History (last {history.length} checks)</h4>
@@ -417,6 +440,74 @@ function SiteDetails({ s, findings, onClose }: { s: WebsiteRow; findings: Findin
           </div>
         )}
       </div>
+    </div>
+  )
+}
+
+/** Repair mode: prepared fixes. Nothing is applied by DDCC; "Check again" verifies after you apply them. */
+function RepairPlanView({ s, busy, onCheckAgain }: { s: WebsiteRow; busy: boolean; onCheckAgain: () => void }) {
+  const [plan, setPlan] = useState<RepairPlan | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  const [copied, setCopied] = useState<string | null>(null)
+  useEffect(() => {
+    void callBackend('websites:repairPlan', { id: s.id }).then((r) => {
+      if (!r.ok) setError(r.error)
+      else if (!r.data.ok) setError(r.data.error)
+      else setPlan(r.data.plan)
+    })
+  }, [s.id, s.lastCheck?.scanId])
+  const copy = (key: string, code: string): void => {
+    void navigator.clipboard.writeText(code)
+    setCopied(key)
+    setTimeout(() => setCopied(null), 1500)
+  }
+  return (
+    <div className="mt-4 rounded-lg border border-sky-700/60 bg-sky-950/30 p-3" data-testid="website-repair">
+      <div className="mb-1 flex items-center gap-2">
+        <h4 className="text-sm font-semibold">Repair plan</h4>
+        <button className="btn-primary ml-auto text-xs" disabled={busy} onClick={onCheckAgain} data-testid="website-repair-verify">
+          {busy ? 'Checking…' : 'Check again to verify'}
+        </button>
+      </div>
+      <p className="mb-2 text-xs text-slate-400">
+        Prepared from the latest check{s.hosting ? ` for ${s.hosting}` : ''}. DDCC does not change your site, DNS or hosting: review each step, apply it yourself, then check again. Keep a copy of any file before you change it.
+      </p>
+      {error && <p className="text-sm text-red-400">{error}</p>}
+      {plan && plan.steps.length === 0 && <p className="text-sm text-emerald-300">✓ Nothing to repair at the last check.</p>}
+      <ol className="space-y-3">
+        {plan?.steps.map((st, i) => (
+          <li key={st.key} className="rounded border border-slate-700 bg-slate-900/50 p-3 text-sm" data-testid={`repair-step-${st.key}`}>
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-slate-400">{i + 1}.</span>
+              <SeverityBadge s={st.severity} />
+              <b>{st.title}</b>
+              <span className="ml-auto text-xs text-slate-400">Where: {st.where}</span>
+            </div>
+            {st.why && <p className="mt-1 text-xs text-slate-400">{st.why}</p>}
+            <ul className="mt-1 list-disc pl-5 text-xs text-slate-300">
+              {st.steps.map((x, j) => (
+                <li key={j}>{x}</li>
+              ))}
+            </ul>
+            {st.snippet && (
+              <div className="mt-2">
+                <div className="mb-1 flex items-center gap-2 text-xs text-slate-400">
+                  <span>
+                    <b className="text-slate-300">{st.snippet.file}</b> – {st.snippet.label}
+                  </span>
+                  <button className="btn-secondary ml-auto shrink-0 text-xs" onClick={() => copy(st.key, st.snippet!.code)}>
+                    {copied === st.key ? 'Copied' : 'Copy'}
+                  </button>
+                </div>
+                <pre className="overflow-x-auto rounded bg-black/50 p-2 text-xs text-emerald-200" data-testid="repair-snippet">
+                  {st.snippet.code}
+                </pre>
+              </div>
+            )}
+            {st.fixes.length > 1 && <p className="mt-1 text-xs text-slate-500">Fixes: {st.fixes.join('; ')}</p>}
+          </li>
+        ))}
+      </ol>
     </div>
   )
 }
@@ -518,6 +609,7 @@ function SiteCard(props: {
   onArchive: () => void
   onOpen: () => void
   onChecks: () => void
+  onMode: (mode: ProtectionModeKey) => void
 }) {
   const { s } = props
   return (
@@ -536,6 +628,21 @@ function SiteCard(props: {
         {s.hosting && <span className="rounded border border-slate-600 px-1.5 py-0.5 text-slate-300">{s.hosting}</span>}
         {s.url.startsWith('http://') && <span className="rounded border border-amber-500/50 px-1.5 py-0.5 text-amber-200">! http only</span>}
         {s.archived && <span className="rounded border border-slate-500 px-1.5 py-0.5 text-slate-300">Archived</span>}
+        {!s.archived && (
+          <select
+            className={`rounded border bg-slate-900 px-1 py-0.5 ${s.mode === 'MONITOR' ? 'border-slate-600 text-slate-300' : s.mode === 'PROTECTION' ? 'border-emerald-600 text-emerald-200' : 'border-sky-500 text-sky-200'}`}
+            value={s.mode}
+            title={PROTECTION_MODES.find((m) => m.key === s.mode)?.detail}
+            onChange={(e) => props.onMode(e.target.value as ProtectionModeKey)}
+            data-testid="website-mode"
+          >
+            {PROTECTION_MODES.map((m) => (
+              <option key={m.key} value={m.key}>
+                {m.label}
+              </option>
+            ))}
+          </select>
+        )}
       </div>
       <div className="mt-3 space-y-1 text-xs">
         <div>

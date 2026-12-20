@@ -3,9 +3,12 @@ import type { ActionResult } from '../../shared/ipc'
 import { SEVERITIES, type ScanSummary, type SeverityKey } from '../../shared/security'
 import {
   normaliseSiteUrl,
+  PROTECTION_MODES,
   SITE_ENVIRONMENTS,
   suggestSiteName,
   type SiteCheckSummary,
+  type ProtectionModeKey,
+  type RepairPlanResult,
   type SiteEnvironmentKey,
   type WebsiteCheckResult,
   type WebsiteHistoryRow,
@@ -17,7 +20,8 @@ import {
 import type { Actor } from '../auth/auth-service'
 import { getPrisma } from '../database/client'
 import { alertAfterWebsiteCheck } from '../security/alerts'
-import { projectScans, saveScan } from '../security/scans'
+import { projectScans, saveScan, scanFindings } from '../security/scans'
+import { buildRepairPlan } from './repair'
 import { checkSite } from './site-check'
 
 type Fail = { ok: false; error: string; field?: keyof WebsiteInput }
@@ -46,6 +50,7 @@ type WebsiteRecord = {
   url: string
   domain: string
   environment: SiteEnvironmentKey
+  mode: ProtectionModeKey
   hosting: string | null
   projectId: string | null
   notes: string | null
@@ -100,6 +105,7 @@ function rowOf(s: WebsiteRecord, scans: Awaited<ReturnType<typeof projectScans>>
       url: s.url,
       domain: s.domain,
       environment: s.environment,
+      mode: s.mode,
       hosting: s.hosting,
       projectId: s.projectId,
       projectName: s.project?.name ?? null,
@@ -196,6 +202,33 @@ export async function setWebsiteArchived(actor: Actor, req: { id?: unknown; arch
     prisma.auditLog.create({ data: { actorId: actor.id, action: archive ? 'website.archived' : 'website.restored', targetType: 'Website', targetId: site.id, details: { url: site.url } } })
   ])
   return { ok: true }
+}
+
+/** Changes how closely DDCC looks after a site. Changes nothing on the site itself. */
+export async function setWebsiteMode(actor: Actor, req: { id?: unknown; mode?: unknown } | undefined): Promise<ActionResult> {
+  const prisma = getPrisma()
+  const mode = PROTECTION_MODES.find((m) => m.key === req?.mode)?.key
+  if (!mode) return { ok: false, error: 'Choose Monitor, Protection or Repair.' }
+  const site = await prisma.website.findUnique({ where: { id: String(req?.id ?? '') } })
+  if (!site) return { ok: false, error: 'Website not found.' }
+  if (site.archivedAt) return { ok: false, error: 'This website is archived. Restore it first.' }
+  if (site.mode === mode) return { ok: true }
+  await prisma.$transaction([
+    prisma.website.update({ where: { id: site.id }, data: { mode } }),
+    prisma.auditLog.create({ data: { actorId: actor.id, action: 'website.modeChanged', targetType: 'Website', targetId: site.id, details: { url: site.url, from: site.mode, to: mode } } })
+  ])
+  return { ok: true }
+}
+
+/** Repair mode: prepared fixes for the findings of the latest check. Text only; nothing is applied to the site. */
+export async function websiteRepairPlan(req: { id?: unknown } | undefined): Promise<RepairPlanResult> {
+  const prisma = getPrisma()
+  const site = await prisma.website.findUnique({ where: { id: String(req?.id ?? '') } })
+  if (!site) return { ok: false, error: 'Website not found.' }
+  if (site.mode !== 'REPAIR') return { ok: false, error: 'Switch this website to Repair mode to see prepared fixes.' }
+  const scan = await prisma.securityScan.findFirst({ where: { websiteId: site.id, kind: 'website', ok: true }, orderBy: { startedAt: 'desc' } })
+  const findings = scan ? await scanFindings({ scanId: scan.id }) : []
+  return { ok: true, plan: buildRepairPlan(site, scan?.startedAt ?? null, (scan?.summary as ScanSummary | null)?.site ?? null, findings) }
 }
 
 const checking = new Set<string>()

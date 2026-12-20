@@ -11,6 +11,7 @@ import {
   type AlertSettings
 } from '../../shared/alerts'
 import type { ActionResult } from '../../shared/ipc'
+import { PROTECTED_INTERVAL } from '../../shared/websites'
 import type { FindingRow } from '../../shared/security'
 import type { SiteCheckSummary } from '../../shared/websites'
 import type { Actor } from '../auth/auth-service'
@@ -76,7 +77,7 @@ export async function raiseAlert(a: { level: AlertLevel; title: string; message:
 const tier = (days: number | null, tiers: number[]): number | null => (days === null ? null : (tiers.find((t) => days <= t) ?? null))
 
 /** Alerts after a website check, comparing with the check before it. */
-export async function alertAfterWebsiteCheck(site: { id: string; name: string }, scanId: string, prev: SiteCheckSummary | null, now: SiteCheckSummary, findings: FindingRow[]): Promise<number> {
+export async function alertAfterWebsiteCheck(site: { id: string; name: string; mode?: string }, scanId: string, prev: SiteCheckSummary | null, now: SiteCheckSummary, findings: FindingRow[]): Promise<number> {
   const s = await getAlertSettings()
   const src = `website:${site.id}`
   let n = 0
@@ -119,10 +120,12 @@ export async function alertAfterWebsiteCheck(site: { id: string; name: string },
   if (now.dns?.changes.length) {
     await raise({ rule: 'dnsChange', level: 'WARNING', title: `${site.name}: DNS records changed`, message: now.dns.changes.map((c) => `${c.type}: ${[...c.added.map((x) => `+${x}`), ...c.removed.map((x) => `-${x}`)].join(' ')}`).join('; '), dedupeKey: `dns:${site.id}:${scanId}` })
   }
-  // New critical/high findings (not the down/SSL/domain ones already alerted above).
-  const serious = findings.filter((f) => f.isNew && (f.severity === 'CRITICAL' || f.severity === 'HIGH') && !/^(site-down|site-error|ssl-|domain-|dns-changed)/.test(f.rule))
+  // New critical/high findings (also medium in Protection and Repair mode), not the down/SSL/domain ones already alerted above.
+  const levels = site.mode && site.mode !== 'MONITOR' ? ['CRITICAL', 'HIGH', 'MEDIUM'] : ['CRITICAL', 'HIGH']
+  const serious = findings.filter((f) => f.isNew && levels.includes(f.severity) && !/^(site-down|site-error|ssl-|domain-|dns-changed)/.test(f.rule))
   if (serious.length) {
-    await raise({ rule: 'newSerious', level: serious.some((f) => f.severity === 'CRITICAL') ? 'ERROR' : 'WARNING', title: `${site.name}: ${serious.length} new serious finding(s)`, message: serious.slice(0, 5).map((f) => f.title).join('; '), dedupeKey: `findings:${site.id}:${scanId}` })
+    const word = serious.every((f) => f.severity === 'MEDIUM') ? 'medium' : 'serious'
+    await raise({ rule: 'newSerious', level: serious.some((f) => f.severity === 'CRITICAL') ? 'ERROR' : 'WARNING', title: `${site.name}: ${serious.length} new ${word} finding(s)`, message: serious.slice(0, 5).map((f) => f.title).join('; '), dedupeKey: `findings:${site.id}:${scanId}` })
   }
   return n
 }
@@ -209,20 +212,25 @@ export async function runDueChecks(now = new Date()): Promise<{ websites: number
     const s = await getAlertSettings()
     const prisma = getPrisma()
     next = { website: null, project: null }
-    if (s.websiteInterval) {
-      const sites = await prisma.website.findMany({ where: { archivedAt: null }, select: { id: true }, orderBy: { createdAt: 'asc' } })
+    // Each site's interval: the general setting, or at most 15 minutes in Protection / Repair mode.
+    const intervalOf = (mode: string): number => {
+      const general = s.websiteInterval || Infinity
+      return mode === 'MONITOR' ? general : Math.min(general, PROTECTED_INTERVAL)
+    }
+    const sites = (await prisma.website.findMany({ where: { archivedAt: null }, select: { id: true, mode: true }, orderBy: { createdAt: 'asc' } })).filter((x) => intervalOf(x.mode) !== Infinity)
+    if (sites.length) {
       const last = await prisma.securityScan.findMany({ where: { kind: 'website', websiteId: { in: sites.map((x) => x.id) } }, orderBy: { startedAt: 'desc' }, distinct: ['websiteId'], select: { websiteId: true, startedAt: true } })
-      const ms = s.websiteInterval * 60000
-      const due = sites.filter((x) => {
+      const dueAt = (x: { id: string; mode: string }): number => {
         const l = last.find((y) => y.websiteId === x.id)
-        return !l || now.getTime() - l.startedAt.getTime() >= ms - 30000
-      })
+        return l ? l.startedAt.getTime() + intervalOf(x.mode) * 60000 : now.getTime()
+      }
+      const due = sites.filter((x) => dueAt(x) - 30000 <= now.getTime())
       for (const x of due.slice(0, 20)) {
         await runner.checkWebsite(x.id)
         done.websites++
       }
-      const times = last.map((l) => l.startedAt.getTime() + ms)
-      next.website = new Date(Math.max(now.getTime() + 60000, Math.min(...(times.length ? times : [now.getTime() + ms]))))
+      const later = sites.filter((x) => !due.includes(x)).map(dueAt)
+      next.website = new Date(Math.max(now.getTime() + 60000, Math.min(...(later.length ? later : [now.getTime() + Math.min(...sites.map((x) => intervalOf(x.mode))) * 60000]))))
     }
     if (s.projectInterval) {
       const projects = await prisma.project.findMany({ select: { id: true }, orderBy: { createdAt: 'asc' } })

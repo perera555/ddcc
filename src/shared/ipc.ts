@@ -11,7 +11,7 @@ import type { AddProjectInput, AddProjectResult, CloneJob, CloneRequest, Project
 import type { DatabaseCentreResult } from './databases'
 import type { AlertCentre, AlertSettings } from './alerts'
 import type { ReportRequest, ReportResult } from './reports'
-import type { WebsiteCheckResult, WebsiteHistoryRow, WebsiteInput, WebsiteResult, WebsiteRow, WebsiteUpdate } from './websites'
+import type { ProtectionModeKey, RepairPlanResult, WebsiteCheckResult, WebsiteHistoryRow, WebsiteInput, WebsiteResult, WebsiteRow, WebsiteUpdate } from './websites'
 import type {
   AddExternalResult,
   CreateDatabaseInput,
@@ -231,6 +231,8 @@ export interface IpcContract {
   'websites:check': { request: { id: string }; response: WebsiteCheckResult }
   'websites:checkAll': { request: void; response: { ok: true; checked: number; up: number; warning: number; down: number; errors: string[] } }
   'websites:history': { request: { id: string }; response: WebsiteHistoryRow[] }
+  'websites:setMode': { request: { id: string; mode: ProtectionModeKey }; response: ActionResult }
+  'websites:repairPlan': { request: { id: string }; response: RepairPlanResult }
   'alerts:centre': { request: void; response: AlertCentre }
   'alerts:saveSettings': { request: Partial<AlertSettings>; response: ActionResult }
   'alerts:markRead': { request: { ids?: string[] }; response: ActionResult }
@@ -320,6 +322,8 @@ export const IPC_ACCESS: Readonly<Record<IpcChannel, Access>> = {
   'websites:check': 'admin',
   'websites:checkAll': 'admin',
   'websites:history': 'admin',
+  'websites:setMode': 'admin',
+  'websites:repairPlan': 'admin',
   'alerts:centre': 'admin',
   'alerts:saveSettings': 'admin',
   'alerts:markRead': 'admin',

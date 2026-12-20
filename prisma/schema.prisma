@@ -254,6 +254,13 @@ enum SiteEnvironment {
   OTHER
 }
 
+/// How closely DDCC looks after a website. None of them changes the site by itself.
+enum ProtectionMode {
+  MONITOR // checks and alerts as set in Alerts & schedules
+  PROTECTION // checked at least every 15 minutes; alerts also for new medium findings
+  REPAIR // as Protection, plus prepared fixes to apply after approval
+}
+
 /// A website the administrator manages. Checks (later steps) only run on sites whose ownership was confirmed.
 model Website {
   id                     String          @id @default(cuid())
@@ -261,6 +268,7 @@ model Website {
   url                    String          @unique // normalised: lower-case scheme and host, no trailing slash, no query
   domain                 String // host name, lower case
   environment            SiteEnvironment @default(PRODUCTION)
+  mode                   ProtectionMode  @default(MONITOR)
   hosting                String? // Vercel, Cloudflare, VPS… (free text from a list)
   projectId              String?
   project                Project?        @relation(fields: [projectId], references: [id], onDelete: SetNull)
