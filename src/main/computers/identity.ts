@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { safeStorage } from 'electron'
 import { paths } from '../core/paths'
 import { newIdentityKey } from './pair-protocol'
+import { newExchangeKey } from './sync-protocol'
 
 /**
  * This computer's permanent DDCC identity (a random id, created once).
@@ -51,6 +52,9 @@ export function thisComputer(): ComputerIdentity {
 export interface ComputerKey {
   publicKey: string
   privateKey: string
+  /** X25519 key for encrypting sync messages (added in Phase 7 step 3; created when missing). */
+  exchangePublic: string
+  exchangePrivate: string
 }
 
 let cachedKey: ComputerKey | null = null
@@ -66,12 +70,22 @@ export function loadKey(file: string): ComputerKey & { created: boolean } {
     try {
       const raw = readFileSync(file)
       const k = JSON.parse(protect ? safeStorage.decryptString(raw) : raw.toString('utf8')) as ComputerKey
-      if (typeof k.publicKey === 'string' && typeof k.privateKey === 'string') return { ...k, created: false }
+      if (typeof k.publicKey === 'string' && typeof k.privateKey === 'string') {
+        if (typeof k.exchangePublic === 'string' && typeof k.exchangePrivate === 'string') return { ...k, created: false }
+        // Older key file: keep the signing key (other computers trust it) and add the exchange key.
+        const x = newExchangeKey()
+        const full = { publicKey: k.publicKey, privateKey: k.privateKey, exchangePublic: x.publicKey, exchangePrivate: x.privateKey }
+        const text = JSON.stringify(full)
+        writeFileSync(file, protect ? safeStorage.encryptString(text) : text)
+        return { ...full, created: false }
+      }
     } catch {
       // Not readable here: a new key follows.
     }
   }
-  const k = newIdentityKey()
+  const id = newIdentityKey()
+  const x = newExchangeKey()
+  const k = { publicKey: id.publicKey, privateKey: id.privateKey, exchangePublic: x.publicKey, exchangePrivate: x.privateKey }
   const text = JSON.stringify(k)
   writeFileSync(file, protect ? safeStorage.encryptString(text) : text)
   return { ...k, created: true }
@@ -79,8 +93,8 @@ export function loadKey(file: string): ComputerKey & { created: boolean } {
 
 export function thisComputerKey(): ComputerKey {
   if (!cachedKey) {
-    const { publicKey, privateKey } = loadKey(join(paths.config, 'computer-key.bin'))
-    cachedKey = { publicKey, privateKey }
+    const { created: _c, ...k } = loadKey(join(paths.config, 'computer-key.bin'))
+    cachedKey = k
   }
   return cachedKey
 }

@@ -166,6 +166,20 @@ export async function login(windowId: number, raw: LoginRequest): Promise<LoginR
   if (user.role !== 'OWNER' && user.accessExpiresAt && user.accessExpiresAt <= new Date()) {
     return { ok: false, error: 'Your access has expired. Contact the administrator.' }
   }
+  // Device limit (plan or FREE policy), counted over every paired computer once they have synced.
+  // A limit of 0 is not applied to sign-in: it would lock the account out completely.
+  if (user.role === 'USER') {
+    const dev = thisDevice()
+    const known = await prisma.userDevice.findUnique({ where: { userId_fingerprint: { userId: user.id, fingerprint: dev.fingerprint } } })
+    if (!known || known.revokedAt) {
+      const max = (await (await import('../users/entitlements')).getEntitlements(user.id))?.limits.maxDevices ?? null
+      const used = await prisma.userDevice.count({ where: { userId: user.id, revokedAt: null } })
+      if (max !== null && max >= 1 && used >= max) {
+        await prisma.auditLog.create({ data: { actorId: user.id, action: 'auth.deviceLimit', details: { device: dev.name, used, max } } })
+        return { ok: false, error: `This account can be used on ${max} device(s) and is already used on ${used}. Ask the administrator to remove an old device or raise the limit.` }
+      }
+    }
+  }
 
   await logout(windowId)
   const session = await prisma.session.create({

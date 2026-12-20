@@ -286,6 +286,7 @@ export async function approveComputer(actor: Actor, req: { id: string }): Promis
     prisma.computer.update({ where: { id: c.id }, data: { status: 'APPROVED', approvedById: actor.id, pairedAt: new Date() } }),
     prisma.auditLog.create({ data: { actorId: actor.id, action: 'computer.approved', targetType: 'Computer', targetId: c.id, details: { name: c.name, fingerprint: c.certFingerprint } } })
   ])
+  await (await import('./sync')).refreshSync()
   return { ok: true }
 }
 
@@ -434,6 +435,7 @@ async function poll(): Promise<void> {
         await tx.computer.update({ where: { id: target.id }, data: { status: 'APPROVED', pairedAt: new Date(), lastSeenAt: new Date(), isCentral: central } })
         await tx.auditLog.create({ data: { action: 'computer.joined', targetType: 'Computer', targetId: target.id, details: { name: target.name, central } } })
       })
+      await (await import('./sync')).refreshSync()
       return finish('approved', `${target.name} approved this computer. They are now paired${central ? `; ${target.name} is the main computer` : ''}.`)
     }
     if (genuine && st === 'UNKNOWN') {

@@ -26,6 +26,7 @@ import { exportReport, showReport } from './security/reports'
 import { addConnection, connectionResources, linkWebsite, listConnections, removeConnection, testConnection } from './hosting/hosting'
 import { listComputers, renameComputer, setMainComputer } from './computers/computers'
 import { approveComputer, cancelJoin, closePairing, joinComputer, openPairing, rejectComputer, stopPairing } from './computers/pairing'
+import { removeComputer, resolveConflict, setSyncPaused, stopSync, syncNow } from './computers/sync'
 import { alertCentre, markAlertsRead, saveAlertSettings, startScheduler, stopScheduler } from './security/alerts'
 import { addWebsite, checkAllWebsites, checkWebsite, listWebsites, openWebsite, setWebsiteArchived, setWebsiteMode, updateWebsite, websiteHistory, websiteRepairPlan, zapScanWebsite } from './websites/websites'
 import { addProject, addProjectFromParts, listCloneJobs, listProjects, pickFolder, scanProject, startClone } from './projects/projects'
@@ -2346,6 +2347,199 @@ async function smokeTestSslDns(win: BrowserWindow): Promise<string[]> {
   return failures
 }
 
+/** Phase 7 steps 3–5: sync (this computer as main and as member, with stand-in computers), conflicts, removal, device limit. */
+async function smokeTestSync(win: BrowserWindow): Promise<string[]> {
+  const failures: string[] = []
+  const call = (channel: string, req?: unknown): Promise<any> =>
+    win.webContents.executeJavaScript(`window.ddcc.invoke(${JSON.stringify(channel)}, ${JSON.stringify(req ?? null)})`)
+  const expect = (cond: boolean, msg: string): void => {
+    if (!cond) failures.push(msg)
+  }
+  const http = await import('node:http')
+  const { randomUUID } = await import('node:crypto')
+  const P = await import('./computers/pair-protocol')
+  const S = await import('./computers/sync-protocol')
+  const sync = await import('./computers/sync')
+  const { thisComputer, thisComputerKey } = await import('./computers/identity')
+  const prisma = (await import('./database/client')).getPrisma()
+  const me = thisComputer()
+  const myKey = thisComputerKey()
+  const view = async (): Promise<any> => (await call('computers:list')).data
+  await call('auth:logout')
+  expect(!(await call('computers:syncNow')).ok && !(await call('computers:remove', { id: 'x', confirm: true })).ok, 'sync actions open while signed out')
+  await call('auth:login', { mode: 'user', login: 'expiring', password: 'Us3r-Passw0rd!' })
+  expect(!(await call('computers:syncPause', { paused: true })).ok && !(await call('computers:resolveConflict', { id: 'x', use: 'kept' })).ok, 'normal user reached sync actions')
+  await call('auth:logout')
+  await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+
+  // Change numbers come from the database: every change gets a new one; permissions count as a user change.
+  const owner = await prisma.user.findUniqueOrThrow({ where: { username: 'owner' } })
+  const exp = await prisma.user.findUniqueOrThrow({ where: { username: 'expiring' } })
+  await prisma.userPermission.deleteMany({ where: { userId: exp.id, module: 'websites' } })
+  const v0 = (await prisma.user.findUniqueOrThrow({ where: { id: exp.id } })).syncVersion
+  await prisma.userPermission.create({ data: { userId: exp.id, module: 'websites', allowed: true } })
+  const v1 = await prisma.user.findUniqueOrThrow({ where: { id: exp.id } })
+  expect(v1.syncVersion > v0 && owner.syncVersion > 0n, `change numbers not set: ${v0} → ${v1.syncVersion}`)
+  await prisma.userPermission.deleteMany({ where: { userId: exp.id, module: 'websites' } })
+
+  // ── A: this computer is the main one; a stand-in member syncs with it. ──
+  await call('computers:setMain', { id: me.id })
+  const member = { id: randomUUID(), key: P.newIdentityKey() }
+  await prisma.computer.create({ data: { id: member.id, machineId: member.id, name: 'Laptop', status: 'APPROVED', publicKey: member.key.publicKey, certFingerprint: P.fingerprintOf(member.key.publicKey), lastAddress: '127.0.0.1' } })
+  const desk = { id: randomUUID(), key: P.newIdentityKey() }
+  await prisma.computer.create({ data: { id: desk.id, machineId: desk.id, name: 'Desk PC', status: 'APPROVED', publicKey: desk.key.publicKey, certFingerprint: P.fingerprintOf(desk.key.publicKey), lastAddress: '127.0.0.1' } })
+  sync.setSyncTestHooks({ ports: [0], intervalMs: 600000, firstRunMs: 600000 })
+  await sync.refreshSync()
+  const port = sync.syncServerPort()
+  expect(!!port && (await view()).sync.role === 'main' && (await view()).sync.listening, `main listener not running: ${port}`)
+  const base = `http://127.0.0.1:${port}`
+  const k = (await (await fetch(`${base}/ddcc/sync/key`)).json()) as any
+  expect(k.id === me.id && P.verifyText(myKey.publicKey, S.exchangeKeyText(me.id, k.x25519), k.sig), 'exchange key not signed')
+  const raw: string[] = []
+  const send = async (op: 'push' | 'pull', data: unknown, who = member, mutate?: (e: any) => void): Promise<{ status: number; data: any; env: any }> => {
+    const { envelope, key } = S.sealRequest(op, { id: who.id, signingKey: who.key.privateKey }, { id: me.id, exchangeKey: k.x25519 }, data)
+    mutate?.(envelope)
+    const r = await fetch(`${base}/ddcc/sync/${op}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(envelope) })
+    const text = await r.text()
+    raw.push(text)
+    const body = JSON.parse(text)
+    return { status: r.status, data: r.status === 200 ? S.openReply(op, key, { id: me.id, signingKey: myKey.publicKey }, who.id, envelope.nonce, body) : body, env: envelope }
+  }
+  const pulled = await send('pull', { cursor: '0' })
+  const ownerRow = pulled.data?.rows?.find((r: any) => r.table === 'User' && r.data.username === 'owner')
+  expect(pulled.status === 200 && !!ownerRow && ownerRow.data.passwordHash === owner.passwordHash && pulled.data.rows.some((r: any) => r.table === 'Plan') && !raw.at(-1)!.includes('owner') && !raw.at(-1)!.includes(owner.passwordHash),
+    `pull wrong or not encrypted: ${pulled.status} ${JSON.stringify(pulled.data)?.slice(0, 200)}`)
+  let cursor = pulled.data.next
+  for (let i = 0; i < 20 && pulled.data?.more; i++) cursor = (await send('pull', { cursor })).data.next
+  const served = (await prisma.computer.findUniqueOrThrow({ where: { id: member.id } })).syncServedCursor
+  expect(String(served) === String(cursor), 'served cursor not recorded')
+
+  const t = (min: number): string => new Date(Date.now() + min * 60000).toISOString()
+  const newUser = { id: `sync${randomUUID().slice(0, 8)}`, fullName: 'Synced Person', email: 'synced@ddcc.test', username: 'synced', passwordHash: owner.passwordHash, role: 'USER', accessType: 'FREE', status: 'ACTIVE', planId: null, accessStartsAt: null, accessExpiresAt: null, mustChangePassword: false, lastLoginAt: null, createdAt: t(-5), updatedAt: t(-5), permissions: [{ module: 'projects', allowed: true }] }
+  const p1 = await send('push', { rows: [{ table: 'User', seq: '1', data: newUser }], deletes: [] })
+  const su = await prisma.user.findUnique({ where: { id: newUser.id }, include: { permissions: true } })
+  expect(p1.data?.applied === 1 && su?.username === 'synced' && su.permissions.length === 1 && su.permissions[0]!.module === 'projects' && su.updatedAt.toISOString() === newUser.updatedAt, `push not applied: ${JSON.stringify(p1.data)}`)
+  expect((await send('push', { rows: [{ table: 'User', seq: '1', data: newUser }], deletes: [] })).data?.skipped === 1, 'same change applied twice')
+
+  // Both changed before syncing: the newer one wins, the other is kept as a conflict.
+  await prisma.user.update({ where: { id: newUser.id }, data: { fullName: 'Changed On Main' } })
+  const older = await send('push', { rows: [{ table: 'User', seq: '2', data: { ...newUser, fullName: 'Older Laptop Edit', updatedAt: t(-2) } }], deletes: [] })
+  expect(older.data?.conflicts === 1 && (await prisma.user.findUniqueOrThrow({ where: { id: newUser.id } })).fullName === 'Changed On Main', 'older change not kept out')
+  const newer = await send('push', { rows: [{ table: 'User', seq: '3', data: { ...newUser, fullName: 'Newer Laptop Edit', updatedAt: t(1) } }], deletes: [] })
+  expect(newer.data?.applied === 1 && newer.data.conflicts === 1 && (await prisma.user.findUniqueOrThrow({ where: { id: newUser.id } })).fullName === 'Newer Laptop Edit', 'newer change not applied')
+  const clash = await send('push', { rows: [{ table: 'User', seq: '4', data: { ...newUser, id: `sync${randomUUID().slice(0, 8)}`, username: 'owner', email: 'other@ddcc.test' } }], deletes: [] })
+  expect(clash.data?.conflicts === 1 && (await prisma.syncConflict.count({ where: { kind: 'rejected' } })) === 1, 'duplicate user name not refused')
+  const conflicts = (await view()).sync.conflicts
+  expect(conflicts.length === 3 && conflicts.some((c: any) => /made here\) was kept/.test(c.message)) && conflicts.some((c: any) => /from Laptop\) was kept/.test(c.message)), `conflicts wrong: ${JSON.stringify(conflicts.map((c: any) => c.message))}`)
+  const lost = conflicts.find((c: any) => /from Laptop\) was kept/.test(c.message))
+  expect((await call('computers:resolveConflict', { id: lost.id, use: 'other' })).data?.ok && (await prisma.user.findUniqueOrThrow({ where: { id: newUser.id } })).fullName === 'Changed On Main', 'other version not restored')
+  const rejected = conflicts.find((c: any) => c.kind === 'rejected')
+  expect(!(await call('computers:resolveConflict', { id: rejected.id, use: 'other' })).data?.ok && (await call('computers:resolveConflict', { id: rejected.id, use: 'kept' })).data?.ok, 'rejected conflict handling wrong')
+
+  // Deletions travel too (and leave a tombstone here for the other members).
+  const del = await send('push', { rows: [], deletes: [{ table: 'User', seq: '5', recordId: newUser.id }] })
+  expect(del.data?.applied === 1 && !(await prisma.user.findUnique({ where: { id: newUser.id } })) && (await prisma.syncTombstone.count({ where: { recordId: newUser.id } })) === 1, 'deletion not applied')
+
+  // Refused: unpaired, tampered, replayed, removed.
+  const stranger = { id: randomUUID(), key: P.newIdentityKey() }
+  expect((await send('pull', { cursor: '0' }, stranger)).status === 403, 'unpaired computer served')
+  expect((await send('pull', { cursor: '0' }, member, (e) => (e.ct = Buffer.from('x'.repeat(40)).toString('base64')))).status === 403, 'tampered request served')
+  const once = await send('pull', { cursor: '0' })
+  const replay = await fetch(`${base}/ddcc/sync/pull`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(once.env) })
+  expect(replay.status === 403, 'replayed request served')
+  expect(!(await call('computers:remove', { id: member.id })).data?.ok && (await call('computers:remove', { id: member.id, confirm: true })).data?.ok, 'remove failed')
+  const gone = await send('pull', { cursor: '0' })
+  expect(gone.status === 403 && /removed/.test(gone.data.error) && (await view()).sync.listening === true && (await view()).sync.reason.includes('1 other'), `removed computer still served: ${JSON.stringify(gone.data)}`)
+
+  // ── B: this computer is a member; a stand-in main computer. ──
+  const main = { id: randomUUID(), key: P.newIdentityKey(), x: S.newExchangeKey(), pushed: [] as any[], up: true }
+  const plan = { id: `plan${randomUUID().slice(0, 8)}`, name: 'Synced Plan', tier: 'CUSTOM', description: null, price: '1500.00', currency: 'LKR', billingPeriod: 'MONTHLY', modules: ['projects'], maxProjects: 3, maxStorageMb: null, maxDevices: 2, maxBuildsPerMonth: null, isActive: true, createdAt: t(-10), updatedAt: t(-10) }
+  const site = { id: `site${randomUUID().slice(0, 8)}`, name: 'Synced Site', url: 'https://synced.ddcc.test', domain: 'synced.ddcc.test', environment: 'PRODUCTION', mode: 'MONITOR', hosting: 'Vercel', notes: null, ownershipConfirmedAt: t(-10), ownershipConfirmedById: null, createdById: null, archivedAt: null, createdAt: t(-10), updatedAt: t(-10), hostingConnectionId: 'should-not-be-used', projectId: 'nope' }
+  const fakeMain = http.createServer((req, res) => {
+    let body = ''
+    req.on('data', (c) => (body += c))
+    req.on('end', () => {
+      const out = (code: number, b: unknown): void => {
+        res.writeHead(code, { 'content-type': 'application/json' })
+        res.end(JSON.stringify(b))
+      }
+      if (req.url === '/ddcc/sync/key') return out(200, { id: main.id, x25519: main.x.publicKey, sig: P.signText(main.key.privateKey, S.exchangeKeyText(main.id, main.x.publicKey)) })
+      const op = req.url === '/ddcc/sync/push' ? 'push' : 'pull'
+      const env = JSON.parse(body)
+      const opened = S.openRequest(op, env, { id: main.id, exchangePrivate: main.x.privateKey }, myKey.publicKey)
+      if (!opened) return out(403, { error: 'bad' })
+      const d = opened.data as any
+      let reply: unknown
+      if (op === 'push') {
+        main.pushed.push(...d.rows, ...d.deletes)
+        reply = { applied: d.rows.length, skipped: 0, conflicts: 0 }
+      } else reply = BigInt(d.cursor) >= 100n ? { rows: [], deletes: [], next: d.cursor, more: false } : { rows: [{ table: 'Website', seq: '90', data: site }, { table: 'Plan', seq: '91', data: plan }], deletes: [], next: '100', more: false }
+      out(200, S.sealReply(op, opened.key, { id: main.id, signingKey: main.key.privateKey }, me.id, env.nonce, reply))
+    })
+  })
+  await new Promise<void>((done) => fakeMain.listen(0, '127.0.0.1', () => done()))
+  const fakePort = (fakeMain.address() as { port: number }).port
+  await prisma.computer.create({ data: { id: main.id, machineId: main.id, name: 'Main PC', status: 'APPROVED', isCentral: true, publicKey: main.key.publicKey, certFingerprint: P.fingerprintOf(main.key.publicKey), lastAddress: `127.0.0.1:54340` } })
+  await prisma.computer.update({ where: { id: me.id }, data: { isCentral: false } })
+  sync.setSyncTestHooks({ ports: [fakePort], intervalMs: 600000 })
+  await sync.refreshSync()
+  const s1 = (await call('computers:syncNow')).data
+  const gotPlan = await prisma.plan.findUnique({ where: { id: plan.id } })
+  const gotSite = await prisma.website.findUnique({ where: { id: site.id } })
+  expect(s1?.ok && s1.received === 2 && s1.sent > 0 && gotPlan?.name === 'Synced Plan' && String(gotPlan.price) === '1500' && gotPlan.maxDevices === 2 && gotSite?.url === site.url && gotSite.hostingConnectionId === null && gotSite.projectId === null,
+    `member sync wrong: ${JSON.stringify(s1)} ${JSON.stringify(gotSite, (_k, v) => (typeof v === 'bigint' ? String(v) : v))}`)
+  expect(main.pushed.some((r: any) => r.table === 'User' && r.data?.username === 'owner' && r.data.passwordHash === owner.passwordHash) && main.pushed.some((r: any) => r.recordId === newUser.id), 'local changes not sent to the main computer')
+  const sent1 = main.pushed.length
+  const s2 = (await call('computers:syncNow')).data
+  expect(s2?.ok && s2.received === 0 && main.pushed.length - sent1 <= 3, `second sync not incremental: ${JSON.stringify(s2)} +${main.pushed.length - sent1}`)
+  const v = await view()
+  expect(v.sync.role === 'member' && /Main PC/.test(v.sync.reason) && !!v.sync.lastSyncAt && v.sync.history.some((h: any) => h.side === 'member' && h.ok && h.received === 2), `member view wrong: ${JSON.stringify(v.sync).slice(0, 300)}`)
+  await new Promise<void>((done) => { fakeMain.closeAllConnections(); fakeMain.close(() => done()) })
+  const s3 = (await call('computers:syncNow')).data
+  expect(!s3?.ok && /did not answer/.test(s3.error) && /did not answer/.test((await view()).sync.lastError ?? ''), `offline main not reported: ${JSON.stringify(s3)}`)
+  expect((await call('computers:syncPause', { paused: true })).data?.ok && /paused/.test((await call('computers:syncNow')).data?.error) && (await view()).sync.paused, 'pause not working')
+  await call('computers:syncPause', { paused: false })
+
+  // UI: the Sync section on the Computers tab.
+  await win.webContents.reload()
+  let shown: any = null
+  for (let i = 0; i < 120 && !shown?.state; i++) {
+    await new Promise((r) => setTimeout(r, 250))
+    shown = await win.webContents.executeJavaScript(`(() => {
+      const tab = [...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'Computers');
+      if (tab && !document.querySelector('[data-testid=computers-panel]')) tab.click();
+      const s = document.querySelector('[data-testid=sync-section]');
+      return s ? { state: document.querySelector('[data-testid=sync-state]')?.textContent, text: s.textContent, now: !!document.querySelector('[data-testid=sync-now]'), history: document.querySelectorAll('[data-testid=sync-history] tbody tr').length, conflicts: document.querySelectorAll('[data-testid=sync-conflict]').length } : null;
+    })()`)
+  }
+  expect(shown?.now && /Main PC/.test(shown.text) && shown.history >= 2 && shown.conflicts === 1 && /did not answer/.test(shown.text), `sync UI wrong: ${JSON.stringify(shown).slice(0, 300)}`)
+  await win.webContents.executeJavaScript(`document.querySelector('[data-testid=sync-section]')?.scrollIntoView()`)
+  await screenshot(win, 'computers-sync')
+
+  // Device limit at sign-in, counted with devices that came from other computers.
+  const { hashPassword } = await import('./auth/password')
+  const devUser = await prisma.user.create({ data: { fullName: 'Device Test', email: 'devices@ddcc.test', username: 'devices', passwordHash: await hashPassword('D3vice-Passw0rd!'), role: 'USER', status: 'ACTIVE', accessType: 'PAID', planId: plan.id, accessStartsAt: new Date(), accessExpiresAt: new Date(Date.now() + 30 * 86400000) } })
+  await prisma.userDevice.createMany({ data: [{ userId: devUser.id, name: 'Laptop', fingerprint: 'a'.repeat(64) }, { userId: devUser.id, name: 'Home PC', fingerprint: 'b'.repeat(64) }] })
+  await call('auth:logout')
+  const refused = await call('auth:login', { mode: 'user', login: 'devices', password: 'D3vice-Passw0rd!' })
+  expect(refused.data?.ok === false && /2 device\(s\) and is already used on 2/.test(refused.data.error), `device limit not applied: ${JSON.stringify(refused)}`)
+  await prisma.userDevice.updateMany({ where: { userId: devUser.id, name: 'Home PC' }, data: { revokedAt: new Date() } })
+  const allowed = await call('auth:login', { mode: 'user', login: 'devices', password: 'D3vice-Passw0rd!' })
+  expect(allowed.data?.ok === true && (await prisma.auditLog.count({ where: { action: 'auth.deviceLimit', actorId: devUser.id } })) === 1, `sign-in after freeing a device failed: ${JSON.stringify(allowed)}`)
+  await call('auth:logout')
+
+  // Clean up.
+  await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+  await prisma.website.deleteMany({ where: { id: site.id } })
+  await prisma.computer.updateMany({ where: { id: { in: [member.id, main.id, desk.id] } }, data: { status: 'REVOKED', isCentral: false } })
+  await prisma.computer.update({ where: { id: me.id }, data: { isCentral: true } })
+  sync.setSyncTestHooks({ ports: null, intervalMs: 60000, firstRunMs: 3000 })
+  await sync.refreshSync()
+  await call('auth:logout')
+  console.log(`SMOKE_SYNC ${failures.length ? 'issues' : 'ok'}`)
+  return failures
+}
+
 /** Projects in 3 parts: admin, backend and user from separate folders or repositories. */
 async function smokeTestParts(win: BrowserWindow): Promise<string[]> {
   const failures: string[] = []
@@ -2564,7 +2758,7 @@ async function smokeTestPairing(win: BrowserWindow): Promise<string[]> {
   expect(ok.status === 200 && ok.data.id === me.id && ok.data.publicKey === myKey.publicKey && ok.data.proof === P.welcomeProof(ok.shared, me.id, myKey.publicKey, laptop.id, ok.nonce), `hello failed: ${JSON.stringify(ok.data)}`)
   const lrow = await prisma.computer.findUnique({ where: { id: laptop.id } })
   expect(lrow?.status === 'PENDING' && lrow.publicKey === laptop.key.publicKey && lrow.certFingerprint === P.fingerprintOf(laptop.key.publicKey) && lrow.lastAddress === '127.0.0.1' && lrow.name === 'Laptop' && lrow.hostname === 'LAPTOP-1',
-    `laptop not recorded: ${JSON.stringify(lrow)}`)
+    `laptop not recorded: ${JSON.stringify(lrow, (_k, v) => (typeof v === 'bigint' ? String(v) : v))}`)
   expect((await helloAs(base, info, { ...laptop, id: randomUUID() }, o.pairing.code)).status === 410 && !(await view()).pairing.codeUnused, 'code used twice')
   const s1 = await statusAs(base, laptop)
   expect(s1.status === 200 && s1.data.status === 'PENDING' && genuineReply(s1, laptop.id), `status not pending/signed: ${JSON.stringify(s1.data)}`)
@@ -2675,7 +2869,7 @@ async function smokeTestPairing(win: BrowserWindow): Promise<string[]> {
   // Proper join: approved by the stand-in main computer, which becomes the main computer here too.
   expect((await joinWith(fakeAddr, ` ${fake.code.toLowerCase().slice(0, 5)}-${fake.code.toLowerCase().slice(5)} `))?.ok, 'join failed')
   const pend = await prisma.computer.findUnique({ where: { id: fake.id } })
-  expect(pend?.status === 'PENDING' && pend.name === 'Main PC' && pend.publicKey === fake.key.publicKey && pend.lastAddress === fakeAddr && fake.b?.publicKey === myKey.publicKey, `pending main not recorded: ${JSON.stringify(pend)}`)
+  expect(pend?.status === 'PENDING' && pend.name === 'Main PC' && pend.publicKey === fake.key.publicKey && pend.lastAddress === fakeAddr && fake.b?.publicKey === myKey.publicKey, `pending main not recorded: ${JSON.stringify(pend, (_k, v) => (typeof v === 'bigint' ? String(v) : v))}`)
   fake.status = 'APPROVED'
   expect(await waitFor(async () => (await view()).join?.state === 'approved'), `approval not received: ${JSON.stringify((await view()).join)}`)
   const joined = await prisma.computer.findUniqueOrThrow({ where: { id: fake.id } })
@@ -2725,7 +2919,7 @@ async function smokeTestComputers(win: BrowserWindow): Promise<string[]> {
   const all = await prisma.computer.findMany()
   const row = all.find((c) => c.id === me.id)
   expect(all.length === 1 && !!row && row.isThisComputer && row.status === 'APPROVED' && row.machineId === me.id && row.hostname === os.hostname() && (row.ramMb ?? 0) > 0 && !!row.cpu && !!row.os && !!row.lastSeenAt,
-    `this computer not recorded correctly: ${JSON.stringify(all)}`)
+    `this computer not recorded correctly: ${JSON.stringify(all, (_k, v) => (typeof v === 'bigint' ? String(v) : v))}`)
   expect((await prisma.auditLog.count({ where: { action: 'computer.registered' } })) === 1, 'computer registered more than once')
 
   // Every connection stamps its computer: sign-in session and audit entries, also ones written without it.
@@ -4038,6 +4232,7 @@ async function smokeTestDatabase(win: BrowserWindow): Promise<string[]> {
   if (restarted.state === 'running') failures.push(...(await smokeTestComputers(win)).map((f) => `computers: ${f}`))
   if (restarted.state === 'running') failures.push(...(await smokeTestPairing(win)).map((f) => `pairing: ${f}`))
   if (restarted.state === 'running') failures.push(...(await smokeTestParts(win)).map((f) => `parts: ${f}`))
+  if (restarted.state === 'running') failures.push(...(await smokeTestSync(win)).map((f) => `sync: ${f}`))
 
   const stoppedAgain = await stopDatabase()
   if (stoppedAgain.state !== 'stopped') failures.push('database did not stop after restart')
@@ -4186,6 +4381,10 @@ function registerHandlers(): void {
   handle('computers:reject', (req, { actor }) => rejectComputer(actor!, req))
   handle('computers:join', (req, { actor }) => joinComputer(actor!, req))
   handle('computers:cancelJoin', (_req, { actor }) => cancelJoin(actor!))
+  handle('computers:syncNow', (_req, { actor }) => syncNow(actor!))
+  handle('computers:syncPause', (req, { actor }) => setSyncPaused(actor!, req))
+  handle('computers:remove', (req, { actor }) => removeComputer(actor!, req))
+  handle('computers:resolveConflict', (req, { actor }) => resolveConflict(actor!, req))
   handle('hosting:add', (req, { actor }) => addConnection(actor!, req))
   handle('hosting:test', (req, { actor }) => testConnection(actor!, req))
   handle('hosting:remove', (req, { actor }) => removeConnection(actor!, req))
@@ -4219,6 +4418,7 @@ app.on('before-quit', (event) => {
   quitting = true
   stopScheduler()
   stopPairing()
+  stopSync()
   void stopDatabase().finally(() => app.quit())
 })
 

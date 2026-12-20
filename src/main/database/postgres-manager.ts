@@ -195,6 +195,7 @@ async function doStart(): Promise<DbStatus> {
       // Record this computer (name, hardware, last seen). A failure here must not stop DDCC.
       try {
         await (await import('../computers/computers')).registerThisComputer()
+        await (await import('../computers/sync')).refreshSync()
       } catch (err) {
         console.error('[computers] could not record this computer', err)
       }
@@ -209,6 +210,7 @@ async function doStart(): Promise<DbStatus> {
 
 async function doStop(): Promise<DbStatus> {
   try {
+    ;(await import('../computers/sync')).stopSync()
     await disconnectPrisma()
     if (await serverIsRunning()) {
       status = { ...status, state: 'stopping' }

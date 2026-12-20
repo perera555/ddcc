@@ -34,6 +34,7 @@ export default function ComputersPanel() {
   const [editing, setEditing] = useState<{ id: string; name: string } | null>(null)
   const [joinForm, setJoinForm] = useState<{ address: string; code: string } | null>(null)
   const [busy, setBusy] = useState(false)
+  const [confirmRemove, setConfirmRemove] = useState<string | null>(null)
   const [, setTick] = useState(0)
 
   const load = useCallback(async () => {
@@ -48,15 +49,15 @@ export default function ComputersPanel() {
   }, [load])
 
   // While pairing is open or a request is waiting, refresh every 2 seconds (new requests, approval, countdown).
-  const live = !!view?.pairing || view?.join?.state === 'waiting'
+  const live = !!view?.pairing || view?.join?.state === 'waiting' || view?.sync.role === 'member' || view?.sync.role === 'main'
   useEffect(() => {
     if (!live) return
     const t = setInterval(() => {
       setTick((x) => x + 1)
       void load()
-    }, 2000)
+    }, view?.pairing || view?.join?.state === 'waiting' ? 2000 : 10000)
     return () => clearInterval(t)
-  }, [live, load])
+  }, [live, load, view?.pairing, view?.join?.state])
 
   const act = async (p: Promise<Reply>, done: string): Promise<boolean> => {
     setBusy(true)
@@ -82,11 +83,13 @@ export default function ComputersPanel() {
   const join = view?.join ?? null
   const full = !!view && rows.filter((c) => c.status !== 'REVOKED').length >= view.limit
   const tiles = [
-    { key: 'count', label: `Computers (of ${view?.limit ?? 5})`, value: String(rows.length) },
+    { key: 'count', label: `Computers (of ${view?.limit ?? 5})`, value: String(rows.filter((r) => r.status !== 'REVOKED').length) },
     { key: 'paired', label: 'Paired', value: String(rows.filter((c) => c.status === 'APPROVED').length) },
     { key: 'waiting', label: 'Waiting for approval', value: String(rows.filter((c) => c.status === 'PENDING').length) },
     { key: 'main', label: 'Main computer', value: main?.name ?? 'Not chosen' },
-    { key: 'pairing', label: 'Pairing', value: pairing ? `Open · ${left(pairing.expiresAt)}` : 'Closed' }
+    pairing
+      ? { key: 'pairing', label: 'Pairing', value: `Open · ${left(pairing.expiresAt)}` }
+      : { key: 'sync', label: 'Last sync', value: view?.sync.role === 'off' ? 'Off' : view?.sync.paused ? 'Paused' : view?.sync.lastSyncAt ? ago(view.sync.lastSyncAt) : 'Not yet' }
   ]
 
   return (
@@ -267,6 +270,12 @@ export default function ComputersPanel() {
                     <dd className="font-mono">{c.lastAddress ?? '–'}</dd>
                   </>
                 )}
+                {!c.isThisComputer && c.status === 'APPROVED' && (
+                  <>
+                    <dt className="text-slate-400">Last sync</dt>
+                    <dd className={c.lastSyncError ? 'text-red-300' : ''}>{c.lastSyncError ?? ago(c.lastSyncAt)}</dd>
+                  </>
+                )}
                 <dt className="text-slate-400">Activity</dt>
                 <dd data-testid="computer-activity">
                   {c.activity.signIns} sign-in(s), {c.activity.auditEntries} audit entries
@@ -313,6 +322,26 @@ export default function ComputersPanel() {
                     </button>
                   )
                 )}
+                {!c.isThisComputer && c.status === 'APPROVED' && confirmRemove !== c.id && (
+                  <button className="btn-secondary text-xs text-red-300" data-testid="computer-remove" onClick={() => setConfirmRemove(c.id)}>
+                    Remove
+                  </button>
+                )}
+                {confirmRemove === c.id && (
+                  <span className="flex w-full flex-wrap items-center gap-2 rounded-md border border-red-500/40 bg-red-500/10 p-2 text-xs">
+                    Remove {c.name}? It stops syncing with this computer; its data here stays.
+                    <button
+                      className="rounded-md bg-red-600 px-2 py-1 text-white"
+                      data-testid="computer-remove-confirm"
+                      onClick={() => void act(callBackend('computers:remove', { id: c.id, confirm: true }), `${c.name} removed.`).then(() => setConfirmRemove(null))}
+                    >
+                      Remove
+                    </button>
+                    <button className="btn-secondary px-2 py-1 text-xs" onClick={() => setConfirmRemove(null)}>
+                      Keep
+                    </button>
+                  </span>
+                )}
                 {!c.isCentral && c.status === 'APPROVED' && (
                   <button className="btn-secondary text-xs" disabled={busy} data-testid="computer-set-main" onClick={() => void act(callBackend('computers:setMain', { id: c.id }), `${c.name} is now the main computer.`)}>
                     ★ Make main
@@ -343,11 +372,118 @@ export default function ComputersPanel() {
           </div>
         )}
       </div>
+      {view && <SyncSection view={view} busy={busy} act={act} />}
+
       {view && !main && rows.length > 0 && (
         <p className="text-xs text-slate-400" data-testid="computers-no-main">
           No main computer chosen yet. The main computer is the one the others sync with: choose the one that is switched on most often.
         </p>
       )}
     </section>
+  )
+}
+
+const TABLE_WORD: Record<string, string> = { User: 'User', Plan: 'Plan', Payment: 'Payment', UserDevice: 'Device', Website: 'Website' }
+
+function SyncSection({ view, busy, act }: { view: ComputersView; busy: boolean; act: (p: Promise<Reply>, done: string) => Promise<boolean> }) {
+  const s = view.sync
+  const [msg, setMsg] = useState<string | null>(null)
+  const [syncing, setSyncing] = useState(false)
+  const now = async (): Promise<void> => {
+    setSyncing(true)
+    const r = await callBackend('computers:syncNow')
+    setSyncing(false)
+    setMsg(!r.ok ? r.error : r.data.ok ? `Synced: ${r.data.sent} change(s) sent, ${r.data.received} received${r.data.conflicts ? `, ${r.data.conflicts} conflict(s)` : ''}.` : r.data.error)
+  }
+  return (
+    <div className="rounded-xl border border-slate-700 bg-slate-800/60 p-4" data-testid="sync-section">
+      <div className="mb-2 flex flex-wrap items-center gap-3">
+        <h3 className="mr-auto text-lg font-semibold">Sync</h3>
+        <span className={`rounded-full border px-2 py-0.5 text-xs ${s.role === 'off' ? 'border-slate-600 text-slate-400' : s.paused ? 'border-amber-500/40 text-amber-300' : 'border-emerald-500/40 text-emerald-300'}`} data-testid="sync-state">
+          {s.role === 'off' ? 'Off' : s.paused ? 'Paused' : s.role === 'main' ? (s.listening ? 'Main computer · listening' : 'Main computer') : s.running ? 'Syncing…' : 'On'}
+        </span>
+        {s.role === 'member' && !s.paused && (
+          <button className="btn-primary text-xs" disabled={syncing || busy} onClick={() => void now()} data-testid="sync-now">
+            {syncing ? 'Syncing…' : 'Sync now'}
+          </button>
+        )}
+        {s.role !== 'off' && (
+          <button className="btn-secondary text-xs" disabled={busy} onClick={() => void act(callBackend('computers:syncPause', { paused: !s.paused }), s.paused ? 'Sync resumed.' : 'Sync paused on this computer.')} data-testid="sync-pause">
+            {s.paused ? 'Resume' : 'Pause'}
+          </button>
+        )}
+      </div>
+      <p className="text-sm text-slate-300" data-testid="sync-reason">
+        {s.reason}
+        {s.nextRunAt && ` Next: ${new Date(s.nextRunAt).toLocaleTimeString()}.`}
+      </p>
+      <p className="mt-1 text-xs text-slate-400">
+        Shared: users (with their permissions and passwords), plans, payments, user devices and websites. Each computer keeps its own project folders,
+        hosting tokens, bank-slip files, settings and history. Everything travels encrypted and signed, and only between paired computers on your own network.
+      </p>
+      {s.lastError && (
+        <p className="mt-2 text-sm text-red-400" role="alert" data-testid="sync-error">
+          {s.lastError}
+        </p>
+      )}
+      {msg && (
+        <p className="mt-2 text-sm text-emerald-300" data-testid="sync-message">
+          {msg}
+        </p>
+      )}
+
+      {s.conflicts.length > 0 && (
+        <div className="mt-4" data-testid="sync-conflicts">
+          <div className="mb-1 text-sm font-medium text-amber-300">! {s.conflicts.length} sync conflict(s) to check</div>
+          <ul className="space-y-2">
+            {s.conflicts.map((c) => (
+              <li key={c.id} className="rounded-md border border-amber-500/40 bg-amber-500/10 p-2 text-xs" data-testid="sync-conflict">
+                <div>
+                  <b>{TABLE_WORD[c.table] ?? c.table}</b> {c.summary} · from {c.peerName} · {new Date(c.createdAt).toLocaleString()}
+                </div>
+                <div className="text-slate-300">{c.message}</div>
+                <div className="mt-1 flex gap-2">
+                  <button className="btn-secondary px-2 py-1 text-xs" disabled={busy} onClick={() => void act(callBackend('computers:resolveConflict', { id: c.id, use: 'kept' }), 'Kept as it is.')} data-testid="conflict-keep">
+                    {c.kind === 'rejected' ? 'Dismiss' : 'Keep this version'}
+                  </button>
+                  {c.kind === 'both-changed' && (
+                    <button className="btn-secondary px-2 py-1 text-xs" disabled={busy} onClick={() => void act(callBackend('computers:resolveConflict', { id: c.id, use: 'other' }), 'The other version is back and will sync everywhere.')} data-testid="conflict-other">
+                      Use the other version
+                    </button>
+                  )}
+                </div>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      {s.history.length > 0 && (
+        <table className="mt-4 w-full text-left text-xs" data-testid="sync-history">
+          <thead className="text-slate-400 uppercase">
+            <tr>
+              <th className="py-1 pr-3">When</th>
+              <th className="py-1 pr-3">With</th>
+              <th className="py-1 pr-3">Sent</th>
+              <th className="py-1 pr-3">Received</th>
+              <th className="py-1 pr-3">Result</th>
+            </tr>
+          </thead>
+          <tbody>
+            {s.history.map((r) => (
+              <tr key={r.id} className="border-t border-slate-700">
+                <td className="py-1 pr-3">{new Date(r.at).toLocaleString()}</td>
+                <td className="py-1 pr-3">{r.peerName}</td>
+                <td className="py-1 pr-3">{r.sent}</td>
+                <td className="py-1 pr-3">{r.received}</td>
+                <td className={`py-1 pr-3 ${r.ok ? 'text-emerald-300' : 'text-red-300'}`}>
+                  {r.ok ? `✓ OK${r.conflicts ? `, ${r.conflicts} conflict(s)` : ''}` : `✕ ${r.error}`}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+    </div>
   )
 }

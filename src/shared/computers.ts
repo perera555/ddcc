@@ -17,6 +17,8 @@ export interface ComputerRow {
   /** Short fingerprint of the computer's signing key: the same on every screen that shows this computer. */
   fingerprint: string | null
   pairedAt: string | null
+  lastSyncAt: string | null
+  lastSyncError: string | null
   lastSeenAt: string | null
   createdAt: string
   /** Audit entries and sign-ins recorded on this computer (in this computer's database). */
@@ -32,6 +34,7 @@ export interface ComputersView {
   pairing: PairingInfo | null
   /** This computer's request to join another one, or null. */
   join: JoinInfo | null
+  sync: SyncInfo
   /** How many computers DDCC is planned for. */
   limit: number
 }
@@ -65,3 +68,44 @@ export interface JoinInfo {
 }
 
 export type PairingResult = { ok: true; pairing: PairingInfo } | { ok: false; error: string }
+
+export interface SyncConflictRow {
+  id: string
+  table: string
+  recordId: string
+  peerName: string
+  /** both-changed: the newer change won and the other can be restored; rejected: it could not be applied here. */
+  kind: 'both-changed' | 'rejected'
+  message: string
+  summary: string
+  createdAt: string
+}
+
+export interface SyncRunRow {
+  id: string
+  peerName: string
+  /** member: this computer synced with the main one; main: another computer synced with this one. */
+  side: 'main' | 'member'
+  at: string
+  ok: boolean
+  sent: number
+  received: number
+  conflicts: number
+  error: string | null
+}
+
+export interface SyncInfo {
+  role: 'main' | 'member' | 'off'
+  reason: string
+  paused: boolean
+  listening: boolean
+  port: number | null
+  running: boolean
+  nextRunAt: string | null
+  lastSyncAt: string | null
+  lastError: string | null
+  conflicts: SyncConflictRow[]
+  history: SyncRunRow[]
+}
+
+export type SyncNowResult = { ok: true; sent: number; received: number; conflicts: number } | { ok: false; error: string }

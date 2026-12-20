@@ -94,7 +94,8 @@ export async function savePlan(actor: Actor, raw: PlanInput): Promise<PlanSaveRe
           action: 'plan.updated',
           targetType: 'Plan',
           targetId: input.id,
-          details: { before: { ...before, price: before.price.toFixed(2) }, after: data }
+          // syncVersion is an internal change number (BigInt), not plan data: left out of the log.
+          details: { before: { ...(({ syncVersion: _v, ...rest }) => rest)(before), price: before.price.toFixed(2) }, after: data }
         }
       })
     ])

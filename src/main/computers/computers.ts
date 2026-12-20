@@ -6,6 +6,7 @@ import { getPrisma } from '../database/client'
 import { thisComputer, thisComputerKey } from './identity'
 import { fingerprintOf } from './pair-protocol'
 import { joinInfo, pairingInfo } from './pairing'
+import { refreshSync, syncInfo } from './sync'
 
 /**
  * The Computers list (Phase 7). This step records this computer only; other computers appear once they
@@ -59,6 +60,7 @@ export async function listComputers(): Promise<ComputersView> {
     limit: COMPUTER_LIMIT,
     pairing: pairingInfo(),
     join: joinInfo(),
+    sync: await syncInfo(),
     rows: rows.map(
       (r): ComputerRow => ({
         id: r.id,
@@ -73,6 +75,8 @@ export async function listComputers(): Promise<ComputersView> {
         lastAddress: r.lastAddress,
         fingerprint: r.certFingerprint,
         pairedAt: r.pairedAt?.toISOString() ?? null,
+        lastSyncAt: r.lastSyncAt?.toISOString() ?? null,
+        lastSyncError: r.lastSyncError,
         lastSeenAt: r.lastSeenAt?.toISOString() ?? null,
         createdAt: r.createdAt.toISOString(),
         activity: { auditEntries: count(audits, r.id), signIns: count(signIns, r.id) }
@@ -113,5 +117,6 @@ export async function setMainComputer(actor: Actor, req: { id: string }): Promis
     prisma.computer.update({ where: { id: c.id }, data: { isCentral: true } }),
     prisma.auditLog.create({ data: { actorId: actor.id, action: 'computer.mainChanged', targetType: 'Computer', targetId: c.id, details: { from: previous?.name ?? null, to: c.name } } })
   ])
+  await refreshSync()
   return { ok: true }
 }

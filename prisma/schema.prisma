@@ -49,6 +49,7 @@ model User {
   lastLoginAt        DateTime?
   createdAt          DateTime      @default(now())
   updatedAt          DateTime      @updatedAt
+  syncVersion        BigInt        @default(0) // set by a database trigger on every change (Phase 7 sync)
 
   sessions          Session[]
   permissions       UserPermission[]
@@ -95,6 +96,8 @@ model UserDevice {
   firstSeenAt DateTime  @default(now())
   lastSeenAt  DateTime  @default(now())
   revokedAt   DateTime?
+  updatedAt   DateTime  @default(now()) @updatedAt
+  syncVersion BigInt    @default(0)
 
   @@unique([userId, fingerprint])
 }
@@ -137,6 +140,7 @@ model Plan {
   isActive          Boolean       @default(true)
   createdAt         DateTime      @default(now())
   updatedAt         DateTime      @updatedAt
+  syncVersion       BigInt        @default(0)
 
   users    User[]
   payments Payment[]
@@ -177,6 +181,8 @@ model Payment {
   refundedAt   DateTime?
   notes        String?
   createdAt    DateTime      @default(now())
+  updatedAt    DateTime      @default(now()) @updatedAt
+  syncVersion  BigInt        @default(0)
 
   @@index([userId])
   @@index([status])
@@ -200,6 +206,13 @@ model Computer {
   certFingerprint String? // fingerprint of publicKey, shown on both screens
   publicKey       String? // Ed25519 public key (base64 DER): messages from this computer must be signed with it
   pairedAt        DateTime?
+  /// Sync (member side): highest change number pulled from the main computer / highest local change pushed to it.
+  syncPullCursor  BigInt         @default(0)
+  syncPushCursor  BigInt         @default(0)
+  /// Sync (main side): highest change number this member has received from here.
+  syncServedCursor BigInt        @default(0)
+  lastSyncAt      DateTime?
+  lastSyncError   String?
   hostname        String?
   os              String?
   cpu             String?
@@ -314,6 +327,7 @@ model Website {
   archivedAt             DateTime?
   createdAt              DateTime        @default(now())
   updatedAt              DateTime        @updatedAt
+  syncVersion            BigInt          @default(0)
   scans                  SecurityScan[]
 
   @@index([domain])
@@ -522,4 +536,51 @@ model BackupLocation {
   createdById String?
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
+}
+
+// ─────────────────────────────── Sync between computers (Phase 7) ─────────────
+
+/// A deleted synced record (written by a database trigger), so the deletion reaches the other computers.
+model SyncTombstone {
+  seq       BigInt   @id @default(dbgenerated("nextval('ddcc_sync_seq'::regclass)"))
+  table     String
+  recordId  String
+  deletedAt DateTime @default(now())
+}
+
+/// A record changed on two computers before they synced, or a change that could not be applied here.
+model SyncConflict {
+  id          String    @id @default(cuid())
+  table       String
+  recordId    String
+  peerId      String
+  peerName    String
+  /// "both-changed": the newer change won; "rejected": the change could not be applied here.
+  kind        String
+  message     String
+  kept        Json? // the version now in this database
+  other       Json? // the version that was not used
+  createdAt   DateTime  @default(now())
+  resolvedAt  DateTime?
+  resolution  String?
+
+  @@index([resolvedAt])
+}
+
+/// One sync exchange with another computer (history).
+model SyncRun {
+  id         String    @id @default(cuid())
+  peerId     String
+  peerName   String
+  /// "member": this computer synced with the main one; "main": another computer synced with this one.
+  side       String
+  startedAt  DateTime  @default(now())
+  finishedAt DateTime?
+  ok         Boolean   @default(false)
+  sent       Int       @default(0)
+  received   Int       @default(0)
+  conflicts  Int       @default(0)
+  error      String?
+
+  @@index([startedAt])
 }
