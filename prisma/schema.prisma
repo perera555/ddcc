@@ -588,3 +588,28 @@ model SyncRun {
 
   @@index([startedAt])
 }
+
+/// A code fix DDCC applied after an administrator approved it (Phase 4 step 5). The file's previous
+/// content is kept in the data folder (fix-backups) so the fix can be undone.
+model CodeFix {
+  id          String    @id @default(cuid())
+  projectId   String
+  appId       String
+  appName     String
+  check       String
+  /// Absolute path of the file that was written.
+  path        String
+  /// Path relative to the app folder, for display.
+  file        String
+  summary     String
+  created     Boolean   @default(false)
+  beforeSha   String
+  afterSha    String
+  backupPath  String?
+  appliedById String
+  appliedAt   DateTime  @default(now())
+  undoneAt    DateTime?
+  undoneById  String?
+
+  @@index([projectId, appliedAt])
+}

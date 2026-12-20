@@ -303,6 +303,73 @@ export type DataLoadResult =
   | { ok: true; statements: number; rows: number; skipped: number; migrations: number; ms: number }
   | { ok: false; error: string; line?: number }
 
+// ── Code problems with suggested fixes (Phase 4 step 5) ─────────────────────
+
+export type CodeSeverity = 'error' | 'warning' | 'info'
+
+export interface CodeDiffLine {
+  kind: ' ' | '-' | '+'
+  text: string
+  line: number
+}
+
+export interface CodeFixPreview {
+  /** Stable id of this fix for this file ("<check>:<app id>:<file>"). */
+  id: string
+  /** What the fix does, in plain words. */
+  summary: string
+  /** File the fix writes, relative to the app folder. */
+  file: string
+  creates: boolean
+  /** SHA-256 of the file now (empty when it does not exist) and after the fix: applying checks both. */
+  beforeSha: string
+  afterSha: string
+  hunks: Array<{ oldStart: number; newStart: number; lines: CodeDiffLine[] }>
+}
+
+export interface CodeProblem {
+  check: string
+  severity: CodeSeverity
+  appId: string
+  appName: string
+  title: string
+  /** Plain explanation and what to do. */
+  detail: string
+  /** File (relative to the app folder) and line, when known. */
+  file: string | null
+  line: number | null
+  fix: CodeFixPreview | null
+}
+
+export interface AppliedFix {
+  id: string
+  appName: string
+  file: string
+  summary: string
+  appliedAt: string
+  appliedBy: string
+  undoneAt: string | null
+  /** Undo is possible while the file is still exactly as the fix left it. */
+  canUndo: boolean
+}
+
+export interface CodeCheckView {
+  checkedAt: string
+  filesRead: number
+  problems: CodeProblem[]
+  applied: AppliedFix[]
+  /** Administrators apply and undo fixes. */
+  canFix: boolean
+}
+
+export interface ApplyFixInput {
+  projectId: string
+  fixId: string
+  beforeSha: string
+  afterSha: string
+  confirm: boolean
+}
+
 // ── Import from GitHub (and GitLab / Bitbucket) ─────────────────────────────
 
 export const GIT_HOSTS = ['github.com', 'gitlab.com', 'bitbucket.org'] as const

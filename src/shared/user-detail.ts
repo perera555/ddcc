@@ -46,6 +46,8 @@ export const ACTION_LABELS: Record<string, string> = {
   'project.appUpdated': 'Changed an app of a project',
   'project.rescanned': 'Read a project again',
   'project.dataLoaded': 'Loaded data into a project database',
+  'project.fixApplied': 'Applied a code fix (backup kept)',
+  'project.fixUndone': 'Undid a code fix',
   'project.dataLoadFailed': 'Loading data into a project database failed (nothing changed)',
   'project.commandsApproved': 'Approved an app\'s scripts',
   'project.commandsRevoked': 'Withdrew approval of an app\'s scripts',

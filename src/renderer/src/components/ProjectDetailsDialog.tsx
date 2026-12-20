@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
 import { formatBytes } from '../../../shared/overview'
-import { APP_ROLES, APP_ROLE_LABELS, type AppRoleKey, type DataPreview, type DataSourcesView, type ProjectAppDetail, type ProjectDetail } from '../../../shared/projects'
+import { APP_ROLES, APP_ROLE_LABELS, type AppRoleKey, type CodeCheckView, type CodeProblem, type DataPreview, type DataSourcesView, type ProjectAppDetail, type ProjectDetail } from '../../../shared/projects'
 import { callBackend } from '../lib/backend'
 
 const input = 'w-full rounded-md border border-slate-600 bg-slate-900 px-2 py-1.5 text-sm outline-none focus:border-sky-500'
@@ -148,10 +148,194 @@ export default function ProjectDetailsDialog(props: { id: string; onClose: () =>
               </div>
             </div>
             <DataSection projectId={props.id} />
+            <CodeSection projectId={props.id} />
           </div>
         )}
       </div>
     </div>
+  )
+}
+
+const SEVERITY: Record<string, string> = {
+  error: 'border-red-500/40 bg-red-500/10 text-red-300',
+  warning: 'border-amber-500/40 bg-amber-500/10 text-amber-300',
+  info: 'border-sky-500/40 bg-sky-500/10 text-sky-300'
+}
+
+/** Code problems with suggested fixes: preview the exact change, approve, apply (backup kept), undo. */
+function CodeSection({ projectId }: { projectId: string }) {
+  const [view, setView] = useState<CodeCheckView | null>(null)
+  const [busy, setBusy] = useState<string | null>(null)
+  const [open, setOpen] = useState<string | null>(null)
+  const [message, setMessage] = useState<{ ok: boolean; text: string } | null>(null)
+
+  async function check(): Promise<void> {
+    setBusy('check')
+    const r = await callBackend('projects:codeCheck', { projectId })
+    setBusy(null)
+    if (r.ok && r.data) setView(r.data)
+    else setMessage({ ok: false, text: r.ok ? 'Project not found.' : r.error })
+  }
+  async function act(key: string, run: () => Promise<{ ok: boolean; error?: string }>, done: string): Promise<void> {
+    setBusy(key)
+    setMessage(null)
+    const r = await run()
+    setBusy(null)
+    setMessage(r.ok ? { ok: true, text: done } : { ok: false, text: r.error ?? 'Failed.' })
+    setOpen(null)
+    await check()
+  }
+
+  return (
+    <section className="rounded-lg border border-slate-700 p-4" data-testid="code-section">
+      <div className="mb-2 flex items-center gap-3">
+        <h4 className="mr-auto text-sm font-semibold">Code problems</h4>
+        <button className="btn-secondary text-xs" onClick={() => void check()} disabled={busy !== null} data-testid="code-check">
+          {busy === 'check' ? 'Checking…' : view ? 'Check again' : 'Check code'}
+        </button>
+      </div>
+      <p className="mb-3 text-xs text-slate-400">
+        Reads the project's files (nothing is run or changed): unfinished merges, broken settings files, scripts pointing at missing files, secrets not
+        ignored by Git, database passwords in code, duplicate packages, port clashes. A fix shows the exact change first; an administrator approves it; the
+        old version is kept so it can be undone. Secrets and package vulnerabilities are checked on the Security tab.
+      </p>
+      {message && (
+        <p className={`mb-2 rounded-md border p-2 text-sm ${message.ok ? 'border-emerald-500/40 bg-emerald-500/10' : 'border-red-500/40 bg-red-500/10 text-red-300'}`} role="status" data-testid="code-message">
+          {message.text}
+        </p>
+      )}
+      {view && (
+        <>
+          <p className="mb-2 text-xs text-slate-500" data-testid="code-summary">
+            {view.problems.length} problem(s) in {view.filesRead} file(s) read · {new Date(view.checkedAt).toLocaleTimeString()}
+          </p>
+          {view.problems.length === 0 && <p className="text-sm text-emerald-300">No problems found.</p>}
+          <ul className="space-y-2">
+            {view.problems.map((x, i) => (
+              <ProblemItem key={`${x.check}-${x.appId}-${x.file}-${i}`} p={x} canFix={view.canFix} open={open === `${i}`} onToggle={() => setOpen(open === `${i}` ? null : `${i}`)} busy={busy} act={act} projectId={projectId} />
+            ))}
+          </ul>
+          {view.applied.length > 0 && (
+            <div className="mt-4" data-testid="code-applied">
+              <h5 className="mb-1 text-xs font-semibold text-slate-300">Fixes applied</h5>
+              <ul className="space-y-1 text-xs text-slate-400">
+                {view.applied.map((f) => (
+                  <li key={f.id} className="flex flex-wrap items-center gap-2" data-testid="code-applied-item">
+                    <span>
+                      {new Date(f.appliedAt).toLocaleString()} · {f.appliedBy} · {f.appName}: {f.summary}
+                    </span>
+                    {f.undoneAt ? (
+                      <span className="text-slate-500">undone {new Date(f.undoneAt).toLocaleString()}</span>
+                    ) : f.canUndo && view.canFix ? (
+                      <button
+                        className="btn-secondary px-2 py-0.5 text-[11px]"
+                        disabled={busy !== null}
+                        onClick={() =>
+                          void act(
+                            `undo-${f.id}`,
+                            async () => {
+                              const r = await callBackend('projects:undoFix', { id: f.id })
+                              return r.ok ? r.data : r
+                            },
+                            'Fix undone: the old version is back.'
+                          )
+                        }
+                        data-testid="code-undo"
+                      >
+                        Undo
+                      </button>
+                    ) : (
+                      <span className="text-slate-500">file changed since – undo by hand</span>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+        </>
+      )}
+    </section>
+  )
+}
+
+function ProblemItem(props: {
+  p: CodeProblem
+  canFix: boolean
+  open: boolean
+  onToggle: () => void
+  busy: string | null
+  projectId: string
+  act: (key: string, run: () => Promise<{ ok: boolean; error?: string }>, done: string) => Promise<void>
+}) {
+  const { p } = props
+  const [confirm, setConfirm] = useState(false)
+  return (
+    <li className="rounded-md border border-slate-700 bg-slate-900/40 p-3 text-xs" data-testid="code-problem">
+      <div className="flex flex-wrap items-center gap-2">
+        <span className={`rounded-full border px-2 py-0.5 text-[11px] ${SEVERITY[p.severity]}`}>{p.severity}</span>
+        <span className="font-medium text-slate-100">{p.title}</span>
+        <span className="text-slate-500">{p.appName}</span>
+        {p.file && (
+          <span className="font-mono text-slate-400">
+            {p.file}
+            {p.line ? `:${p.line}` : ''}
+          </span>
+        )}
+        {p.fix && (
+          <button className="btn-secondary ml-auto px-2 py-0.5 text-[11px]" onClick={props.onToggle} data-testid="code-fix-preview">
+            {props.open ? 'Hide change' : 'Preview fix'}
+          </button>
+        )}
+      </div>
+      <p className="mt-1 text-slate-300">{p.detail}</p>
+      {p.fix && props.open && (
+        <div className="mt-2 space-y-2" data-testid="code-fix">
+          <p className="text-slate-300">
+            {p.fix.creates ? 'Creates' : 'Changes'} <code>{p.fix.file}</code>: {p.fix.summary}
+          </p>
+          <pre className="max-h-72 overflow-auto rounded-md border border-slate-700 bg-slate-950 p-2 font-mono text-[11px] leading-5" data-testid="code-diff">
+            {p.fix.hunks.map((h, hi) => (
+              <div key={hi}>
+                <div className="text-slate-500">
+                  @@ line {h.oldStart} @@
+                </div>
+                {h.lines.map((l, li) => (
+                  <div key={li} className={l.kind === '+' ? 'bg-emerald-500/15 text-emerald-200' : l.kind === '-' ? 'bg-red-500/15 text-red-200' : 'text-slate-400'}>
+                    {l.kind} {l.text}
+                  </div>
+                ))}
+              </div>
+            ))}
+          </pre>
+          {props.canFix ? (
+            <div className="flex flex-wrap items-center gap-3">
+              <label className="flex items-center gap-2 text-slate-200">
+                <input type="checkbox" checked={confirm} onChange={(e) => setConfirm(e.target.checked)} data-testid="code-fix-confirm" />I approve this change
+              </label>
+              <button
+                className="btn-primary text-xs"
+                disabled={!confirm || props.busy !== null}
+                onClick={() =>
+                  void props.act(
+                    `fix-${p.fix!.id}`,
+                    async () => {
+                      const r = await callBackend('projects:applyFix', { projectId: props.projectId, fixId: p.fix!.id, beforeSha: p.fix!.beforeSha, afterSha: p.fix!.afterSha, confirm })
+                      return r.ok ? r.data : r
+                    },
+                    `Fixed: ${p.fix!.summary}. The old version is kept; you can undo it below.`
+                  )
+                }
+                data-testid="code-fix-apply"
+              >
+                Apply fix
+              </button>
+            </div>
+          ) : (
+            <p className="text-slate-400">Ask an administrator to approve and apply this fix.</p>
+          )}
+        </div>
+      )}
+    </li>
   )
 }
 

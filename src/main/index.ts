@@ -32,6 +32,7 @@ import { addWebsite, checkAllWebsites, checkWebsite, listWebsites, openWebsite, 
 import { addProject, addProjectFromParts, listCloneJobs, listProjects, pickFolder, scanProject, startClone } from './projects/projects'
 import { approveCommands, projectDetail, rescanProject, updateApp, updateProject } from './projects/project-details'
 import { dataLoad, dataPreview, dataSources } from './projects/project-data'
+import { applyFix, codeCheck, undoFix } from './projects/code-fixes'
 import { detectRuntimes, getFixPlan, listInstallJobs, openDownloadPage, startInstall } from './system/runtimes'
 import { inspectDatabases } from './database/inspector'
 import {
@@ -2349,6 +2350,155 @@ async function smokeTestSslDns(win: BrowserWindow): Promise<string[]> {
   return failures
 }
 
+/** Phase 4 step 5: code problems with suggested fixes – preview, approve, apply with backup, undo. */
+async function smokeTestCodeFixes(win: BrowserWindow): Promise<string[]> {
+  const failures: string[] = []
+  const call = (channel: string, req?: unknown): Promise<any> =>
+    win.webContents.executeJavaScript(`window.ddcc.invoke(${JSON.stringify(channel)}, ${JSON.stringify(req ?? null)})`)
+  const expect = (cond: boolean, msg: string): void => {
+    if (!cond) failures.push(msg)
+  }
+  const fs = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { createHash } = await import('node:crypto')
+  const prisma = (await import('./database/client')).getPrisma()
+  const { paths } = await import('./core/paths')
+  const base = join(tmpdir(), `ddcc-fix-${process.pid}`)
+  const root = join(base, 'fixme')
+  const f = (rel: string): string => join(root, ...rel.split('/'))
+  const put = (rel: string, content: string): void => {
+    fs.mkdirSync(join(f(rel), '..'), { recursive: true })
+    fs.writeFileSync(f(rel), content)
+  }
+  const get = (rel: string): string => fs.readFileSync(f(rel), 'utf8')
+  const apiPkg = JSON.stringify({ name: 'fix-api', scripts: { start: 'node server.js', dev: 'nodemon --watch src index.js' }, dependencies: { express: '5.0.0', dotenv: '16.0.0', pg: '8.0.0' }, devDependencies: { dotenv: '16.4.0', nodemon: '3.0.0' } }, null, 2) + '\n'
+  put('api/package.json', apiPkg)
+  put('api/index.js', 'console.log(1)\n')
+  put('api/.env', 'PORT=4000\n')
+  put('api/node_modules/express/package.json', '{"name":"express"}')
+  const schema = 'generator client {\n  provider = "prisma-client-js"\n}\n\ndatasource db {\n  provider = "postgresql"\n  url      = "postgresql://shop:Sup3r-S3cret-pw@localhost:5432/shop"\n}\n'
+  put('api/prisma/schema.prisma', schema)
+  put('web/package.json', JSON.stringify({ name: 'fix-web', scripts: { dev: 'vite --port 5190', build: 'vite build' }, dependencies: { react: '19.0.0' }, devDependencies: { vite: '6.0.0' } }, null, 2) + '\n')
+  put('web/src/App.tsx', 'export function App() {\n<<<<<<< HEAD\n  return <h1>Hello</h1>\n=======\n  return <h1>Hi</h1>\n>>>>>>> feature\n}\n')
+  put('web/app.json', '{ "name": "web", }\n')
+  put('.gitignore', 'dist/\n')
+  fs.mkdirSync(f('.git'), { recursive: true })
+  const snapshot = (): string => {
+    const h = createHash('sha256')
+    const walk = (d: string): void => {
+      for (const e of fs.readdirSync(d, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+        const full = join(d, e.name)
+        if (e.isDirectory()) walk(full)
+        else h.update(full).update(fs.readFileSync(full))
+      }
+    }
+    walk(root)
+    return h.digest('hex')
+  }
+
+  await call('auth:logout')
+  await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+  const added = (await call('projects:add', { path: root, name: 'Fix Me' })).data
+  const projectId = added?.id as string
+  const apps = await prisma.appUnit.findMany({ where: { projectId } })
+  const api = apps.find((a) => a.name === 'fix-api')
+  const web = apps.find((a) => a.name === 'fix-web')
+  expect(added?.ok && !!api && !!web, `project not added: ${JSON.stringify(added)} ${apps.map((a) => a.name)}`)
+  await prisma.appUnit.update({ where: { id: api!.id }, data: { port: 5190 } })
+
+  const before = snapshot()
+  const check = async (): Promise<any> => (await call('projects:codeCheck', { projectId })).data
+  let v = await check()
+  const find = (c: string, app?: string): any => v?.problems?.find((x: any) => x.check === c && (!app || x.appName === app))
+  expect(snapshot() === before, 'checking changed files')
+  const checks = (v?.problems ?? []).map((x: any) => x.check).sort().join()
+  expect(checks === 'dependency-twice,gitignore,json-syntax,merge-conflict,missing-script-file,no-lockfile,no-lockfile,port-clash,prisma-url-in-code', `problems wrong: ${checks}`)
+  expect(find('merge-conflict')?.file === 'src/App.tsx' && find('merge-conflict').line === 2 && find('merge-conflict').severity === 'error' && !find('merge-conflict').fix, `merge conflict wrong: ${JSON.stringify(find('merge-conflict'))}`)
+  expect(find('json-syntax')?.file === 'app.json' && find('json-syntax').line === 1, `json problem wrong: ${JSON.stringify(find('json-syntax'))}`)
+  expect(/server\.js/.test(find('missing-script-file')?.detail ?? '') && !v.problems.some((x: any) => x.check === 'missing-script-file' && /index\.js/.test(x.detail)), 'missing script file wrong')
+  const pz = find('prisma-url-in-code')
+  expect(pz?.severity === 'error' && pz.line === 7 && pz.fix?.hunks?.[0]?.lines.some((l: any) => l.kind === '+' && /env\("DATABASE_URL"\)/.test(l.text)) && pz.fix.hunks[0].lines.some((l: any) => l.kind === '-' && /Sup3r/.test(l.text)), `prisma problem wrong: ${JSON.stringify(pz)}`)
+  const gi = find('gitignore')
+  expect(gi?.severity === 'warning' && gi.fix?.file === '../.gitignore' && /\.env/.test(gi.detail) && /node_modules/.test(gi.detail) && !gi.fix.creates, `gitignore problem wrong: ${JSON.stringify(gi)}`)
+  expect(find('port-clash')?.appName === 'fix-web' || find('port-clash')?.appName === 'fix-api', 'port clash not found')
+
+  // Who may do what.
+  await call('auth:logout')
+  await call('auth:login', { mode: 'user', login: 'expiring', password: 'Us3r-Passw0rd!' })
+  expect((await call('projects:codeCheck', { projectId })).data === null && !(await call('projects:applyFix', { projectId, fixId: pz?.fix?.id, beforeSha: pz?.fix?.beforeSha, afterSha: pz?.fix?.afterSha, confirm: true })).ok && !(await call('projects:undoFix', { id: 'x' })).ok,
+    "a user reached another person's code fixes")
+  await call('auth:logout')
+  await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+
+  const apply = async (fix: any, change: Record<string, unknown> = {}): Promise<any> => (await call('projects:applyFix', { projectId, fixId: fix?.id, beforeSha: fix?.beforeSha, afterSha: fix?.afterSha, confirm: true, ...change })).data
+  expect((await apply(pz?.fix, { confirm: false }))?.ok === false && (await apply(pz?.fix, { afterSha: 'f'.repeat(64) }))?.ok === false && get('api/prisma/schema.prisma') === schema, 'fix applied without approval or with another change')
+  const a1 = await apply(pz?.fix)
+  const row = await prisma.codeFix.findFirst({ where: { projectId, check: 'prisma-url-in-code' } })
+  expect(a1?.ok && /url      = env\("DATABASE_URL"\)/.test(get('api/prisma/schema.prisma')) && !get('api/prisma/schema.prisma').includes('Sup3r') && !!row?.backupPath && fs.readFileSync(row.backupPath, 'utf8') === schema &&
+    (await prisma.auditLog.count({ where: { action: 'project.fixApplied', targetId: projectId } })) === 1, `prisma fix not applied right: ${JSON.stringify(a1)}`)
+  expect(!fs.readdirSync(f('api/prisma')).some((n) => n.endsWith('.tmp')), 'temporary file left behind')
+  expect((await apply(pz?.fix))?.ok === false, 'the same fix applied twice')
+
+  // The file changed after the preview: refused, then applied after checking again.
+  v = await check()
+  const dep = find('dependency-twice')
+  put('api/package.json', apiPkg.replace('"dev":', '"lint": "eslint .",\n    "dev":'))
+  expect(/changed since the preview/.test((await apply(dep?.fix))?.error ?? ''), 'fix applied to a file changed after the preview')
+  v = await check()
+  const a2 = await apply(find('dependency-twice')?.fix)
+  const pkg = JSON.parse(get('api/package.json'))
+  expect(a2?.ok && pkg.dependencies.dotenv === '16.0.0' && !('dotenv' in pkg.devDependencies) && pkg.devDependencies.nodemon === '3.0.0' && pkg.scripts.lint === 'eslint .' && get('api/package.json').endsWith('}\n') && get('api/package.json').includes('\n  "name"'),
+    `dependency fix wrong: ${get('api/package.json')}`)
+  const a3 = await apply(find('gitignore')?.fix)
+  expect(a3?.ok && /^dist\/\n\n# Added by DDCC.*\n\.env\n\.env\.\*\n!\.env\.example\nnode_modules\/\n$/.test(get('.gitignore')), `gitignore fix wrong: ${JSON.stringify(get('.gitignore'))}`)
+  v = await check()
+  expect(!find('gitignore') && !find('prisma-url-in-code') && !find('dependency-twice') && v.applied.length === 3 && v.applied.every((x: any) => x.canUndo), `problems not gone after fixes: ${JSON.stringify(v?.problems?.map((x: any) => x.check))}`)
+
+  // Undo: restores the old version; refused once the file was edited after the fix.
+  const prismaFix = v.applied.find((x: any) => /DATABASE_URL/.test(x.summary))
+  expect((await call('projects:undoFix', { id: prismaFix?.id })).data?.ok && get('api/prisma/schema.prisma') === schema && (await prisma.auditLog.count({ where: { action: 'project.fixUndone', targetId: projectId } })) === 1, 'undo did not restore the file')
+  expect((await call('projects:undoFix', { id: prismaFix?.id })).data?.ok === false, 'undone twice')
+  fs.appendFileSync(f('.gitignore'), 'coverage/\n')
+  const giFix = (await check()).applied.find((x: any) => /gitignore/.test(x.summary))
+  const u2 = (await call('projects:undoFix', { id: giFix?.id })).data
+  expect(giFix?.canUndo === false && u2?.ok === false && /changed after the fix/.test(u2.error) && get('.gitignore').includes('coverage/'), `undo over later edits allowed: ${JSON.stringify(u2)}`)
+
+  // A fix that creates a file: undo moves it out of the project (kept in backups), never deletes it.
+  fs.rmSync(f('.gitignore'))
+  v = await check()
+  const created = find('gitignore')
+  expect(created?.fix?.creates && created.fix.hunks[0]?.lines.every((l: any) => l.kind === '+'), `create fix wrong: ${JSON.stringify(created?.fix)}`)
+  expect((await apply(created?.fix))?.ok && fs.existsSync(f('.gitignore')), 'create fix not applied')
+  const createdRow = (await check()).applied[0]
+  expect((await call('projects:undoFix', { id: createdRow?.id })).data?.ok && !fs.existsSync(f('.gitignore')) && fs.existsSync(join(paths.root, 'fix-backups', `undo-${createdRow?.id}`, '.gitignore')), 'undo of a created file wrong')
+
+  // UI: Code problems in the Details window, with the change shown before applying.
+  await win.webContents.reload()
+  let ui: any = null
+  for (let i = 0; i < 120 && !ui?.diff; i++) {
+    await new Promise((r) => setTimeout(r, 250))
+    ui = await win.webContents.executeJavaScript(`(() => {
+      const tab = [...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'Projects');
+      if (tab && !document.querySelector('[data-testid=projects-panel]')) tab.click();
+      const card = document.querySelector('[data-testid=project-row-fix-me]');
+      if (card && !document.querySelector('[data-testid=project-details]')) card.querySelector('[data-testid=project-open]')?.click();
+      const sec = document.querySelector('[data-testid=code-section]');
+      if (!sec) return null;
+      if (!sec.querySelector('[data-testid=code-summary]')) { const b = sec.querySelector('[data-testid=code-check]'); if (b && !b.disabled) b.click(); return { step: 'check' }; }
+      const diff = sec.querySelector('[data-testid=code-diff]');
+      if (!diff) { [...sec.querySelectorAll('[data-testid=code-problem]')].find(p => /schema.prisma/.test(p.textContent))?.querySelector('[data-testid=code-fix-preview]')?.click(); return { step: 'open' }; }
+      return { diff: diff.textContent, problems: sec.querySelectorAll('[data-testid=code-problem]').length, applied: sec.querySelectorAll('[data-testid=code-applied-item]').length, apply: !!sec.querySelector('[data-testid=code-fix-apply]') };
+    })()`)
+  }
+  expect(/\+ {3}url {6}= env\("DATABASE_URL"\)/.test(ui?.diff ?? '') && ui.problems >= 6 && ui.applied === 4 && ui.apply, `code UI wrong: ${JSON.stringify(ui).slice(0, 400)}`)
+  await win.webContents.executeJavaScript(`document.querySelector('[data-testid=code-diff]')?.scrollIntoView({ block: 'center' })`)
+  await screenshot(win, 'project-code')
+  await call('auth:logout')
+  fs.rmSync(base, { recursive: true, force: true })
+  console.log(`SMOKE_CODE ${failures.length ? 'issues' : 'ok'}`)
+  return failures
+}
+
 /** Phase 4 step 4: loading project data (SQL files, Prisma migrations) with preview and approval. */
 async function smokeTestProjectData(win: BrowserWindow): Promise<string[]> {
   const failures: string[] = []
@@ -4449,7 +4599,7 @@ async function smokeTestProjectDatabases(win: BrowserWindow): Promise<string[]> 
 async function smokeTestDatabase(win: BrowserWindow): Promise<string[]> {
   const failures: string[] = []
   let db = getDbStatus()
-  const deadline = Date.now() + 150000 // first run creates the database: slow on a 2-core PC
+  const deadline = Date.now() + 300000 // first run creates the database: slow on a 2-core PC with the project on a USB drive
   while (!['running', 'error'].includes(db.state) && Date.now() < deadline) {
     await new Promise((r) => setTimeout(r, 500))
     db = getDbStatus()
@@ -4522,6 +4672,7 @@ async function smokeTestDatabase(win: BrowserWindow): Promise<string[]> {
   if (restarted.state === 'running') failures.push(...(await smokeTestSync(win)).map((f) => `sync: ${f}`))
   if (restarted.state === 'running') failures.push(...(await smokeTestProjectDetails(win)).map((f) => `details: ${f}`))
   if (restarted.state === 'running') failures.push(...(await smokeTestProjectData(win)).map((f) => `data: ${f}`))
+  if (restarted.state === 'running') failures.push(...(await smokeTestCodeFixes(win)).map((f) => `code: ${f}`))
 
   const stoppedAgain = await stopDatabase()
   if (stoppedAgain.state !== 'stopped') failures.push('database did not stop after restart')
@@ -4643,6 +4794,9 @@ function registerHandlers(): void {
   handle('projects:dataSources', (req, { actor }) => dataSources(actor!, req))
   handle('projects:dataPreview', (req, { actor }) => dataPreview(actor!, req))
   handle('projects:dataLoad', (req, { actor }) => dataLoad(actor!, req))
+  handle('projects:codeCheck', (req, { actor }) => codeCheck(actor!, req))
+  handle('projects:applyFix', (req, { actor }) => applyFix(actor!, req))
+  handle('projects:undoFix', (req, { actor }) => undoFix(actor!, req))
   handle('security:report', (_req, { actor }) => securityReport(actor!))
   handle('security:audit', (req) => auditLog(req))
   handle('security:endSession', (req, { actor }) => endSession(actor!, req))
