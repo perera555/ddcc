@@ -48,6 +48,11 @@ export function installCommandLine(id: AllowedInstall): string {
 
 export type AllowedCommand = keyof typeof ALLOWED
 
+/** For the security centre: how many fixed commands exist. */
+export function allowlistSummary(): { checks: number; installs: number } {
+  return { checks: Object.keys(ALLOWED).length, installs: Object.keys(INSTALLS).length }
+}
+
 export interface ExecResult {
   /** null when the program was not found. */
   path: string | null

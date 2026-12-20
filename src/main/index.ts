@@ -19,6 +19,7 @@ import { listPayments, openEvidence, recordPayment, refundPayment, reviewPayment
 import { getEntitlements, getFreePolicy, myProjects, saveFreePolicy, setPermissions } from './users/entitlements'
 import { getUserDetail } from './users/user-detail'
 import { adminOverview, markNotificationsRead, userOverview } from './users/overview'
+import { auditLog, endSession, recordWindowPreferences, securityReport, unlockSignIn } from './security/security'
 import { addProject, listCloneJobs, listProjects, pickFolder, scanProject, startClone } from './projects/projects'
 import { detectRuntimes, getFixPlan, listInstallJobs, openDownloadPage, startInstall } from './system/runtimes'
 import { inspectDatabases } from './database/inspector'
@@ -45,6 +46,14 @@ function isTrustedSender(event: IpcMainInvokeEvent): boolean {
 }
 
 function createWindow(): void {
+  const webPreferences = {
+    preload: join(__dirname, '../preload/index.js'),
+    contextIsolation: true,
+    nodeIntegration: false,
+    sandbox: true,
+    webSecurity: true
+  }
+  recordWindowPreferences(webPreferences)
   mainWindow = new BrowserWindow({
     width: 1280,
     height: 800,
@@ -54,13 +63,7 @@ function createWindow(): void {
     title: 'DDCC',
     backgroundColor: '#0f172a',
     autoHideMenuBar: true,
-    webPreferences: {
-      preload: join(__dirname, '../preload/index.js'),
-      contextIsolation: true,
-      nodeIntegration: false,
-      sandbox: true,
-      webSecurity: true
-    }
+    webPreferences
   })
 
   mainWindow.once('ready-to-show', () => mainWindow?.show())
@@ -910,11 +913,13 @@ async function smokeTestOverview(win: BrowserWindow): Promise<string[]> {
   // Problems to fix.
   await call('auth:register', { fullName: 'Waiting One', email: 'wait1@example.com', username: 'waiting1', password: 'Wa1ting-Pass!' })
   const yesterday = new Date(Date.now() - 86_400_000)
+  // Real password hashes, so the security centre's password-storage check sees only proper hashes.
+  const sampleHash = await (await import('./auth/password')).hashPassword('Sampl3-Passw0rd!')
   const lapsed = await prisma.user.create({
-    data: { fullName: 'Lapsed User', email: 'lapsed@example.com', username: 'lapsed', passwordHash: 'x', status: 'ACTIVE', accessExpiresAt: yesterday }
+    data: { fullName: 'Lapsed User', email: 'lapsed@example.com', username: 'lapsed', passwordHash: sampleHash, status: 'ACTIVE', accessExpiresAt: yesterday }
   })
   const noPlan = await prisma.user.create({
-    data: { fullName: 'No Plan', email: 'noplan@example.com', username: 'noplan', passwordHash: 'x', status: 'ACTIVE', accessType: 'PAID' }
+    data: { fullName: 'No Plan', email: 'noplan@example.com', username: 'noplan', passwordHash: sampleHash, status: 'ACTIVE', accessType: 'PAID' }
   })
   const waitingId = (await prisma.user.findUniqueOrThrow({ where: { username: 'waiting1' } })).id
 
@@ -1517,6 +1522,105 @@ async function smokeTestProjects(win: BrowserWindow): Promise<string[]> {
   return failures
 }
 
+/** Phase 12 step 1: security centre (checks, sessions, sign-in locks, audit log). */
+async function smokeTestSecurity(win: BrowserWindow): Promise<string[]> {
+  const failures: string[] = []
+  const call = (channel: string, req?: unknown): Promise<any> =>
+    win.webContents.executeJavaScript(`window.ddcc.invoke(${JSON.stringify(channel)}, ${JSON.stringify(req ?? null)})`)
+  const expect = (cond: boolean, msg: string): void => {
+    if (!cond) failures.push(msg)
+  }
+  const prisma = (await import('./database/client')).getPrisma()
+  const { createHash, randomBytes } = await import('node:crypto')
+  const idOf = async (username: string): Promise<string> => (await prisma.user.findUniqueOrThrow({ where: { username } })).id
+  const fakeSession = async (username: string): Promise<string> =>
+    (await prisma.session.create({ data: { userId: await idOf(username), tokenHash: createHash('sha256').update(randomBytes(32)).digest('hex'), expiresAt: new Date(Date.now() + 3600000) } })).id
+
+  expect(!(await call('security:report')).ok && !(await call('security:audit', {})).ok, 'security centre open while signed out')
+  await call('auth:login', { mode: 'user', login: 'expiring', password: 'Us3r-Passw0rd!' })
+  expect(!(await call('security:report')).ok && !(await call('security:audit', {})).ok && !(await call('security:unlock', { login: 'x' })).ok, 'normal user opened the security centre')
+  await call('auth:logout')
+
+  // Five wrong passwords lock a sign-in name.
+  for (let i = 0; i < 5; i++) await call('auth:login', { mode: 'admin', login: 'lockme', password: 'wrong-password' })
+  const helperSession = await fakeSession('helper1')
+  const otherOwnerSession = await fakeSession('owner')
+
+  await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+  const rep = (await call('security:report')).data
+  const check = (k: string): any => rep?.checks.find((c: any) => c.key === k)
+  for (const k of ['passwords', 'database', 'secrets', 'window', 'commands', 'project-scripts', 'env-files', 'roles', 'sessions']) {
+    expect(check(k)?.status === 'ok', `security check ${k} not OK: ${JSON.stringify(check(k))}`)
+  }
+  for (const k of ['secret-scan', 'dependencies', 'backups']) expect(check(k)?.status === 'info', `${k} should be marked as coming later`)
+  expect(check('sign-in')?.status === 'warning' && /lockme/.test(check('sign-in').detail) && rep.failedLast24h >= 5, `sign-in lock not reported: ${JSON.stringify(check('sign-in'))}`)
+  expect(rep?.locked.some((l: any) => l.login === 'lockme' && l.minutesLeft > 0), 'locked sign-in name not listed')
+  const mine = rep?.sessions.find((s: any) => s.current)
+  expect(mine?.username === 'owner' && mine.canEnd === false, 'own current session can be ended from the list')
+  expect(rep?.sessions.find((s: any) => s.id === helperSession)?.canEnd === true && rep.sessions.find((s: any) => s.id === otherOwnerSession)?.canEnd === true,
+    'Owner cannot end other sessions')
+  expect(!JSON.stringify(rep).includes('tokenHash') && !JSON.stringify(rep).includes('$argon2'), 'session codes or password hashes sent to the screen')
+
+  expect((await call('security:endSession', { sessionId: mine?.id })).data?.ok === false, 'own session ended from the list')
+  expect((await call('security:endSession', { sessionId: helperSession })).data?.ok === true, 'could not end a session')
+  expect(!!(await prisma.session.findUniqueOrThrow({ where: { id: helperSession } })).revokedAt, 'ended session still active')
+  expect((await call('security:endSession', { sessionId: helperSession })).data?.ok === false, 'ended session ended twice')
+  expect((await call('security:unlock', { login: 'LockMe' })).data?.ok === true, 'could not unlock a sign-in name')
+  expect((await call('security:unlock', { login: 'lockme' })).data?.ok === false, 'unlocked a name that was not locked')
+  expect(!(await call('security:report')).data?.locked.some((l: any) => l.login === 'lockme'), 'still locked after unlocking')
+  for (const a of ['security.sessionEnded', 'security.signInUnlocked']) expect((await prisma.auditLog.count({ where: { action: a } })) === 1, `${a} not audit-logged`)
+
+  // Audit log: search by plain name and person, date filter, paging, secrets hidden.
+  await prisma.auditLog.create({ data: { action: 'test.redaction', details: { password: 'hunter2', nested: { apiToken: 'tok-123', note: 'visible' } } } })
+  const signedIn = (await call('security:audit', { search: 'Signed in' })).data
+  expect(signedIn?.rows.length > 0 && signedIn.rows.every((r: any) => r.action === 'auth.login'), 'search by plain name wrong')
+  const byPerson = (await call('security:audit', { search: 'Helper' })).data
+  expect(byPerson?.rows.length > 0 && byPerson.rows.every((r: any) => /Helper/i.test(r.actorName ?? '') || /helper/i.test(r.targetId ?? '') || /helper/i.test(r.action)), 'search by person wrong')
+  const red = (await call('security:audit', { search: 'test.redaction' })).data?.rows[0]
+  expect(red?.details?.password === '[hidden]' && red.details.nested.apiToken === '[hidden]' && red.details.nested.note === 'visible' && !JSON.stringify(red).includes('hunter2'),
+    `secret-looking details not hidden: ${JSON.stringify(red)}`)
+  const tomorrow = new Date(Date.now() + 86400000).toISOString().slice(0, 10)
+  expect((await call('security:audit', { from: tomorrow })).data?.rows.length === 0, 'date filter wrong')
+  const total = await prisma.auditLog.count()
+  const p1 = (await call('security:audit', {})).data
+  expect(p1?.rows.length === Math.min(100, total) && (total > 100) === !!p1.nextCursor, `first page wrong (total ${total})`)
+  if (p1?.nextCursor) {
+    const p2 = (await call('security:audit', { before: p1.nextCursor })).data
+    const ids = new Set(p1.rows.map((r: any) => r.id))
+    expect(p2?.rows.length === Math.min(100, total - 100) && p2.rows.every((r: any) => !ids.has(r.id) && r.at <= p1.rows.at(-1).at), 'second page wrong')
+  }
+  await call('auth:logout')
+
+  // A non-Owner administrator cannot end the Owner's session.
+  const helperLogin = await call('auth:login', { mode: 'admin', login: 'helper1', password: 'N3w-Adm1n-Pass!' })
+  expect(helperLogin.data?.ok === true, `helper1 could not sign in: ${JSON.stringify(helperLogin)}`)
+  const helperView = (await call('security:report')).data
+  expect(helperView?.sessions.find((s: any) => s.id === otherOwnerSession)?.canEnd === false, "administrator offered to end the Owner's session")
+  expect((await call('security:endSession', { sessionId: otherOwnerSession })).data?.ok === false, "administrator ended the Owner's session")
+  await call('auth:logout')
+
+  // UI: the Security tab shows the checks and the audit log.
+  await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+  await win.webContents.reload()
+  let shown: any = null
+  for (let i = 0; i < 120 && !(shown?.checks && shown.audit); i++) {
+    await new Promise((r) => setTimeout(r, 250))
+    shown = await win.webContents.executeJavaScript(`(() => {
+      const tab = [...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'Security');
+      if (tab && !document.querySelector('[data-testid=security-panel]')) tab.click();
+      return { checks: (document.querySelector('[data-testid="sec-check-passwords"]')?.textContent ?? '').includes('Argon2id'),
+        audit: document.querySelectorAll('[data-testid=audit-row]').length > 0 };
+    })()`)
+  }
+  expect(shown?.checks === true && shown.audit === true, `Security tab incomplete: ${JSON.stringify(shown)}`)
+  await screenshot(win, 'security-centre')
+  await call('auth:logout')
+  await prisma.session.updateMany({ where: { id: otherOwnerSession }, data: { revokedAt: new Date() } })
+
+  console.log(`SMOKE_SECURITY ${failures.length ? 'issues' : 'ok'}`)
+  return failures
+}
+
 /** Phase 3 step 3: per-project databases with their own login, isolated from DDCC's data. */
 async function smokeTestProjectDatabases(win: BrowserWindow): Promise<string[]> {
   const failures: string[] = []
@@ -1740,6 +1844,7 @@ async function smokeTestDatabase(win: BrowserWindow): Promise<string[]> {
   if (restarted.state === 'running') failures.push(...(await smokeTestDatabaseCentre(win)))
   if (restarted.state === 'running') failures.push(...(await smokeTestProjectDatabases(win)))
   if (restarted.state === 'running') failures.push(...(await smokeTestProjects(win)))
+  if (restarted.state === 'running') failures.push(...(await smokeTestSecurity(win)))
 
   const stoppedAgain = await stopDatabase()
   if (stoppedAgain.state !== 'stopped') failures.push('database did not stop after restart')
@@ -1852,6 +1957,10 @@ function registerHandlers(): void {
   handle('projects:list', (_req, { actor }) => listProjects(actor!))
   handle('projects:clone', (req, { actor }) => startClone(actor!, req))
   handle('projects:cloneJobs', (_req, { actor }) => listCloneJobs(actor!))
+  handle('security:report', (_req, { actor }) => securityReport(actor!))
+  handle('security:audit', (req) => auditLog(req))
+  handle('security:endSession', (req, { actor }) => endSession(actor!, req))
+  handle('security:unlock', (req, { actor }) => unlockSignIn(actor!, req))
   handle('runtimes:fixPlan', (req, { actor }) => getFixPlan(actor!, req))
   handle('runtimes:install', (req, { actor }) => startInstall(actor!, req))
   handle('runtimes:jobs', () => listInstallJobs())

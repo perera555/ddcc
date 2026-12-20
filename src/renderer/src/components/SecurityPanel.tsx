@@ -1,0 +1,211 @@
+import { useCallback, useEffect, useState } from 'react'
+import type { AuditRow, CheckStatus, SecurityReport } from '../../../shared/security'
+import { callBackend } from '../lib/backend'
+
+const STATUS: Record<CheckStatus, { icon: string; word: string; cls: string }> = {
+  ok: { icon: '✓', word: 'OK', cls: 'text-emerald-300' },
+  warning: { icon: '!', word: 'Check', cls: 'text-amber-300' },
+  problem: { icon: '✕', word: 'Problem', cls: 'text-red-300' },
+  info: { icon: 'i', word: 'Later', cls: 'text-slate-400' }
+}
+
+/** Security centre: checks, active sessions, sign-in locks and the audit log. */
+export default function SecurityPanel() {
+  const [report, setReport] = useState<SecurityReport | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  const [message, setMessage] = useState<string | null>(null)
+
+  const load = useCallback(async () => {
+    const r = await callBackend('security:report')
+    if (r.ok) {
+      setReport(r.data)
+      setError(null)
+    } else setError(r.error)
+  }, [])
+
+  useEffect(() => {
+    void load()
+  }, [load])
+
+  const act = async (p: Promise<{ ok: true; data: { ok: boolean; error?: string } } | { ok: false; error: string }>, done: string): Promise<void> => {
+    const r = await p
+    setMessage(!r.ok ? r.error : r.data.ok ? done : (r.data.error ?? 'Not done.'))
+    void load()
+  }
+
+  const counts = report?.checks.reduce<Record<string, number>>((m, c) => ({ ...m, [c.status]: (m[c.status] ?? 0) + 1 }), {}) ?? {}
+  return (
+    <section className="w-full max-w-6xl space-y-5" data-testid="security-panel">
+      <div className="flex items-center gap-3">
+        <h2 className="mr-auto text-xl font-semibold">Security centre</h2>
+        <button className="btn-secondary text-xs" onClick={() => void load()}>
+          Check again
+        </button>
+      </div>
+      {error && <p className="text-sm text-red-400">{error}</p>}
+      {message && (
+        <p className="text-sm text-slate-300" role="status" data-testid="security-message">
+          {message}
+        </p>
+      )}
+
+      {report && (
+        <>
+          <p className="text-sm text-slate-400">
+            Checked {new Date(report.checkedAt).toLocaleTimeString()}: {counts['ok'] ?? 0} OK, {counts['warning'] ?? 0} to check, {counts['problem'] ?? 0}{' '}
+            problem(s), {counts['info'] ?? 0} coming later.
+          </p>
+          <div className="grid gap-3 md:grid-cols-2" data-testid="security-checks">
+            {report.checks.map((c) => (
+              <div key={c.key} className="rounded-lg border border-slate-700 bg-slate-800/60 p-3" data-testid={`sec-check-${c.key}`}>
+                <div className="flex items-baseline gap-2 text-sm">
+                  <span className={`w-16 shrink-0 font-medium ${STATUS[c.status].cls}`}>
+                    {STATUS[c.status].icon} {STATUS[c.status].word}
+                  </span>
+                  <span className="font-medium">{c.label}</span>
+                </div>
+                <p className="mt-1 pl-18 text-xs text-slate-400">{c.detail}</p>
+              </div>
+            ))}
+          </div>
+
+          <div>
+            <h3 className="mb-2 font-semibold">Active sessions ({report.sessions.length})</h3>
+            <div className="overflow-x-auto rounded-lg border border-slate-700">
+              <table className="w-full text-left text-sm" data-testid="security-sessions">
+                <thead className="bg-slate-800 text-xs text-slate-400 uppercase">
+                  <tr>
+                    <th className="px-3 py-2">Person</th>
+                    <th className="px-3 py-2">Role</th>
+                    <th className="px-3 py-2">Signed in</th>
+                    <th className="px-3 py-2">Ends</th>
+                    <th className="px-3 py-2"></th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {report.sessions.map((s) => (
+                    <tr key={s.id} className="border-t border-slate-700" data-testid={`session-${s.username}`}>
+                      <td className="px-3 py-2">
+                        {s.userName} <span className="text-xs text-slate-400">({s.username})</span>
+                        {s.current && <span className="ml-2 text-xs text-sky-300">this window</span>}
+                      </td>
+                      <td className="px-3 py-2 text-slate-300">{s.role === 'OWNER' ? 'Owner' : s.role === 'ADMIN' ? 'Administrator' : 'User'}</td>
+                      <td className="px-3 py-2 text-slate-300">{new Date(s.createdAt).toLocaleString()}</td>
+                      <td className="px-3 py-2 text-slate-300">{new Date(s.expiresAt).toLocaleString()}</td>
+                      <td className="px-3 py-2 text-right">
+                        {s.canEnd && (
+                          <button className="btn-secondary text-xs" onClick={() => void act(callBackend('security:endSession', { sessionId: s.id }), `${s.userName} was signed out.`)}>
+                            End session
+                          </button>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          {report.locked.length > 0 && (
+            <div data-testid="security-locked">
+              <h3 className="mb-2 font-semibold">Locked sign-in names</h3>
+              {report.locked.map((l) => (
+                <div key={l.login} className="mb-1 flex items-center gap-3 text-sm">
+                  <span className="text-amber-300">! {l.login}</span>
+                  <span className="text-xs text-slate-400">{l.minutesLeft} min left</span>
+                  <button className="btn-secondary text-xs" onClick={() => void act(callBackend('security:unlock', { login: l.login }), `${l.login} can sign in again.`)}>
+                    Unlock now
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+
+          <AuditLog />
+        </>
+      )}
+    </section>
+  )
+}
+
+function AuditLog() {
+  const [rows, setRows] = useState<AuditRow[]>([])
+  const [next, setNext] = useState<string | null>(null)
+  const [search, setSearch] = useState('')
+  const [from, setFrom] = useState('')
+  const [open, setOpen] = useState<string | null>(null)
+
+  const load = useCallback(async (before?: string) => {
+    const r = await callBackend('security:audit', { search, from, before })
+    if (!r.ok) return
+    setRows((old) => (before ? [...old, ...r.data.rows] : r.data.rows))
+    setNext(r.data.nextCursor)
+  }, [search, from])
+
+  useEffect(() => {
+    const t = setTimeout(() => void load(), 250)
+    return () => clearTimeout(t)
+  }, [load])
+
+  return (
+    <div data-testid="audit-log">
+      <div className="mb-2 flex flex-wrap items-center gap-2">
+        <h3 className="mr-auto font-semibold">Audit log</h3>
+        <input
+          className="w-64 rounded-md border border-slate-600 bg-slate-900 px-3 py-1.5 text-sm"
+          placeholder="Search action or person"
+          value={search}
+          onChange={(e) => setSearch(e.target.value)}
+          data-testid="audit-search"
+        />
+        <label className="text-xs text-slate-400">
+          From{' '}
+          <input type="date" className="rounded-md border border-slate-600 bg-slate-900 px-2 py-1 text-sm" value={from} onChange={(e) => setFrom(e.target.value)} />
+        </label>
+      </div>
+      <div className="overflow-x-auto rounded-lg border border-slate-700">
+        <table className="w-full text-left text-sm">
+          <thead className="bg-slate-800 text-xs text-slate-400 uppercase">
+            <tr>
+              <th className="px-3 py-2">When</th>
+              <th className="px-3 py-2">Who</th>
+              <th className="px-3 py-2">What</th>
+              <th className="px-3 py-2">Details</th>
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map((r) => (
+              <tr key={r.id} className="border-t border-slate-700 align-top" data-testid="audit-row">
+                <td className="px-3 py-1.5 whitespace-nowrap text-slate-300">{new Date(r.at).toLocaleString()}</td>
+                <td className="px-3 py-1.5 text-slate-300">{r.actorName ?? '—'}</td>
+                <td className="px-3 py-1.5">{r.label}</td>
+                <td className="px-3 py-1.5 text-xs text-slate-400">
+                  {r.details ? (
+                    <button className="underline" onClick={() => setOpen(open === r.id ? null : r.id)}>
+                      {open === r.id ? 'hide' : 'show'}
+                    </button>
+                  ) : (
+                    '—'
+                  )}
+                  {open === r.id && <pre className="mt-1 max-w-xl whitespace-pre-wrap">{JSON.stringify(r.details, null, 2)}</pre>}
+                </td>
+              </tr>
+            ))}
+            {rows.length === 0 && (
+              <tr>
+                <td colSpan={4} className="px-3 py-3 text-slate-400">
+                  Nothing found.
+                </td>
+              </tr>
+            )}
+          </tbody>
+        </table>
+      </div>
+      {next && (
+        <button className="btn-secondary mt-2 text-xs" onClick={() => void load(next)} data-testid="audit-more">
+          Show older
+        </button>
+      )}
+    </div>
+  )
+}

@@ -101,6 +101,21 @@ export async function getActor(windowId: number): Promise<Actor | null> {
   return { ...toCurrentUser(user), sessionId: session.id }
 }
 
+/** Sign-in names currently locked after too many wrong passwords. */
+export function lockedLogins(): Array<{ login: string; minutesLeft: number }> {
+  return [...failures.keys()].map((login) => ({ login, ...lockState(login) })).filter((l) => l.locked).map((l) => ({ login: l.login, minutesLeft: l.minutes }))
+}
+
+/** Lifts a sign-in lock early (administrator action). Returns false when it was not locked. */
+export function unlockLogin(login: string): boolean {
+  const key = login.trim().toLowerCase()
+  if (!lockState(key).locked) return false
+  failures.delete(key)
+  return true
+}
+
+export const AUTH_RULES = { sessionHours: SESSION_HOURS, maxFailures: MAX_FAILURES, lockMinutes: LOCK_MINUTES }
+
 function lockState(key: string): { locked: boolean; minutes: number } {
   const f = failures.get(key)
   if (!f || f.lockedUntil <= Date.now()) return { locked: false, minutes: 0 }

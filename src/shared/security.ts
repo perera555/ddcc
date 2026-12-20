@@ -1,0 +1,79 @@
+// Security centre (Phase 12): checks, active sessions, sign-in locks and the audit log.
+
+export type CheckStatus = 'ok' | 'warning' | 'problem' | 'info'
+
+export interface SecurityCheck {
+  key: string
+  label: string
+  status: CheckStatus
+  /** Plain explanation of what was checked and what was found. */
+  detail: string
+}
+
+export interface SessionRow {
+  id: string
+  userId: string
+  userName: string
+  username: string
+  role: 'OWNER' | 'ADMIN' | 'USER'
+  createdAt: string
+  expiresAt: string
+  /** The session of the person looking at the list. */
+  current: boolean
+  /** Whether the viewer may end it (not their own current session; only the Owner ends the Owner's). */
+  canEnd: boolean
+}
+
+export interface LockedLogin {
+  login: string
+  minutesLeft: number
+}
+
+export interface SecurityReport {
+  checkedAt: string
+  checks: SecurityCheck[]
+  sessions: SessionRow[]
+  locked: LockedLogin[]
+  failedLast24h: number
+}
+
+export interface AuditQuery {
+  /** Matches the action, its plain name, the person's name or username, or the target id. */
+  search?: string
+  /** Only entries on or after this date (YYYY-MM-DD). */
+  from?: string
+  /** Cursor from the previous page. */
+  before?: string
+}
+
+export interface AuditRow {
+  id: string
+  at: string
+  actorName: string | null
+  action: string
+  label: string
+  targetType: string | null
+  targetId: string | null
+  /** Details with anything that looks like a secret removed. */
+  details: unknown
+}
+
+export interface AuditPage {
+  rows: AuditRow[]
+  nextCursor: string | null
+}
+
+/** Removes values whose key looks secret, at any depth. */
+export function redact(value: unknown, depth = 0): unknown {
+  if (depth > 6) return '…'
+  if (Array.isArray(value)) return value.slice(0, 50).map((v) => redact(v, depth + 1))
+  if (value && typeof value === 'object') {
+    const out: Record<string, unknown> = {}
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      out[k] = /pass(word)?|secret|token|hash|fingerprint|credential|apikey|api_key|private/i.test(k) ? '[hidden]' : redact(v, depth + 1)
+    }
+    return out
+  }
+  if (typeof value === 'string' && value.length > 500) return `${value.slice(0, 500)}…`
+  return value
+}
