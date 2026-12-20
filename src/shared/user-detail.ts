@@ -42,6 +42,11 @@ export type UserDetailResult = { ok: true; detail: UserDetail } | { ok: false; e
 export const ACTION_LABELS: Record<string, string> = {
   'setup.ownerCreated': 'Owner account created',
   'project.added': 'Added a project',
+  'project.updated': 'Changed project details',
+  'project.appUpdated': 'Changed an app of a project',
+  'project.rescanned': 'Read a project again',
+  'project.commandsApproved': 'Approved an app\'s scripts',
+  'project.commandsRevoked': 'Withdrew approval of an app\'s scripts',
   'project.cloneStarted': 'Started downloading a repository',
   'project.cloned': 'Repository download finished',
   'security.sessionEnded': "Ended someone's session",

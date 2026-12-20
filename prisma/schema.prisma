@@ -429,6 +429,10 @@ model AppUnit {
   startOrder       Int        @default(0)
   ownsMigrations   Boolean    @default(false) // only one app per database should
   commandsApproved Boolean    @default(false) // admin approved running this app's scripts
+  commandsApprovedAt   DateTime?
+  commandsApprovedById String?
+  /// Exactly what was approved (commands, script texts, install scripts); a change withdraws the approval.
+  approvedCommands     Json?
   analysis         Json? // last analysis report
   lastAnalyzedAt   DateTime?
   createdAt        DateTime   @default(now())

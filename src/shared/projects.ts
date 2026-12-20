@@ -1,6 +1,16 @@
 // Project import (Phase 4): read-only analysis of an existing folder, then saving it as a project.
 
 export type AppRoleKey = 'ADMIN' | 'USER' | 'BACKEND' | 'API' | 'WORKER' | 'SHARED' | 'CUSTOM'
+export const APP_ROLES: readonly AppRoleKey[] = ['ADMIN', 'USER', 'BACKEND', 'API', 'WORKER', 'SHARED', 'CUSTOM']
+export const APP_ROLE_LABELS: Record<AppRoleKey, string> = {
+  ADMIN: 'Admin panel',
+  USER: 'User app',
+  BACKEND: 'Backend',
+  API: 'API',
+  WORKER: 'Worker',
+  SHARED: 'Shared code',
+  CUSTOM: 'Other'
+}
 
 export interface ScriptInfo {
   name: string
@@ -156,6 +166,67 @@ export interface ProjectRow {
   /** 'parts' when admin, backend and user come from separate folders or repositories. */
   layout: 'single' | 'parts'
 }
+
+// ── Project details page (Phase 4 step 3) ───────────────────────────────────
+
+export interface ProjectAppDetail extends ProjectAppRow {
+  port: number | null
+  startOrder: number
+  ownsMigrations: boolean
+  branch: string | null
+  /** Scripts found in the app's package file: the only commands DDCC can be set to run. */
+  scripts: ScriptInfo[]
+  /** Scripts that run by themselves when packages are installed (postinstall …). */
+  installScripts: ScriptInfo[]
+  /** Script names currently chosen for start and build (null when none). */
+  startScript: string | null
+  buildScript: string | null
+  databases: string[]
+  notes: string[]
+  folderFound: boolean
+  lastAnalyzedAt: string | null
+  /** Ids of the apps this one needs running first. */
+  needsIds: string[]
+  approvedAt: string | null
+  approvedBy: string | null
+}
+
+export interface ProjectDetail {
+  project: ProjectRow
+  apps: ProjectAppDetail[]
+  warnings: string[]
+  envFiles: string[]
+  /** Variable names only (from .env.example), never values. */
+  envExampleKeys: string[]
+  hasDocker: boolean
+  fileCount: number
+  sizeBytes: number
+  /** Only administrators approve scripts. */
+  canApprove: boolean
+}
+
+export interface UpdateProjectInput {
+  id: string
+  name: string
+  description: string
+}
+
+export interface UpdateAppInput {
+  id: string
+  name: string
+  role: AppRoleKey
+  /** 1–65535, or null for none. */
+  port: number | null
+  startOrder: number
+  /** A script name from the app's own scripts, or null. */
+  startScript: string | null
+  buildScript: string | null
+  ownsMigrations: boolean
+  /** Ids of apps of the same project that must run first. */
+  needs: string[]
+}
+
+export type RescanResult = { ok: true; changes: string[] } | { ok: false; error: string }
 
 // ── Import from GitHub (and GitLab / Bitbucket) ─────────────────────────────
 

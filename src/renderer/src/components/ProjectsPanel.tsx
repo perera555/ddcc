@@ -3,6 +3,7 @@ import { formatBytes } from '../../../shared/overview'
 import { PART_LABELS, PART_ROLES, parseRepoUrl, validateFolderName, type CloneJob, type PartRole, type ProjectAnalysis, type ProjectRow } from '../../../shared/projects'
 import { callBackend } from '../lib/backend'
 import Field from './Field'
+import ProjectDetailsDialog from './ProjectDetailsDialog'
 
 const ROLE_LABELS: Record<string, string> = {
   ADMIN: 'Admin panel',
@@ -23,6 +24,7 @@ export default function ProjectsPanel({ isAdmin }: { isAdmin: boolean }) {
   const [partsMode, setPartsMode] = useState<'folder' | 'github' | null>(null)
   const [downloaded, setDownloaded] = useState<ProjectAnalysis | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
+  const [openId, setOpenId] = useState<string | null>(null)
 
   const load = useCallback(async () => {
     const r = await callBackend('projects:list')
@@ -68,7 +70,8 @@ export default function ProjectsPanel({ isAdmin }: { isAdmin: boolean }) {
         </p>
       )}
       {rows && rows.length === 0 && <p className="text-sm text-slate-400">No projects yet. Use "Import from folders" or "Import from GitHub" to bring in an existing one.</p>}
-      {rows?.map((p) => <ProjectCard key={p.id} p={p} />)}
+      {rows?.map((p) => <ProjectCard key={p.id} p={p} onOpen={() => setOpenId(p.id)} />)}
+      {openId && <ProjectDetailsDialog id={openId} onClose={() => setOpenId(null)} onChanged={() => void load()} />}
 
       {(adding || downloaded) && (
         <AddProjectDialog
@@ -112,7 +115,7 @@ export default function ProjectsPanel({ isAdmin }: { isAdmin: boolean }) {
   )
 }
 
-function ProjectCard({ p }: { p: ProjectRow }) {
+function ProjectCard({ p, onOpen }: { p: ProjectRow; onOpen: () => void }) {
   const d = p.details
   return (
     <div className="rounded-lg border border-slate-700 bg-slate-800/60 p-4" data-testid={`project-row-${p.slug}`}>
@@ -122,6 +125,9 @@ function ProjectCard({ p }: { p: ProjectRow }) {
         <span className="ml-auto text-xs text-slate-400">
           {p.ownerName} · added {new Date(p.createdAt).toLocaleDateString()}
         </span>
+        <button className="btn-secondary self-center text-xs" onClick={onOpen} data-testid="project-open">
+          Details
+        </button>
       </div>
       <div className="flex flex-wrap gap-2 text-xs">
         {p.layout === 'parts' && <span className="rounded-full border border-violet-500/40 bg-violet-500/10 px-2 py-0.5 text-violet-300">Separate parts</span>}

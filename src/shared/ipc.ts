@@ -7,7 +7,7 @@ import type { UserDetailResult } from './user-detail'
 import type { AdminOverview, UserOverview } from './overview'
 import type { FixPlan, InstallJob, InstallRequest, RuntimeReport, StartInstallResult } from './runtimes'
 import type { AuditPage, AuditQuery, FindingRow, ProjectScanRow, ScanRunResult, ScanSecretsResult, SecurityReport } from './security'
-import type { AddPartsInput, AddProjectInput, AddProjectResult, CloneJob, CloneRequest, ProjectRow, ScanResult, StartCloneResult } from './projects'
+import type { AddPartsInput, AddProjectInput, AddProjectResult, CloneJob, CloneRequest, ProjectDetail, ProjectRow, RescanResult, ScanResult, StartCloneResult, UpdateAppInput, UpdateProjectInput } from './projects'
 import type { DatabaseCentreResult } from './databases'
 import type { AlertCentre, AlertSettings } from './alerts'
 import type { ReportRequest, ReportResult } from './reports'
@@ -219,6 +219,11 @@ export interface IpcContract {
   'projects:list': { request: void; response: ProjectRow[] }
   'projects:clone': { request: CloneRequest; response: StartCloneResult }
   'projects:cloneJobs': { request: void; response: CloneJob[] }
+  'projects:detail': { request: { id: string }; response: ProjectDetail | null }
+  'projects:update': { request: UpdateProjectInput; response: ActionResult }
+  'projects:updateApp': { request: UpdateAppInput; response: ActionResult }
+  'projects:rescan': { request: { id: string }; response: RescanResult }
+  'projects:approveCommands': { request: { id: string; approve: boolean }; response: ActionResult }
   'security:report': { request: void; response: SecurityReport }
   'security:audit': { request: AuditQuery; response: AuditPage }
   'security:endSession': { request: { sessionId: string }; response: ActionResult }
@@ -339,6 +344,11 @@ export const IPC_ACCESS: Readonly<Record<IpcChannel, Access>> = {
   'projects:list': { module: 'projects' },
   'projects:clone': { module: 'projects' },
   'projects:cloneJobs': { module: 'projects' },
+  'projects:detail': { module: 'projects' },
+  'projects:update': { module: 'projects' },
+  'projects:updateApp': { module: 'projects' },
+  'projects:rescan': { module: 'projects' },
+  'projects:approveCommands': 'admin',
   'security:report': 'admin',
   'security:audit': 'admin',
   'security:endSession': 'admin',

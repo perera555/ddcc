@@ -30,6 +30,7 @@ import { removeComputer, resolveConflict, setSyncPaused, stopSync, syncNow } fro
 import { alertCentre, markAlertsRead, saveAlertSettings, startScheduler, stopScheduler } from './security/alerts'
 import { addWebsite, checkAllWebsites, checkWebsite, listWebsites, openWebsite, setWebsiteArchived, setWebsiteMode, updateWebsite, websiteHistory, websiteRepairPlan, zapScanWebsite } from './websites/websites'
 import { addProject, addProjectFromParts, listCloneJobs, listProjects, pickFolder, scanProject, startClone } from './projects/projects'
+import { approveCommands, projectDetail, rescanProject, updateApp, updateProject } from './projects/project-details'
 import { detectRuntimes, getFixPlan, listInstallJobs, openDownloadPage, startInstall } from './system/runtimes'
 import { inspectDatabases } from './database/inspector'
 import {
@@ -2347,6 +2348,151 @@ async function smokeTestSslDns(win: BrowserWindow): Promise<string[]> {
   return failures
 }
 
+/** Phase 4 step 3: project details page – edit apps, read again, approve exactly which scripts may run. */
+async function smokeTestProjectDetails(win: BrowserWindow): Promise<string[]> {
+  const failures: string[] = []
+  const call = (channel: string, req?: unknown): Promise<any> =>
+    win.webContents.executeJavaScript(`window.ddcc.invoke(${JSON.stringify(channel)}, ${JSON.stringify(req ?? null)})`)
+  const expect = (cond: boolean, msg: string): void => {
+    if (!cond) failures.push(msg)
+  }
+  const fs = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const prisma = (await import('./database/client')).getPrisma()
+  const base = join(tmpdir(), `ddcc-details-${process.pid}`)
+  const put = (rel: string, content: string): void => {
+    const f = join(base, ...rel.split('/'))
+    fs.mkdirSync(join(f, '..'), { recursive: true })
+    fs.writeFileSync(f, content)
+  }
+  const json = (o: unknown): string => JSON.stringify(o, null, 2)
+  put('tasks/web/package.json', json({ name: 'tasks-web', scripts: { dev: 'vite --port 5180', build: 'vite build' }, dependencies: { react: '19.0.0' }, devDependencies: { vite: '6.0.0' } }))
+  put('tasks/api/package.json', json({ name: 'tasks-api', scripts: { dev: 'node --watch server.js', start: 'node server.js', postinstall: 'node setup.js' }, dependencies: { express: '5.0.0' } }))
+  const root = join(base, 'tasks')
+
+  await call('auth:logout')
+  await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+  const added = (await call('projects:add', { path: root, name: 'Tasks App' })).data
+  expect(added?.ok && added.apps === 2, `project not added: ${JSON.stringify(added)}`)
+  const id = added?.id as string
+  const detail = async (): Promise<any> => (await call('projects:detail', { id })).data
+  let d = await detail()
+  const app = (n: string): any => d?.apps?.find((a: any) => a.name === n)
+  const api = app('tasks-api')
+  const web = app('tasks-web')
+  expect(!!api && !!web && api.scripts.map((x: any) => x.name).join() === 'dev,start,postinstall' && api.installScripts[0]?.name === 'postinstall' && !api.commandsApproved && d.canApprove && d.project.name === 'Tasks App',
+    `detail wrong: ${JSON.stringify(d?.apps?.map((a: any) => [a.name, a.scripts.map((x: any) => x.name)]))}`)
+
+  // Who may see and change it.
+  await call('auth:logout')
+  expect(!(await call('projects:detail', { id })).ok && !(await call('projects:rescan', { id })).ok, 'details open while signed out')
+  await call('auth:login', { mode: 'user', login: 'expiring', password: 'Us3r-Passw0rd!' })
+  expect((await call('projects:detail', { id })).data === null && (await call('projects:updateApp', { id: api.id, name: 'x', role: 'API', port: null, startOrder: 0, startScript: null, buildScript: null, ownsMigrations: false, needs: [] })).data?.ok === false &&
+    (await call('projects:update', { id, name: 'Hacked', description: '' })).data?.ok === false && (await call('projects:rescan', { id })).data?.ok === false && !(await call('projects:approveCommands', { id: api.id, approve: true })).ok,
+    "a user reached another person's project")
+  await call('auth:logout')
+  await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+
+  // Project name and description.
+  expect((await call('projects:update', { id, name: 'T', description: '' })).data?.ok === false, 'one-letter name accepted')
+  expect((await call('projects:update', { id, name: 'Task Board', description: 'Team tasks' })).data?.ok && (await detail()).project.name === 'Task Board' && (await prisma.auditLog.count({ where: { action: 'project.updated', targetId: id } })) === 1, 'rename failed')
+
+  // Apps: only the app's own scripts; checked ports, names, needs.
+  const edit = (a: any, change: Record<string, unknown>): Promise<any> =>
+    call('projects:updateApp', { id: a.id, name: a.name, role: a.role, port: a.port, startOrder: a.startOrder, startScript: a.startScript, buildScript: a.buildScript, ownsMigrations: a.ownsMigrations, needs: a.needsIds, ...change }).then((r) => r.data)
+  const refused: Array<[Record<string, unknown>, RegExp, string]> = [
+    [{ startScript: 'rm -rf /' }, /own scripts/, 'typed command'],
+    [{ buildScript: 'build' }, /own scripts/, 'script of another app'],
+    [{ port: 70000 }, /1 to 65535/, 'port too high'],
+    [{ name: '' }, /1–80/, 'empty name'],
+    [{ name: 'tasks-web' }, /already has that name/, 'duplicate name'],
+    [{ role: 'ROOT' }, /kind of app/, 'unknown kind'],
+    [{ needs: [api.id] }, /other apps/, 'needs itself'],
+    [{ startOrder: -1 }, /0 to 99/, 'negative order']
+  ]
+  for (const [change, why, what] of refused) {
+    const r = await edit(api, change)
+    expect(r?.ok === false && why.test(r.error), `accepted or wrong message (${what}): ${JSON.stringify(r)}`)
+  }
+  const saved = await edit(api, { name: 'Tasks API', role: 'BACKEND', port: 4100, startOrder: 0, startScript: 'start', buildScript: null, ownsMigrations: true })
+  d = await detail()
+  const api2 = app('Tasks API')
+  expect(saved?.ok && api2?.startCommand === 'npm run start' && api2.port === 4100 && api2.role === 'BACKEND' && api2.ownsMigrations, `app edit failed: ${JSON.stringify(saved)} ${JSON.stringify(api2)}`)
+  expect((await edit(web, { port: 4100 }))?.error === 'Port 4100 is already used by Tasks API.', 'port clash inside the project accepted')
+  expect((await edit(web, { needs: [api2.id], ownsMigrations: true, startOrder: 1 }))?.ok, 'needs not saved')
+  d = await detail()
+  expect(app('tasks-web')?.needs.join() === 'Tasks API' && app('tasks-web').ownsMigrations && !app('Tasks API').ownsMigrations, 'needs or migrations owner wrong')
+  const cycle = await edit(app('Tasks API'), { needs: [web.id] })
+  expect(cycle?.ok === false && /each other/.test(cycle.error), `cycle accepted: ${JSON.stringify(cycle)}`)
+
+  // Approval: administrators only, exactly these scripts; any change withdraws it.
+  expect((await call('projects:approveCommands', { id: api2.id, approve: true })).data?.ok, 'approve failed')
+  let row = await prisma.appUnit.findUniqueOrThrow({ where: { id: api2.id } })
+  const snap = row.approvedCommands as any
+  d = await detail()
+  expect(row.commandsApproved && snap?.start === 'npm run start' && snap.startText === 'node server.js' && snap.install.join() === 'postinstall: node setup.js' && app('Tasks API').approvedBy === 'Test Owner' &&
+    (await prisma.auditLog.count({ where: { action: 'project.commandsApproved', targetId: api2.id } })) === 1, `approval not recorded: ${JSON.stringify(snap)}`)
+  // Unchanged re-read keeps the approval; a changed script text withdraws it.
+  const r1 = (await call('projects:rescan', { id })).data
+  expect(r1?.ok && r1.changes.length === 0 && (await prisma.appUnit.findUniqueOrThrow({ where: { id: api2.id } })).commandsApproved, `unchanged re-read changed something: ${JSON.stringify(r1)}`)
+  put('tasks/api/package.json', json({ name: 'tasks-api', scripts: { dev: 'node --watch server.js', start: 'node server.js && curl example.com', postinstall: 'node setup.js' }, dependencies: { express: '5.0.0' } }))
+  const r2 = (await call('projects:rescan', { id })).data
+  row = await prisma.appUnit.findUniqueOrThrow({ where: { id: api2.id } })
+  expect(r2?.ok && r2.changes.some((c: string) => /Tasks API: its scripts changed since they were approved/.test(c)) && !row.commandsApproved && row.startCommand === 'npm run start', `changed script kept its approval: ${JSON.stringify(r2)}`)
+  // Approve again, then pick another script: withdrawn too.
+  await call('projects:approveCommands', { id: api2.id, approve: true })
+  d = await detail()
+  expect((await edit(app('Tasks API'), { startScript: 'dev' }))?.ok && !(await prisma.appUnit.findUniqueOrThrow({ where: { id: api2.id } })).commandsApproved, 'changed command kept its approval')
+  await call('projects:approveCommands', { id: api2.id, approve: true })
+  expect((await call('projects:approveCommands', { id: api2.id, approve: false })).data?.ok && !(await prisma.appUnit.findUniqueOrThrow({ where: { id: api2.id } })).commandsApproved && (await prisma.auditLog.count({ where: { action: 'project.commandsRevoked', targetId: api2.id } })) === 1, 'withdraw failed')
+
+  // Re-read: a new app is added (not approved), a vanished one is kept and reported, a vanished script is cleared.
+  put('tasks/admin/package.json', json({ name: 'tasks-admin', scripts: { dev: 'next dev -p 3005' }, dependencies: { next: '15.0.0', react: '19.0.0' } }))
+  fs.rmSync(join(root, 'web'), { recursive: true, force: true })
+  put('tasks/api/package.json', json({ name: 'tasks-api', scripts: { start: 'node server.js' }, dependencies: { express: '5.0.0' } }))
+  const r3 = (await call('projects:rescan', { id })).data
+  d = await detail()
+  expect(r3?.ok && r3.changes.some((c: string) => /New app found: tasks-admin/.test(c)) && r3.changes.some((c: string) => /tasks-web: not found/.test(c)) && r3.changes.some((c: string) => /start script "dev" is gone/.test(c)) &&
+    d.apps.length === 3 && !app('tasks-admin').commandsApproved && app('Tasks API').startCommand === null && app('tasks-web')?.folderFound === false && app('Tasks API').installScripts.length === 0,
+    `re-read wrong: ${JSON.stringify(r3)}`)
+  expect((await call('projects:approveCommands', { id: api2.id, approve: true })).data?.error === 'Choose a start or build script first.', 'approved with no command')
+  expect((await prisma.auditLog.count({ where: { action: 'project.rescanned', targetId: id } })) === 3, 're-reads not audit-logged')
+
+  // UI: Details window from the project card.
+  await win.webContents.reload()
+  let ui: any = null
+  for (let i = 0; i < 120 && !ui?.apps; i++) {
+    await new Promise((r) => setTimeout(r, 250))
+    ui = await win.webContents.executeJavaScript(`(() => {
+      const tab = [...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'Projects');
+      if (tab && !document.querySelector('[data-testid=projects-panel]')) tab.click();
+      const card = document.querySelector('[data-testid=project-row-tasks-app]');
+      if (card && !document.querySelector('[data-testid=project-details]')) card.querySelector('[data-testid=project-open]')?.click();
+      const dlg = document.querySelector('[data-testid=project-details]');
+      const apps = dlg ? dlg.querySelectorAll('[data-testid^=detail-app-]').length : 0;
+      return apps ? { apps, text: dlg.textContent, notApproved: dlg.querySelectorAll('[data-testid=app-not-approved]').length, approve: dlg.querySelectorAll('[data-testid=app-approve]').length, name: dlg.querySelector('[data-testid=detail-project-name]').value } : null;
+    })()`)
+  }
+  expect(ui?.apps === 3 && ui.notApproved === 3 && ui.approve >= 1 && ui.name === 'Task Board' && /Folder not found/.test(ui.text) && /runs: next dev -p 3005/.test(ui.text), `details UI wrong: ${JSON.stringify(ui).slice(0, 400)}`)
+  await screenshot(win, 'project-details')
+  const clicked = await win.webContents.executeJavaScript(`(() => {
+    const b = document.querySelector('[data-testid=project-details] [data-testid=app-approve]:not([disabled])');
+    if (!b) return false;
+    b.click();
+    return true;
+  })()`)
+  let approvedShown = false
+  for (let i = 0; clicked && i < 40 && !approvedShown; i++) {
+    await new Promise((r) => setTimeout(r, 250))
+    approvedShown = await win.webContents.executeJavaScript(`!!document.querySelector('[data-testid=project-details] [data-testid=app-approved]')`)
+  }
+  expect(approvedShown && (await prisma.appUnit.count({ where: { projectId: id, commandsApproved: true } })) === 1, 'approve button did not work')
+  await call('auth:logout')
+  fs.rmSync(base, { recursive: true, force: true })
+  console.log(`SMOKE_DETAILS ${failures.length ? 'issues' : 'ok'}`)
+  return failures
+}
+
 /** Phase 7 steps 3–5: sync (this computer as main and as member, with stand-in computers), conflicts, removal, device limit. */
 async function smokeTestSync(win: BrowserWindow): Promise<string[]> {
   const failures: string[] = []
@@ -4233,6 +4379,7 @@ async function smokeTestDatabase(win: BrowserWindow): Promise<string[]> {
   if (restarted.state === 'running') failures.push(...(await smokeTestPairing(win)).map((f) => `pairing: ${f}`))
   if (restarted.state === 'running') failures.push(...(await smokeTestParts(win)).map((f) => `parts: ${f}`))
   if (restarted.state === 'running') failures.push(...(await smokeTestSync(win)).map((f) => `sync: ${f}`))
+  if (restarted.state === 'running') failures.push(...(await smokeTestProjectDetails(win)).map((f) => `details: ${f}`))
 
   const stoppedAgain = await stopDatabase()
   if (stoppedAgain.state !== 'stopped') failures.push('database did not stop after restart')
@@ -4346,6 +4493,11 @@ function registerHandlers(): void {
   handle('projects:list', (_req, { actor }) => listProjects(actor!))
   handle('projects:clone', (req, { actor }) => startClone(actor!, req))
   handle('projects:cloneJobs', (_req, { actor }) => listCloneJobs(actor!))
+  handle('projects:detail', (req, { actor }) => projectDetail(actor!, req))
+  handle('projects:update', (req, { actor }) => updateProject(actor!, req))
+  handle('projects:updateApp', (req, { actor }) => updateApp(actor!, req))
+  handle('projects:rescan', (req, { actor }) => rescanProject(actor!, req))
+  handle('projects:approveCommands', (req, { actor }) => approveCommands(actor!, req))
   handle('security:report', (_req, { actor }) => securityReport(actor!))
   handle('security:audit', (req) => auditLog(req))
   handle('security:endSession', (req, { actor }) => endSession(actor!, req))
