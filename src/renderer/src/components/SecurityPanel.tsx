@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react'
 import { SCAN_KINDS, SEVERITIES } from '../../../shared/security'
 import type { AuditRow, CheckStatus, FindingRow, ProjectScanRow, ScanInfo, ScanKind, SecurityReport } from '../../../shared/security'
 import { FindingsTable, SEV_CLS } from './FindingsTable'
+import { ALERT_RULES, PROJECT_INTERVALS, WEBSITE_INTERVALS, intervalLabel, type AlertCentre, type AlertSettings } from '../../../shared/alerts'
 import { callBackend } from '../lib/backend'
 
 const STATUS: Record<CheckStatus, { icon: string; word: string; cls: string }> = {
@@ -123,12 +124,124 @@ export default function SecurityPanel() {
             </div>
           )}
 
+          <AlertsSection />
+
           <ProjectScans onScanned={() => void load()} />
 
           <AuditLog />
         </>
       )}
     </section>
+  )
+}
+
+const LEVEL_CLS: Record<string, string> = { ERROR: 'text-red-400', WARNING: 'text-amber-300', INFO: 'text-sky-300' }
+
+/** Alerts (stored as administrator notifications) and the automatic check schedule. */
+function AlertsSection() {
+  const [c, setC] = useState<AlertCentre | null>(null)
+  const [msg, setMsg] = useState<string | null>(null)
+  const load = useCallback(async () => {
+    const r = await callBackend('alerts:centre')
+    if (r.ok) setC(r.data)
+  }, [])
+  useEffect(() => {
+    void load()
+  }, [load])
+  if (!c) return null
+
+  const save = async (patch: Partial<AlertSettings>): Promise<void> => {
+    const r = await callBackend('alerts:saveSettings', patch)
+    setMsg(!r.ok ? r.error : r.data.ok ? 'Saved.' : r.data.error)
+    void load()
+  }
+  const markRead = async (ids?: string[]): Promise<void> => {
+    await callBackend('alerts:markRead', ids ? { ids } : {})
+    void load()
+  }
+  const s = c.settings
+  return (
+    <div data-testid="alerts-section">
+      <h3 className="mb-1 font-semibold">
+        Alerts &amp; schedules {c.unread > 0 && <span className="ml-1 rounded bg-amber-500/20 px-2 text-xs text-amber-300">{c.unread} unread</span>}
+      </h3>
+      <p className="mb-2 text-xs text-slate-400">
+        Automatic checks only read (the same checks as the buttons); nothing on your sites or projects is changed. Alerts appear here, in the Overview
+        notifications and, if you allow it, as Windows pop-ups while DDCC is open. Email or SMS alerts would need an outside service and are not built.
+      </p>
+      <div className="mb-3 grid gap-3 rounded-lg border border-slate-700 bg-slate-800/60 p-3 text-sm md:grid-cols-2">
+        <label className="flex items-center gap-2">
+          <span className="w-40">Check websites</span>
+          <select className="rounded-md border border-slate-600 bg-slate-900 px-2 py-1 text-sm" value={s.websiteInterval} onChange={(e) => void save({ websiteInterval: Number(e.target.value) as AlertSettings['websiteInterval'] })} data-testid="alerts-website-interval">
+            {WEBSITE_INTERVALS.map((m) => (
+              <option key={m} value={m}>
+                {intervalLabel(m)}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label className="flex items-center gap-2">
+          <span className="w-40">Scan projects</span>
+          <select className="rounded-md border border-slate-600 bg-slate-900 px-2 py-1 text-sm" value={s.projectInterval} onChange={(e) => void save({ projectInterval: Number(e.target.value) as AlertSettings['projectInterval'] })} data-testid="alerts-project-interval">
+            {PROJECT_INTERVALS.map((m) => (
+              <option key={m} value={m}>
+                {intervalLabel(m)}
+              </option>
+            ))}
+          </select>
+        </label>
+        {ALERT_RULES.map((r) => (
+          <label key={r.key} className="flex items-start gap-2" title={r.detail}>
+            <input type="checkbox" checked={s.rules[r.key]} onChange={(e) => void save({ rules: { ...s.rules, [r.key]: e.target.checked } })} data-testid={`alerts-rule-${r.key}`} />
+            <span>
+              {r.label}
+              <span className="block text-xs text-slate-400">{r.detail}</span>
+            </span>
+          </label>
+        ))}
+        <label className="flex items-center gap-2">
+          <input type="checkbox" checked={s.desktop} onChange={(e) => void save({ desktop: e.target.checked })} data-testid="alerts-desktop" />
+          Windows pop-ups for warnings and errors
+        </label>
+        <p className="text-xs text-slate-400 md:col-span-2">
+          {c.scheduler.running
+            ? 'Automatic checks are running now…'
+            : c.scheduler.lastRunAt
+              ? `Last automatic run ${new Date(c.scheduler.lastRunAt).toLocaleString()}.`
+              : s.websiteInterval || s.projectInterval
+                ? 'The first automatic run starts within a minute.'
+                : 'Automatic checks are off.'}
+          {c.scheduler.lastError && <span className="ml-1 text-red-400">Last error: {c.scheduler.lastError}</span>}
+          {msg && <span className="ml-2 text-emerald-300">{msg}</span>}
+        </p>
+      </div>
+      {c.alerts.length === 0 ? (
+        <p className="text-sm text-slate-400">No alerts yet.</p>
+      ) : (
+        <div className="max-h-72 space-y-1 overflow-auto" data-testid="alerts-list">
+          {c.unread > 0 && (
+            <button className="btn-secondary mb-1 text-xs" onClick={() => void markRead()} data-testid="alerts-read-all">
+              Mark all as read
+            </button>
+          )}
+          {c.alerts.map((a) => (
+            <div key={a.id} className={`flex items-start gap-2 rounded border border-slate-700 px-2 py-1 text-sm ${a.read ? 'opacity-60' : ''}`}>
+              <span className={`w-16 shrink-0 text-xs font-semibold ${LEVEL_CLS[a.level]}`}>{a.level}</span>
+              <span className="mr-auto">
+                <b>{a.title}</b>
+                <span className="block text-xs text-slate-400">{a.message}</span>
+              </span>
+              <span className="shrink-0 text-xs text-slate-500">{new Date(a.createdAt).toLocaleString()}</span>
+              {!a.read && (
+                <button className="btn-secondary shrink-0 text-xs" onClick={() => void markRead([a.id])}>
+                  Read
+                </button>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
   )
 }
 

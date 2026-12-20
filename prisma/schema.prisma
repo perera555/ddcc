@@ -446,6 +446,11 @@ model Notification {
   message   String
   readAt    DateTime?
   createdAt DateTime          @default(now())
+  /// What the alert is about, e.g. "website:<id>" or "project:<id>" (security alerts).
+  source    String?
+  /// Same key = same alert: it is not repeated (e.g. one "site down" per outage).
+  dedupeKey String?
 
   @@index([userId, readAt])
+  @@index([dedupeKey])
 }

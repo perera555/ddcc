@@ -12,6 +12,7 @@ import {
   type WebsiteInput,
   type WebsiteRow
 } from '../../../shared/websites'
+import { intervalLabel, type AlertCentre } from '../../../shared/alerts'
 import { callBackend } from '../lib/backend'
 import { FindingsTable, SeverityCounts } from './FindingsTable'
 
@@ -68,10 +69,12 @@ export default function WebsitesPanel({ onOpenSecurity }: { onOpenSecurity: () =
   const [busy, setBusy] = useState<string | null>(null)
   const [message, setMessage] = useState<string | null>(null)
 
+  const [auto, setAuto] = useState<AlertCentre | null>(null)
   const load = useCallback(async () => {
-    const [s, p] = await Promise.all([callBackend('websites:list', { archived: showArchived }), callBackend('projects:list')])
+    const [s, p, a] = await Promise.all([callBackend('websites:list', { archived: showArchived }), callBackend('projects:list'), callBackend('alerts:centre')])
     if (s.ok) setSites(s.data)
     if (p.ok) setProjects(p.data)
+    if (a.ok) setAuto(a.data)
   }, [showArchived])
   useEffect(() => {
     void load()
@@ -159,8 +162,16 @@ export default function WebsitesPanel({ onOpenSecurity }: { onOpenSecurity: () =
       <p className="text-xs text-slate-400">
         The sites you manage and protect. Only add sites you own or have permission to test. "Check now" visits the site like a browser: is it up, how fast
         it answers, does http:// move to https://, which security headers it sends, the SSL certificate, DNS records (with change detection) and the
-        domain's expiry from the public registry (no attack tests, nothing is changed). Automatic checks on a schedule come with alerts in the next step.
+        domain's expiry from the public registry (no attack tests, nothing is changed).
       </p>
+      {auto && (
+        <p className="text-sm text-slate-300" data-testid="website-auto-status">
+          Automatic checks: <b>{intervalLabel(auto.settings.websiteInterval)}</b>
+          {auto.settings.websiteInterval > 0 && auto.scheduler.nextWebsiteRunAt && <> · next around {new Date(auto.scheduler.nextWebsiteRunAt).toLocaleTimeString()}</>}
+          {auto.unread > 0 && <span className="ml-2 text-amber-300">· {auto.unread} unread alert(s)</span>}
+          <span className="ml-2 text-xs text-slate-400">(change in Security › Alerts &amp; schedules)</span>
+        </p>
+      )}
       {message && (
         <p className="text-sm text-slate-300" role="status" data-testid="websites-message">
           {message}

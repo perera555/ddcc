@@ -21,6 +21,7 @@ import { getUserDetail } from './users/user-detail'
 import { adminOverview, markNotificationsRead, userOverview } from './users/overview'
 import { auditLog, endSession, recordWindowPreferences, securityReport, unlockSignIn } from './security/security'
 import { projectScans, scanFindings, scanProjectPackages, scanProjectSecrets } from './security/scans'
+import { alertCentre, markAlertsRead, saveAlertSettings, startScheduler, stopScheduler } from './security/alerts'
 import { addWebsite, checkAllWebsites, checkWebsite, listWebsites, openWebsite, setWebsiteArchived, updateWebsite, websiteHistory } from './websites/websites'
 import { addProject, listCloneJobs, listProjects, pickFolder, scanProject, startClone } from './projects/projects'
 import { detectRuntimes, getFixPlan, listInstallJobs, openDownloadPage, startInstall } from './system/runtimes'
@@ -2340,6 +2341,141 @@ async function smokeTestSslDns(win: BrowserWindow): Promise<string[]> {
   return failures
 }
 
+/** Phase 12 step 7: alerts (no repeats, rule switches) and the automatic check schedule. */
+async function smokeTestAlerts(win: BrowserWindow): Promise<string[]> {
+  const failures: string[] = []
+  const call = (channel: string, req?: unknown): Promise<any> =>
+    win.webContents.executeJavaScript(`window.ddcc.invoke(${JSON.stringify(channel)}, ${JSON.stringify(req ?? null)})`)
+  const expect = (cond: boolean, msg: string): void => {
+    if (!cond) failures.push(msg)
+  }
+  const http = await import('node:http')
+  const prisma = (await import('./database/client')).getPrisma()
+  const al = await import('./security/alerts')
+  await prisma.notification.deleteMany({ where: { category: 'security' } })
+  await prisma.setting.deleteMany({ where: { key: 'security.alerts' } })
+
+  // Permissions: administrators only.
+  expect(!(await call('alerts:centre')).ok && !(await call('alerts:saveSettings', { websiteInterval: 15 })).ok, 'alerts open while signed out')
+  await call('auth:login', { mode: 'user', login: 'expiring', password: 'Us3r-Passw0rd!' })
+  expect(!(await call('alerts:centre')).ok && !(await call('alerts:saveSettings', { websiteInterval: 15 })).ok && !(await call('alerts:markRead', {})).ok, 'normal user reached alerts')
+  await call('auth:logout')
+  await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+
+  // Settings: defaults (everything automatic is off), validation, saving, audit.
+  const c0 = (await call('alerts:centre')).data
+  expect(c0?.settings.websiteInterval === 0 && c0.settings.projectInterval === 0 && Object.values(c0.settings.rules).every((v) => v === true) && c0.alerts.length === 0, `defaults wrong: ${JSON.stringify(c0?.settings)}`)
+  expect(!(await call('alerts:saveSettings', { websiteInterval: 7 })).data?.ok && !(await call('alerts:saveSettings', { projectInterval: 5 })).data?.ok, 'odd interval accepted')
+  expect((await call('alerts:saveSettings', { websiteInterval: 15, rules: { dnsChange: false } })).data?.ok, 'settings not saved')
+  const c1 = (await call('alerts:centre')).data
+  expect(c1?.settings.websiteInterval === 15 && c1.settings.rules.dnsChange === false && c1.settings.rules.siteDown === true && c1.settings.projectInterval === 0, `saved settings wrong: ${JSON.stringify(c1?.settings)}`)
+  expect((await prisma.auditLog.count({ where: { action: 'security.alertSettings' } })) === 1, 'settings change not audit-logged')
+
+  // Alert rules on their own (made-up check results).
+  const day = 86400000
+  const base: import('../shared/websites').SiteCheckSummary = { status: 'up', statusCode: 200, responseMs: 80, totalMs: 90, finalUrl: 'https://a.test/', redirects: [], https: 'ok', httpsDetail: null, headers: [], cookies: 0, error: null } as never
+  const ssl = (days: number, validTo = '2027-01-01T00:00:00.000Z'): any => ({ valid: true, error: null, subject: 'a.test', issuer: 'R11', validFrom: null, validTo, daysLeft: days, altNames: [], protocol: 'TLSv1.3' })
+  const dom = (days: number): any => ({ domain: 'a.test', available: true, registrar: 'Reg', created: null, expires: new Date(Date.now() + days * day).toISOString().slice(0, 10) + 'T00:00:00.000Z', daysLeft: days, status: [], note: null })
+  const site = { id: 'site-a', name: 'Site A' }
+  const n = (prev: any, now: any, scan: string, findings: any[] = []): Promise<number> => al.alertAfterWebsiteCheck(site, scan, prev, now, findings)
+  expect((await n(base, { ...base, status: 'down', statusCode: null, error: 'Connection refused' }, 's1')) === 1, 'down not alerted')
+  expect((await n({ ...base, status: 'down' }, { ...base, status: 'down' }, 's2')) === 0, 'down alerted twice in one outage')
+  expect((await n({ ...base, status: 'down' }, base, 's3')) === 1, 'back up not alerted')
+  expect((await n(base, base, 's4')) === 0, 'healthy check alerted')
+  expect((await n(base, { ...base, ssl: ssl(10) }, 's5')) === 1 && (await n(base, { ...base, ssl: ssl(9) }, 's6')) === 0 && (await n(base, { ...base, ssl: ssl(6) }, 's7')) === 1, 'certificate expiry levels wrong')
+  expect((await n(base, { ...base, ssl: ssl(5, '2028-01-01T00:00:00.000Z') }, 's8')) === 1, 'renewed certificate not treated as new')
+  expect((await n(base, { ...base, ssl: { ...ssl(40), valid: false, error: 'Self-signed certificate' } }, 's9')) === 1, 'invalid certificate not alerted')
+  expect((await n(base, { ...base, domain: dom(25) }, 's10')) === 1 && (await n(base, { ...base, domain: dom(24) }, 's11')) === 0 && (await n(base, { ...base, domain: dom(45) }, 's12')) === 0, 'domain expiry levels wrong')
+  const dnsNow: any = { domain: 'a.test', records: {}, spf: null, dmarc: null, changes: [{ type: 'A', added: ['203.0.113.1'], removed: ['192.0.2.1'] }], error: null, via: null }
+  expect((await n(base, { ...base, dns: dnsNow }, 's13')) === 0, 'DNS change alerted while switched off')
+  await call('alerts:saveSettings', { rules: { dnsChange: true } })
+  expect((await n(base, { ...base, dns: dnsNow }, 's14')) === 1, 'DNS change not alerted')
+  const f = (o: any): any => ({ id: 'x', severity: 'HIGH', rule: 'csp-missing', title: 'No CSP', file: null, line: null, evidence: '', recommendation: '', isNew: true, ...o })
+  expect((await n(base, base, 's15', [f({}), f({ severity: 'LOW' })])) === 1 && (await n(base, base, 's16', [f({ isNew: false })])) === 0 && (await n(base, base, 's17', [f({ rule: 'ssl-expiring' })])) === 0,
+    'new serious website findings wrong')
+  expect((await al.alertAfterProjectScan({ id: 'p1', name: 'Shop' }, 'secrets', 'ps1', [f({ severity: 'CRITICAL', title: 'AWS key' })])) === 1 &&
+    (await al.alertAfterProjectScan({ id: 'p1', name: 'Shop' }, 'packages', 'ps2', [f({ isNew: false })])) === 0, 'project scan alerts wrong')
+  const dbAlerts = await prisma.notification.findMany({ where: { category: 'security' } })
+  expect(dbAlerts.length === 10 && dbAlerts.every((a) => a.userId === null && !!a.dedupeKey) && dbAlerts.some((a) => a.level === 'ERROR' && /Site A is down/.test(a.title) && a.source === 'website:site-a') &&
+    dbAlerts.some((a) => a.level === 'INFO' && /back up/.test(a.title)) && dbAlerts.some((a) => /AWS key/.test(a.message) && a.source === 'project:p1'), `stored alerts wrong: ${dbAlerts.length} ${dbAlerts.map((a) => a.title).join(' | ')}`)
+
+  // Scheduler with a real local site: due checks run without a signed-in user, then not again until the interval has passed.
+  let up = true
+  const srv = http.createServer((_req, res) => {
+    res.writeHead(200)
+    res.end('ok')
+  })
+  await new Promise<void>((ok) => srv.listen(0, '127.0.0.1', () => ok()))
+  const port = (srv.address() as { port: number }).port
+  const owner = await prisma.user.findUniqueOrThrow({ where: { username: 'owner' } })
+  const ws = await prisma.website.create({ data: { name: 'Local', url: `http://127.0.0.1:${port}`, domain: '127.0.0.1', ownershipConfirmedAt: new Date(), ownershipConfirmedById: owner.id } })
+  let projectRuns = 0
+  al.setSchedulerRunner({ checkWebsite: (id) => checkWebsite(null, { id }), scanProject: async () => void projectRuns++ })
+  const t0 = new Date()
+  const r1 = await al.runDueChecks(t0)
+  const scans = await prisma.securityScan.findMany({ where: { websiteId: ws.id } })
+  const audit = await prisma.auditLog.findFirst({ where: { action: 'website.checked', targetId: ws.id } })
+  expect(r1.websites === 1 && r1.projects === 0 && scans.length === 1 && scans[0]!.createdById === null && audit?.actorId === null && (audit?.details as any)?.scheduled === true,
+    `first automatic run wrong: ${JSON.stringify(r1)} scans=${scans.length} audit=${JSON.stringify(audit)}`)
+  expect((await al.runDueChecks(new Date(t0.getTime() + 5 * 60000))).websites === 0, 'site checked again before the interval')
+  expect((await al.runDueChecks(new Date(Date.now() + 16 * 60000))).websites === 1, 'site not checked after the interval')
+  up = false
+  await new Promise<void>((done) => { srv.closeAllConnections(); srv.close(() => done()) })
+  const r3 = await al.runDueChecks(new Date(Date.now() + 32 * 60000))
+  const downAlert = await prisma.notification.findFirst({ where: { source: `website:${ws.id}`, level: 'ERROR' } })
+  expect(!up && r3.websites === 1 && /Local is down/.test(downAlert?.title ?? ''), `scheduled check did not alert a down site: ${JSON.stringify(r3)} ${downAlert?.title}`)
+  await call('alerts:saveSettings', { websiteInterval: 0, projectInterval: 1440 })
+  const projects = await prisma.project.count()
+  const r4 = await al.runDueChecks(new Date(Date.now() + 60 * 60000))
+  expect(r4.websites === 0 && r4.projects === Math.min(projects, 5) && projectRuns === r4.projects, `project schedule wrong: ${JSON.stringify(r4)} projects=${projects} runs=${projectRuns}`)
+  await call('alerts:saveSettings', { websiteInterval: 15, projectInterval: 0 })
+
+  // Centre: list, unread, mark read.
+  const c2 = (await call('alerts:centre')).data
+  expect(c2?.alerts.length === 11 && c2.unread === 11 && c2.scheduler.lastRunAt && !c2.scheduler.lastError, `centre wrong: ${c2?.alerts.length} unread=${c2?.unread} ${JSON.stringify(c2?.scheduler)}`)
+  await call('alerts:markRead', { ids: [c2.alerts[0].id] })
+  expect((await call('alerts:centre')).data?.unread === 10, 'single alert not marked read')
+
+  // UI: Security tab section, Websites tab status line.
+  await win.webContents.reload()
+  let shown: any = null
+  for (let i = 0; i < 120 && !(shown?.section && shown.select === '15'); i++) {
+    await new Promise((res) => setTimeout(res, 250))
+    shown = await win.webContents.executeJavaScript(`(() => {
+      const tab = [...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'Security');
+      if (tab && !document.querySelector('[data-testid=security-panel]')) tab.click();
+      return { section: document.querySelector('[data-testid=alerts-section]')?.textContent ?? '', select: document.querySelector('[data-testid=alerts-website-interval]')?.value ?? '',
+        dns: document.querySelector('[data-testid=alerts-rule-dnsChange]')?.checked ?? null };
+    })()`)
+  }
+  expect(/10 unread/.test(shown?.section) && /Local is down/.test(shown.section) && shown.select === '15' && shown.dns === true, `alerts section wrong: ${JSON.stringify(shown).slice(0, 300)}`)
+  await screenshot(win, 'alerts')
+  await win.webContents.executeJavaScript(`document.querySelector('[data-testid=alerts-read-all]')?.click()`)
+  let unread = -1
+  for (let i = 0; i < 40 && unread !== 0; i++) {
+    await new Promise((res) => setTimeout(res, 250))
+    unread = (await call('alerts:centre')).data?.unread
+  }
+  expect(unread === 0, 'Mark all as read did not work')
+  let status = ''
+  for (let i = 0; i < 80 && !/Every 15 minutes/.test(status); i++) {
+    await new Promise((res) => setTimeout(res, 250))
+    status = await win.webContents.executeJavaScript(`(() => {
+      const tab = [...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'Websites');
+      if (tab && !document.querySelector('[data-testid=websites-panel]')) tab.click();
+      return document.querySelector('[data-testid=website-auto-status]')?.textContent ?? '';
+    })()`)
+  }
+  expect(/Every 15 minutes/.test(status), `websites tab status wrong: ${status}`)
+  await call('auth:logout')
+
+  await prisma.website.deleteMany({})
+  await prisma.notification.deleteMany({ where: { category: 'security' } })
+  await prisma.setting.deleteMany({ where: { key: 'security.alerts' } })
+  console.log(`SMOKE_ALERTS ${failures.length ? 'issues' : 'ok'}`)
+  return failures
+}
+
 /** Phase 12 step 5: website checks (status, timing, http→https, security headers, cookies) with history. */
 async function smokeTestSiteChecks(win: BrowserWindow): Promise<string[]> {
   const failures: string[] = []
@@ -2789,6 +2925,7 @@ async function smokeTestDatabase(win: BrowserWindow): Promise<string[]> {
   if (restarted.state === 'running') failures.push(...(await smokeTestWebsites(win)).map((f) => `websites: ${f}`))
   if (restarted.state === 'running') failures.push(...(await smokeTestSiteChecks(win)).map((f) => `site checks: ${f}`))
   if (restarted.state === 'running') failures.push(...(await smokeTestSslDns(win)).map((f) => `ssl/dns: ${f}`))
+  if (restarted.state === 'running') failures.push(...(await smokeTestAlerts(win)).map((f) => `alerts: ${f}`))
 
   const stoppedAgain = await stopDatabase()
   if (stoppedAgain.state !== 'stopped') failures.push('database did not stop after restart')
@@ -2917,6 +3054,9 @@ function registerHandlers(): void {
   handle('websites:check', (req, { actor }) => checkWebsite(actor!, req))
   handle('websites:checkAll', (_req, { actor }) => checkAllWebsites(actor!))
   handle('websites:history', (req) => websiteHistory(req))
+  handle('alerts:centre', () => alertCentre())
+  handle('alerts:saveSettings', (req, { actor }) => saveAlertSettings(actor!, req))
+  handle('alerts:markRead', (req) => markAlertsRead(req))
   handle('runtimes:fixPlan', (req, { actor }) => getFixPlan(actor!, req))
   handle('runtimes:install', (req, { actor }) => startInstall(actor!, req))
   handle('runtimes:jobs', () => listInstallJobs())
@@ -2936,6 +3076,7 @@ app.on('before-quit', (event) => {
   if (quitting) return
   event.preventDefault()
   quitting = true
+  stopScheduler()
   void stopDatabase().finally(() => app.quit())
 })
 
@@ -2972,6 +3113,14 @@ if (!app.requestSingleInstanceLock()) {
     createWindow()
     // Start the database in the background: the window opens even if it fails.
     void startDatabase()
+    // Automatic website and project checks (only when turned on in Security > Alerts & schedules).
+    startScheduler({
+      checkWebsite: (id) => checkWebsite(null, { id }),
+      scanProject: async (id) => {
+        await scanProjectSecrets(null, { projectId: id })
+        await scanProjectPackages(null, { projectId: id })
+      }
+    })
 
     app.on('activate', () => {
       if (BrowserWindow.getAllWindows().length === 0) createWindow()

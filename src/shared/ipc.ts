@@ -9,6 +9,7 @@ import type { FixPlan, InstallJob, InstallRequest, RuntimeReport, StartInstallRe
 import type { AuditPage, AuditQuery, FindingRow, ProjectScanRow, ScanRunResult, ScanSecretsResult, SecurityReport } from './security'
 import type { AddProjectInput, AddProjectResult, CloneJob, CloneRequest, ProjectRow, ScanResult, StartCloneResult } from './projects'
 import type { DatabaseCentreResult } from './databases'
+import type { AlertCentre, AlertSettings } from './alerts'
 import type { WebsiteCheckResult, WebsiteHistoryRow, WebsiteInput, WebsiteResult, WebsiteRow, WebsiteUpdate } from './websites'
 import type {
   AddExternalResult,
@@ -229,6 +230,9 @@ export interface IpcContract {
   'websites:check': { request: { id: string }; response: WebsiteCheckResult }
   'websites:checkAll': { request: void; response: { ok: true; checked: number; up: number; warning: number; down: number; errors: string[] } }
   'websites:history': { request: { id: string }; response: WebsiteHistoryRow[] }
+  'alerts:centre': { request: void; response: AlertCentre }
+  'alerts:saveSettings': { request: Partial<AlertSettings>; response: ActionResult }
+  'alerts:markRead': { request: { ids?: string[] }; response: ActionResult }
   'runtimes:fixPlan': { request: { key: string }; response: { ok: true; plan: FixPlan } | { ok: false; error: string } }
   'runtimes:install': { request: InstallRequest; response: StartInstallResult }
   'runtimes:jobs': { request: void; response: InstallJob[] }
@@ -313,6 +317,9 @@ export const IPC_ACCESS: Readonly<Record<IpcChannel, Access>> = {
   'websites:check': 'admin',
   'websites:checkAll': 'admin',
   'websites:history': 'admin',
+  'alerts:centre': 'admin',
+  'alerts:saveSettings': 'admin',
+  'alerts:markRead': 'admin',
   'runtimes:fixPlan': 'admin',
   'runtimes:install': 'admin',
   'runtimes:jobs': 'admin',

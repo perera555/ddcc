@@ -16,6 +16,7 @@ import {
 } from '../../shared/websites'
 import type { Actor } from '../auth/auth-service'
 import { getPrisma } from '../database/client'
+import { alertAfterWebsiteCheck } from '../security/alerts'
 import { projectScans, saveScan } from '../security/scans'
 import { checkSite } from './site-check'
 
@@ -200,7 +201,7 @@ export async function setWebsiteArchived(actor: Actor, req: { id?: unknown; arch
 const checking = new Set<string>()
 
 /** Checks one website now (status, timing, http→https, security headers) and saves the result as history. */
-export async function checkWebsite(actor: Actor, req: { id?: unknown } | undefined): Promise<WebsiteCheckResult> {
+export async function checkWebsite(actor: Actor | null, req: { id?: unknown } | undefined): Promise<WebsiteCheckResult> {
   const prisma = getPrisma()
   const site = await prisma.website.findUnique({ where: { id: String(req?.id ?? '') }, include })
   if (!site) return { ok: false, error: 'Website not found.' }
@@ -225,6 +226,8 @@ export async function checkWebsite(actor: Actor, req: { id?: unknown } | undefin
       { url: site.url, status: r.site.status, statusCode: r.site.statusCode, responseMs: r.site.responseMs }
     )
     if (!saved.ok) return saved
+    const prevSite = (recent[0]?.summary as ScanSummary | null)?.site ?? null
+    await alertAfterWebsiteCheck(site, saved.scanId, prevSite, r.site, saved.findings).catch(() => 0)
     return { ok: true, scanId: saved.scanId, findings: saved.findings, website: (await toRows([site]))[0]! }
   } finally {
     checking.delete(site.id)

@@ -6,6 +6,7 @@ import { SCAN_KINDS } from '../../shared/security'
 import type { FindingRow, ProjectScanRow, ScanKind, ScanRunResult, ScanSummary, SeverityKey } from '../../shared/security'
 import type { Actor } from '../auth/auth-service'
 import { getPrisma } from '../database/client'
+import { alertAfterProjectScan } from './alerts'
 import { checkWithOsv, collectPackages } from './package-scan'
 import { gitIgnores, scanFolder, trackedByGit, type SecretHit } from './secret-scan'
 
@@ -67,7 +68,7 @@ const running = new Set<string>()
  * Scans a project for secrets written in its files and for unprotected .env files. Read-only.
  * The result is saved as a scan with findings (masked hints and fingerprints only).
  */
-export async function scanProjectSecrets(actor: Actor, req: { projectId?: unknown } | undefined): Promise<ScanRunResult> {
+export async function scanProjectSecrets(actor: Actor | null, req: { projectId?: unknown } | undefined): Promise<ScanRunResult> {
   const p = await projectFolder(req)
   if ('error' in p) return { ok: false, error: p.error }
   const key = `secrets|${p.project.id}`
@@ -77,9 +78,11 @@ export async function scanProjectSecrets(actor: Actor, req: { projectId?: unknow
     const started = new Date()
     const folder = await scanFolder(p.root)
     const hits = [...(await envProtection(p.root, folder.envFiles)), ...folder.hits]
-    return await saveScan(actor, p.project, 'secrets', started, hits, { filesChecked: folder.filesChecked, truncated: folder.truncated, envFiles: folder.envFiles }, 'security.secretScan', {
+    const r = await saveScan(actor, p.project, 'secrets', started, hits, { filesChecked: folder.filesChecked, truncated: folder.truncated, envFiles: folder.envFiles }, 'security.secretScan', {
       files: folder.filesChecked
     })
+    if (r.ok) await alertAfterProjectScan(p.project, 'secrets', r.scanId, r.findings).catch(() => 0)
+    return r
   } finally {
     running.delete(key)
   }
@@ -89,7 +92,7 @@ export async function scanProjectSecrets(actor: Actor, req: { projectId?: unknow
  * Checks a project's packages (exact versions from its lock files) against the OSV.dev database.
  * Reads lock files only; runs nothing in the project. Needs the internet.
  */
-export async function scanProjectPackages(actor: Actor, req: { projectId?: unknown } | undefined): Promise<ScanRunResult> {
+export async function scanProjectPackages(actor: Actor | null, req: { projectId?: unknown } | undefined): Promise<ScanRunResult> {
   const p = await projectFolder(req)
   if ('error' in p) return { ok: false, error: p.error }
   const key = `packages|${p.project.id}`
@@ -107,7 +110,7 @@ export async function scanProjectPackages(actor: Actor, req: { projectId?: unkno
     } catch (e) {
       return { ok: false, error: `Could not reach the OSV.dev vulnerability database (${e instanceof Error ? e.message : String(e)}). Check the internet connection and try again. Nothing was saved.` }
     }
-    return await saveScan(
+    const r = await saveScan(
       actor,
       p.project,
       'packages',
@@ -117,6 +120,8 @@ export async function scanProjectPackages(actor: Actor, req: { projectId?: unkno
       'security.packageScan',
       { packages: list.pkgs.length, lockFiles: list.locks.length }
     )
+    if (r.ok) await alertAfterProjectScan(p.project, 'packages', r.scanId, r.findings).catch(() => 0)
+    return r
   } finally {
     running.delete(key)
   }
@@ -126,7 +131,7 @@ export async function scanProjectPackages(actor: Actor, req: { projectId?: unkno
 export type ScanTarget = { id: string; name: string; type?: 'Project' | 'Website' }
 
 export async function saveScan(
-  actor: Actor,
+  actor: Actor | null,
   project: ScanTarget,
   kind: ScanKind | 'website',
   started: Date,
@@ -157,7 +162,7 @@ export async function saveScan(
 
   const scan = await prisma.$transaction(async (tx) => {
     const s = await tx.securityScan.create({
-      data: { kind, ...owner, createdById: actor.id, startedAt: started, finishedAt: new Date(), ok: true, summary: summary as never }
+      data: { kind, ...owner, createdById: actor?.id ?? null, startedAt: started, finishedAt: new Date(), ok: true, summary: summary as never }
     })
     if (hits.length) {
       await tx.securityFinding.createMany({
@@ -176,11 +181,11 @@ export async function saveScan(
     }
     await tx.auditLog.create({
       data: {
-        actorId: actor.id,
+        actorId: actor?.id ?? null,
         action: auditAction,
         targetType: isSite ? 'Website' : 'Project',
         targetId: project.id,
-        details: { [isSite ? 'website' : 'project']: project.name, counts, ...auditDetails } as never
+        details: { [isSite ? 'website' : 'project']: project.name, counts, ...auditDetails, ...(actor ? {} : { scheduled: true }) } as never
       }
     })
     return s
