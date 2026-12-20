@@ -7,7 +7,15 @@ import type { UserDetailResult } from './user-detail'
 import type { AdminOverview, UserOverview } from './overview'
 import type { RuntimeReport } from './runtimes'
 import type { DatabaseCentreResult } from './databases'
-import type { CreateDatabaseInput, CreateDatabaseResult, ProjectDatabaseRow, TestDatabaseResult } from './project-databases'
+import type {
+  AddExternalResult,
+  CreateDatabaseInput,
+  CreateDatabaseResult,
+  ExternalDatabaseInput,
+  ExternalTestResult,
+  ProjectDatabaseRow,
+  TestDatabaseResult
+} from './project-databases'
 import type { AccountInput, FieldErrors, ProfileInput } from './validation'
 
 export interface AppInfo {
@@ -201,6 +209,8 @@ export interface IpcContract {
   'dbs:create': { request: CreateDatabaseInput; response: CreateDatabaseResult }
   'dbs:test': { request: { id: string }; response: TestDatabaseResult }
   'projects:brief': { request: void; response: Array<{ id: string; name: string }> }
+  'dbs:testExternal': { request: ExternalDatabaseInput; response: ExternalTestResult }
+  'dbs:addExternal': { request: ExternalDatabaseInput; response: AddExternalResult }
 }
 
 /** Channels still allowed while a user must change their password. */
@@ -256,7 +266,9 @@ export const IPC_ACCESS: Readonly<Record<IpcChannel, Access>> = {
   'dbs:list': 'admin',
   'dbs:create': 'admin',
   'dbs:test': 'admin',
-  'projects:brief': 'admin'
+  'projects:brief': 'admin',
+  'dbs:testExternal': 'admin',
+  'dbs:addExternal': 'admin'
 }
 
 export const IPC_CHANNELS = Object.keys(IPC_ACCESS) as IpcChannel[]

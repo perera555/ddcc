@@ -2,10 +2,16 @@ import { randomBytes } from 'node:crypto'
 import { safeStorage } from 'electron'
 import pg from 'pg'
 import {
+  SSL_MODES,
   validateDatabase,
+  validateExternal,
+  type AddExternalResult,
   type CreateDatabaseInput,
   type CreateDatabaseResult,
+  type ExternalDatabaseInput,
+  type ExternalTestResult,
   type ProjectDatabaseRow,
+  type SslMode,
   type TestDatabaseResult
 } from '../../shared/project-databases'
 import type { Actor } from '../auth/auth-service'
@@ -62,6 +68,7 @@ export async function listProjectDatabases(): Promise<ProjectDatabaseRow[]> {
     database: r.database,
     username: r.username,
     server: r.kind === 'LOCAL' ? `DDCC's server (127.0.0.1:${port ?? '—'})` : `${r.host}:${r.port}`,
+    sslMode: r.sslMode,
     projectId: r.projectId,
     projectName: r.project?.name ?? null,
     sizeBytes: sizes.get(r.database) ?? null,
@@ -161,7 +168,23 @@ export async function testProjectDatabase(raw: { id: string }): Promise<TestData
   const prisma = getPrisma()
   const row = await prisma.projectDatabase.findUnique({ where: { id: String(raw?.id ?? '') }, include: { secret: true } })
   if (!row) return { ok: false, error: 'Database not found.' }
-  if (row.kind !== 'LOCAL') return { ok: false, error: 'External databases are tested in a later step.' }
+  if (row.kind === 'EXTERNAL') {
+    const result = await tryExternal({
+      label: row.label,
+      host: row.host ?? '',
+      port: row.port ?? 5432,
+      database: row.database,
+      username: row.username,
+      password: safeStorage.decryptString(Buffer.from(row.secret.encryptedValue)),
+      sslMode: (row.sslMode ?? 'verify-full') as SslMode,
+      projectId: row.projectId
+    })
+    await prisma.projectDatabase.update({
+      where: { id: row.id },
+      data: { lastCheckedAt: new Date(), lastCheckOk: result.ok, lastCheckMessage: result.ok ? result.message : result.error }
+    })
+    return result.ok ? { ok: true, message: result.message } : { ok: false, error: result.error }
+  }
   const status = getDbStatus()
   if (status.state !== 'running' || !status.port) return { ok: false, error: 'The database is not running.' }
 
@@ -200,6 +223,140 @@ export async function testProjectDatabase(raw: { id: string }): Promise<TestData
     data: { lastCheckedAt: new Date(), lastCheckOk: ok, lastCheckMessage: message }
   })
   return ok ? { ok: true, message } : { ok: false, error: message }
+}
+
+// ─────────────────────────────── External PostgreSQL ───────────────────────────────
+
+function cleanExternal(raw: ExternalDatabaseInput): ExternalDatabaseInput {
+  return {
+    label: String(raw?.label ?? '').trim(),
+    host: String(raw?.host ?? '').trim(),
+    port: Number(raw?.port),
+    database: String(raw?.database ?? '').trim(),
+    username: String(raw?.username ?? '').trim(),
+    password: String(raw?.password ?? ''),
+    sslMode: (SSL_MODES.some((m) => m.key === raw?.sslMode) ? raw.sslMode : 'verify-full') as SslMode,
+    projectId: raw?.projectId ? String(raw.projectId) : null
+  }
+}
+
+function sslOption(mode: SslMode, host: string): pg.ClientConfig['ssl'] {
+  if (mode === 'disable') return false
+  if (mode === 'require') return { rejectUnauthorized: false }
+  return { rejectUnauthorized: true, servername: host.replace(/^\[|\]$/g, '') }
+}
+
+/** Turns driver errors into plain sentences. Never includes the password. */
+function explainConnectionError(err: unknown, host: string, port: number): string {
+  const e = err as { code?: string; message?: string }
+  const msg = e?.message ?? ''
+  if (e?.code === '28P01' || /password authentication failed/i.test(msg)) return 'The user name or password is wrong.'
+  if (e?.code === '3D000') return 'The server has no database with that name.'
+  if (e?.code === '28000') return 'The server does not allow this user to connect from here.'
+  if (e?.code === 'ECONNREFUSED') return `Nothing answered at ${host}:${port}. Check the address, the port and that the server is running.`
+  if (e?.code === 'ENOTFOUND' || e?.code === 'EAI_AGAIN') return `The host name "${host}" could not be found.`
+  if (/timeout|ETIMEDOUT/i.test(`${e?.code} ${msg}`)) return `No answer from ${host}:${port} within 8 seconds (firewall or wrong address?).`
+  if (/does not support SSL/i.test(msg)) return 'The server does not support encrypted connections. Choose "Off" only if the network is trusted.'
+  if (/self[- ]signed|certificate|altnames|UNABLE_TO_VERIFY/i.test(`${e?.code} ${msg}`)) {
+    return 'The server certificate could not be verified. Use "Required" if you trust this server, or fix its certificate.'
+  }
+  return `Could not connect: ${msg.replace(/password[^,;]*/gi, 'password …').slice(0, 200) || 'unknown error'}`
+}
+
+async function tryExternal(input: ExternalDatabaseInput): Promise<ExternalTestResult> {
+  const client = new pg.Client({
+    host: input.host.replace(/^\[|\]$/g, ''),
+    port: input.port,
+    database: input.database,
+    user: input.username,
+    password: input.password,
+    ssl: sslOption(input.sslMode, input.host),
+    connectionTimeoutMillis: 8000,
+    query_timeout: 8000
+  })
+  client.on('error', () => undefined) // a dropped connection must not crash DDCC
+  try {
+    await client.connect()
+    const r = await client.query<{ v: string; who: string; db: string }>(
+      `SELECT current_setting('server_version') AS v, current_user AS who, current_database() AS db`
+    )
+    const row = r.rows[0]
+    // Some hosted servers hide statistics views; fall back to what we asked for.
+    const ssl = await client
+      .query<{ ssl: boolean }>('SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()')
+      .then((x) => x.rows[0]?.ssl ?? null)
+      .catch(() => null)
+    const enc = ssl === null ? (input.sslMode === 'disable' ? 'not encrypted' : 'encrypted') : ssl ? 'encrypted' : 'not encrypted'
+    return { ok: true, serverVersion: row?.v ?? '?', message: `Connected as ${row?.who} to ${row?.db} (PostgreSQL ${row?.v}, ${enc}).` }
+  } catch (err) {
+    return { ok: false, error: explainConnectionError(err, input.host, input.port) }
+  } finally {
+    await client.end().catch(() => undefined)
+  }
+}
+
+/** Tests details typed in the form, before saving. Nothing is stored. */
+export async function testExternalDetails(raw: ExternalDatabaseInput): Promise<ExternalTestResult> {
+  const input = cleanExternal(raw)
+  const errors = validateExternal(input, true)
+  if (Object.keys(errors).length) return { ok: false, error: Object.values(errors)[0]! }
+  return tryExternal(input)
+}
+
+/** Saves an external connection (password encrypted), then tests it and records the result. */
+export async function addExternalDatabase(actor: Actor, raw: ExternalDatabaseInput): Promise<AddExternalResult> {
+  const input = cleanExternal(raw)
+  const fieldErrors = validateExternal(input)
+  if (Object.keys(fieldErrors).length) return { ok: false, error: 'Please correct the highlighted fields.', fieldErrors }
+  const prisma = getPrisma()
+  if (input.projectId && !(await prisma.project.findUnique({ where: { id: input.projectId } }))) {
+    return { ok: false, error: 'Project not found.', fieldErrors: { projectId: 'Project not found.' } }
+  }
+  const clash = await prisma.projectDatabase.findFirst({
+    where: { kind: 'EXTERNAL', host: input.host, port: input.port, database: input.database }
+  })
+  if (clash) return { ok: false, error: `This database is already saved as "${clash.label}".` }
+
+  // Only working details are saved (a saved connection cannot be edited yet, so a typo would be stuck).
+  const test = await tryExternal(input)
+  if (!test.ok) return { ok: false, error: `Not saved. ${test.error}` }
+  const id = await prisma.$transaction(async (tx) => {
+    const secret = await tx.secret.create({
+      data: {
+        scope: `database-external:${input.host}:${input.port}/${input.database}`,
+        name: 'password',
+        encryptedValue: new Uint8Array(encrypt(input.password))
+      }
+    })
+    const row = await tx.projectDatabase.create({
+      data: {
+        label: input.label,
+        kind: 'EXTERNAL',
+        host: input.host,
+        port: input.port,
+        database: input.database,
+        username: input.username,
+        sslMode: input.sslMode,
+        secretId: secret.id,
+        projectId: input.projectId,
+        createdById: actor.id,
+        lastCheckedAt: new Date(),
+        lastCheckOk: true,
+        lastCheckMessage: test.message
+      }
+    })
+    await tx.auditLog.create({
+      data: {
+        actorId: actor.id,
+        action: 'database.externalAdded',
+        targetType: 'ProjectDatabase',
+        targetId: row.id,
+        details: { label: input.label, host: input.host, port: input.port, database: input.database, username: input.username, sslMode: input.sslMode }
+      }
+    })
+    return row.id
+  })
+  return { ok: true, id, test }
 }
 
 export async function listProjectsBrief(): Promise<Array<{ id: string; name: string }>> {

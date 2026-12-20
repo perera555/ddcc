@@ -1,6 +1,6 @@
 # DDCC – Development Progress Report
 
-_Last updated: 2026-12-19_
+_Last updated: 2026-12-20_
 
 ## Phase status
 | Phase | Status |
@@ -8,7 +8,7 @@ _Last updated: 2026-12-19_
 | 1 – Architecture and foundation | ✅ Complete (2026-12-19) |
 | 2 – Self-contained Windows installation | ⏸ Paused: `electron-builder` download keeps failing on the slow connection (ECONNRESET ×2). Config, icon and licence notices are ready. |
 | 8 – Administrator and FREE/PAID user management | ✅ All 6 steps done (2026-12-19). Left for later phases: device-limit check at sign-in (with computer sync), storage/build counters (with those features) |
-| 3 – Local runtime and database management | 🟡 Started: steps 1–3 of 5 done |
+| 3 – Local runtime and database management | 🟡 Started: steps 1–4 of 5 done |
 | 4–7, 9–17 | ⬜ Not started |
 
 ### Phase 3 steps (small pieces)
@@ -17,7 +17,7 @@ _Last updated: 2026-12-19_
 | 1 | Runtime detection (read-only): Node.js, npm, pnpm, Yarn, Git, Python, PHP, Java, .NET SDK, Docker, via the command allowlist | ✅ Done – smoke test pass |
 | 2 | Database centre: databases on the bundled PostgreSQL, size, connections, health | ✅ Done – smoke test pass |
 | 3 | Per-project databases with their own login (stored encrypted) | ✅ Done – smoke test pass |
-| 4 | External PostgreSQL: connection test, credentials encrypted | ⬜ |
+| 4 | External PostgreSQL: connection test, credentials encrypted | ✅ Done – smoke test pass |
 | 5 | Runtime health and guided install / repair (always asks first) | ⬜ |
 
 ### Phase 8 steps (small pieces)
@@ -90,6 +90,7 @@ _Last updated: 2026-12-19_
 - **System tab → Runtimes on this computer** (administrators): installed version, location and purpose of Node.js, npm, pnpm, Yarn, Git, Python, PHP, Java, .NET SDK and Docker, plus the runtimes inside DDCC (Node.js, PostgreSQL). Explains problems in plain words (e.g. Microsoft Store Python shortcut, .NET runtime without SDK). Read-only. On this PC: Node.js 24.18.1, npm 11.16.0, Git 2.49.0, Python 3.13.3, Java 23.0.2 found; pnpm, Yarn, PHP, Docker not found; .NET runtime only (no SDK).
 - **Databases tab → Database centre** (administrators, read-only): PostgreSQL version, address, running since, connections; 8 health checks with plain explanations (responds, this computer only, password required, connections, structure up to date, memory cache, long-running queries, disk space); databases with size and connections (DDCC's own marked as system); applied structure updates (migrations) and any not applied; DDCC's tables with estimated rows and size. Only SELECT queries on PostgreSQL's system views; the database password is never read into the page.
 - **Project databases** (Databases tab → Project databases): create a database on DDCC's server for a project (optional link to a project). Each gets its own login `<name>_user` that owns only that database: no superuser, cannot create databases or logins, connection limit 20, and cannot open DDCC's data (`ddcc`), `postgres`, or other projects' databases (CONNECT revoked from everyone else). Password: 32 random characters, stored DPAPI-encrypted in `Secret`, never sent to the UI. Names validated (lowercase, reserved names refused); an existing database or login with the same name blocks creation. If creation fails halfway, only what was just created (empty) is removed. "Test login" signs in with the project's login and confirms it cannot open DDCC's data; result saved. Audit-logged. Deleting a project database is not offered (no automatic or casual deletion; it comes with backups in Phase 16). New table `ProjectDatabase` (migration `20261220000000_project_databases`, additive only).
+- **External PostgreSQL** (Databases tab → Connect external): save a connection to a PostgreSQL server elsewhere (e.g. a hosting provider). DDCC never creates or changes anything on that server. Fields: name, host, port, database, user, password, encryption (Off / Required / Required and verified, default verified) and optional project. "Test connection" connects with 8-second limits and reports the server version and whether the link is encrypted; failures are explained in plain words (wrong user or password, no such database, user not allowed, nothing answering, unknown host, no answer, server without encryption, certificate not trusted) and never include the password. Only details that pass the test can be saved (saved connections cannot be edited yet). Password stored DPAPI-encrypted; the same server/database cannot be saved twice; a warning shows when encryption is off for a non-local host. Saved connections appear in the list as "External" with their server and encryption and can be re-tested. Audit-logged without the password.
 - Project code errors with fix buttons: not built. Needs project import (Phase 4) first; fixes will show the exact change and ask before writing any file.
 - Limits: `limitDenied()` checks a limit before something is created (tested with projects). The features that create projects, devices, builds and stored files arrive in later phases; each will call it, so limits apply as those features appear. Storage and build counters do not exist yet.
 
@@ -142,8 +143,9 @@ _Last updated: 2026-12-19_
   - Runtimes: a command outside the allowlist is refused without running anything; versions parsed (Git, Java, Python formats); .NET runtime-only explained; refused when signed out and for normal users; 10 runtimes reported in under 30 s (about 3 s here); Node.js, npm (a .cmd launcher) and Git detected with versions; every missing runtime has an explanation; bundled Node.js and PostgreSQL versions correct; System tab shows Node.js as installed. Pass (2026-12-19).
   - Database centre: refused when signed out and for normal users; database password and hashes never in the result; server on 127.0.0.1, version 18.x; ddcc database marked system with size and connections; postgres marked system; responds / this computer only / password required / structure up to date all pass; 8 checks with explanations; migration list equals the shipped files with none pending; core tables listed; Databases tab shows the ddcc database and a passing local-only check. Pass (2026-12-20).
   - Project databases: refused when signed out and for normal users; invalid, injection-like and reserved names, short label and unknown project refused; database created and linked to a project; duplicate name refused; a leftover login with the same name blocks creation (no database created); password 32 characters and not stored in plain text; login is not superuser, cannot create databases or logins, owns its database; the login opens its own database but NOT `ddcc`, `postgres` or another project's database, and not with a wrong password; list shows login, project and size without any password; Test login passes and is recorded; audit-logged; database centre lists it as a project database; Databases tab shows it with ✓ OK. Pass (2026-12-20).
+  - External PostgreSQL (DDCC's own server used as the "other" server): connection test succeeds and reports PostgreSQL 18 and "not encrypted"; wrong password, closed port, missing database, encryption required on a server without it, and unknown host each explained in plain words, with the password never in the message; invalid host and port 0 refused; a connection with a wrong password is not saved; correct one saved with a passing check; same database refused a second time; password not stored in plain text; list shows it as External without the password; re-test passes; audit entry without the password; refused when signed out; Databases tab lists it and the Connect external dialog opens. Pass (2026-12-20).
 - Seen during testing: the real DDCC (opened by the user) and the test ran at the same time without conflict; the real one moved to port 54330 automatically.
 - Fixed: two garbled characters in the setup wizard ("·" and "…"), caused by a PowerShell edit. Source files must be edited with UTF-8-safe tools only.
 
 ## Next step
-Phase 3 step 4 (external PostgreSQL: save a connection with the password encrypted, test it), or resume Phase 2 when the internet connection is stable: `npm install -D --save-exact electron-builder@26.18.0` with the retry flags.
+Phase 3 step 5 (runtime health and guided install / repair: show what is missing or broken and offer the official installer or fix, always asking first). Or resume Phase 2 when the internet connection is stable: `npm install -D --save-exact electron-builder@26.18.0` with the retry flags.

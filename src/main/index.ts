@@ -21,7 +21,14 @@ import { getUserDetail } from './users/user-detail'
 import { adminOverview, markNotificationsRead, userOverview } from './users/overview'
 import { detectRuntimes } from './system/runtimes'
 import { inspectDatabases } from './database/inspector'
-import { createLocalDatabase, listProjectDatabases, listProjectsBrief, testProjectDatabase } from './database/project-databases'
+import {
+  addExternalDatabase,
+  createLocalDatabase,
+  listProjectDatabases,
+  listProjectsBrief,
+  testExternalDetails,
+  testProjectDatabase
+} from './database/project-databases'
 
 let mainWindow: BrowserWindow | null = null
 
@@ -845,7 +852,7 @@ async function smokeTestUserDetail(win: BrowserWindow): Promise<string[]> {
 async function screenshot(win: BrowserWindow, name: string): Promise<void> {
   const dir = process.env['DDCC_SCREENSHOT_DIR']
   if (!dir) return
-  const { writeFileSync } = await import('node:fs')
+  const { mkdirSync, writeFileSync } = await import('node:fs')
   // A covered window is not repainted, so a capture could show an old frame: force a fresh paint.
   win.webContents.invalidate()
   await new Promise((r) => setTimeout(r, 800))
@@ -854,7 +861,10 @@ async function screenshot(win: BrowserWindow, name: string): Promise<void> {
     win.webContents.capturePage().catch(() => null),
     new Promise<null>((r) => setTimeout(() => r(null), 5000))
   ])
-  if (image) writeFileSync(join(dir, `${name}.png`), image.toPNG())
+  if (image) {
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, `${name}.png`), image.toPNG())
+  }
   else console.log(`[smoke] screenshot ${name} skipped (window could not be captured)`)
 }
 
@@ -1189,6 +1199,60 @@ async function smokeTestProjectDatabases(win: BrowserWindow): Promise<string[]> 
   await screenshot(win, 'project-databases')
   await call('auth:logout')
 
+  // ── Step 4: external PostgreSQL. DDCC's own server stands in for "another server". ──
+  await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+  const ext = {
+    label: 'Hosted shop', host: '127.0.0.1', port: getDbStatus().port, database: 'shop_db', username: 'shop_db_user',
+    password, sslMode: 'disable', projectId: null
+  }
+  const tryExt = async (patch: object): Promise<any> => (await call('dbs:testExternal', { ...ext, ...patch })).data
+  const good = await tryExt({})
+  expect(good?.ok === true && /PostgreSQL 18/.test(good.message) && /not encrypted/.test(good.message), `external test failed: ${JSON.stringify(good)}`)
+  const wrongPw = await tryExt({ password: 'Wr0ng-Secret-123' })
+  expect(wrongPw?.ok === false && /password is wrong/.test(wrongPw.error) && !wrongPw.error.includes('Wr0ng-Secret-123'), `wrong password not explained: ${JSON.stringify(wrongPw)}`)
+  expect(/Nothing answered/.test((await tryExt({ port: 1 }))?.error ?? ''), 'closed port not explained')
+  expect(/no database with that name/.test((await tryExt({ database: 'nope_db' }))?.error ?? ''), 'missing database not explained')
+  expect(/does not support encrypted/.test((await tryExt({ sslMode: 'require' }))?.error ?? ''), 'SSL-required against a non-SSL server not explained')
+  expect(/could not be found/.test((await tryExt({ host: 'no-such-host.invalid' }))?.error ?? ''), 'unknown host not explained')
+  expect((await tryExt({ host: 'bad host!' }))?.ok === false && (await tryExt({ port: 0 }))?.ok === false, 'invalid host or port accepted')
+
+  const notSaved = await call('dbs:addExternal', { ...ext, password: 'Wr0ng-Secret-123' })
+  expect(notSaved.data?.ok === false && /Not saved/.test(notSaved.data.error), 'connection with a wrong password was saved')
+  const added = await call('dbs:addExternal', ext)
+  expect(added.data?.ok === true && added.data.test.ok === true, `add external failed: ${JSON.stringify(added)}`)
+  expect((await call('dbs:addExternal', { ...ext, label: 'Again' })).data?.ok === false, 'same external database saved twice')
+  const extRow = await prisma.projectDatabase.findUniqueOrThrow({ where: { id: added.data?.id }, include: { secret: true } })
+  expect(extRow.kind === 'EXTERNAL' && extRow.sslMode === 'disable' && extRow.lastCheckOk === true, 'external row wrong')
+  expect(!Buffer.from(extRow.secret.encryptedValue).toString('latin1').includes(password), 'external password stored in plain text')
+  const extList = (await call('dbs:list')).data
+  expect(!JSON.stringify(extList).includes(password) && extList.some((d: any) => d.kind === 'EXTERNAL' && d.server.startsWith('127.0.0.1:')), 'external row missing or password exposed')
+  expect((await call('dbs:test', { id: extRow.id })).data?.ok === true, 'saved external connection does not test OK')
+  const extAudit = await prisma.auditLog.findFirst({ where: { action: 'database.externalAdded', targetId: extRow.id } })
+  expect(!!extAudit && !JSON.stringify(extAudit.details).includes(password), 'external add not audit-logged or logs the password')
+  await win.webContents.reload()
+  let extShown = false
+  for (let i = 0; i < 120 && !extShown; i++) {
+    await new Promise((r) => setTimeout(r, 250))
+    extShown = await win.webContents.executeJavaScript(`(() => {
+      const tab = [...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'Databases');
+      if (tab && !document.querySelector('[data-testid=database-panel]')) tab.click();
+      const rows = [...document.querySelectorAll('[data-testid="project-databases"] tr')].map(r => r.textContent ?? '');
+      return rows.some(t => t.includes('Hosted shop') && t.includes('External'));
+    })()`)
+  }
+  expect(extShown, 'Databases tab does not list the external connection')
+  await screenshot(win, 'external-database')
+  const dialogOpens = await win.webContents.executeJavaScript(`(async () => {
+    const btn = [...document.querySelectorAll('button')].find(b => b.textContent?.includes('Connect external'));
+    btn?.click();
+    await new Promise(r => setTimeout(r, 400));
+    return !!document.querySelector('[data-testid="external-database"]');
+  })()`)
+  expect(dialogOpens, 'Connect external dialog does not open')
+  await screenshot(win, 'external-dialog')
+  await call('auth:logout')
+  expect(!(await call('dbs:testExternal', ext)).ok, 'external test allowed while signed out')
+
   console.log(`SMOKE_PROJECTDB ${failures.length ? 'issues' : 'ok'}`)
   return failures
 }
@@ -1361,6 +1425,8 @@ function registerHandlers(): void {
   handle('dbs:create', (req, { actor }) => createLocalDatabase(actor!, req))
   handle('dbs:test', (req) => testProjectDatabase(req))
   handle('projects:brief', () => listProjectsBrief())
+  handle('dbs:testExternal', (req) => testExternalDetails(req))
+  handle('dbs:addExternal', (req, { actor }) => addExternalDatabase(actor!, req))
 }
 
 // Stop PostgreSQL cleanly before DDCC exits.
