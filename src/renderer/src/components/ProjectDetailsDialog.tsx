@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { formatBytes } from '../../../shared/overview'
 import { APP_ROLES, APP_ROLE_LABELS, type AppRoleKey, type CodeCheckView, type CodeProblem, type DataPreview, type DataSourcesView, type ProjectAppDetail, type ProjectDetail } from '../../../shared/projects'
-import type { GitProjectView } from '../../../shared/git'
+import type { GitCommitWarning, GitProjectView, GitRepoView } from '../../../shared/git'
 import type { InstallPlan, ProjectRun, ProjectStepState, RunningApp } from '../../../shared/runner'
 import { callBackend } from '../lib/backend'
 
@@ -1037,6 +1037,142 @@ function ProjectRunBar(props: { projectId: string }) {
   )
 }
 
+/** Phase 9 step 2: tick the files, write a message, commit; warnings about secrets first. */
+function CommitBox(props: { projectId: string; repo: GitRepoView; onDone: () => void }) {
+  const r = props.repo
+  const paths = [...new Set(r.changes.map((c) => c.path))]
+  const [picked, setPicked] = useState<string[]>([])
+  const [message, setMessage] = useState('')
+  const [name, setName] = useState('')
+  const [email, setEmail] = useState('')
+  const [warnings, setWarnings] = useState<GitCommitWarning[] | null>(null)
+  const [busy, setBusy] = useState(false)
+  const [msg, setMsg] = useState<{ text: string; error: boolean } | null>(null)
+  const [needIdentity, setNeedIdentity] = useState(!r.identity)
+  useEffect(() => {
+    setPicked((p) => p.filter((x) => paths.includes(x)))
+    setNeedIdentity(!r.identity)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [r])
+  const toggle = (p: string): void => {
+    setWarnings(null)
+    setPicked((cur) => (cur.includes(p) ? cur.filter((x) => x !== p) : [...cur, p]))
+  }
+  const commit = async (acceptWarnings: boolean): Promise<void> => {
+    setBusy(true)
+    setMsg(null)
+    const res = await callBackend('git:commit', {
+      projectId: props.projectId,
+      repo: r.path,
+      files: picked,
+      message,
+      acceptWarnings,
+      ...(needIdentity ? { identity: { name, email } } : {})
+    })
+    setBusy(false)
+    if (!res.ok) return setMsg({ text: res.error, error: true })
+    const d = res.data
+    if (!d.ok) {
+      if (d.warnings) setWarnings(d.warnings)
+      if (d.needIdentity) setNeedIdentity(true)
+      return setMsg({ text: d.error, error: true })
+    }
+    setWarnings(null)
+    setPicked([])
+    setMessage('')
+    setMsg({ text: `Committed ${d.short}.`, error: false })
+    props.onDone()
+  }
+  const stateOf = (p: string): string =>
+    r.changes
+      .filter((c) => c.path === p)
+      .map((c) => c.state + (c.staged ? ' (staged)' : ''))
+      .join(', ')
+  return (
+    <div data-testid="git-commit">
+      {paths.length > 0 && (
+        <div className="mb-1 flex gap-2">
+          <button className="text-sky-300 hover:underline" onClick={() => (setWarnings(null), setPicked(paths))} data-testid="git-tick-all">
+            Tick all
+          </button>
+          <button className="text-sky-300 hover:underline" onClick={() => (setWarnings(null), setPicked([]))}>
+            Untick all
+          </button>
+          {r.changesTotal > r.changes.length && <span className="text-slate-500">(first {r.changes.length} shown)</span>}
+        </div>
+      )}
+      <ul className="max-h-40 space-y-0.5 overflow-auto">
+        {paths.map((p) => {
+          const st = stateOf(p)
+          return (
+            <li key={p}>
+              <label className="flex cursor-pointer gap-2">
+                <input type="checkbox" checked={picked.includes(p)} onChange={() => toggle(p)} disabled={st.includes('conflict')} data-testid="git-file" data-path={p} />
+                <span className={`w-28 shrink-0 ${st.includes('conflict') ? 'text-red-300' : st.startsWith('untracked') ? 'text-slate-500' : 'text-amber-300'}`}>{st}</span>
+                <span className="font-mono break-all text-slate-300">{p}</span>
+              </label>
+            </li>
+          )
+        })}
+      </ul>
+      {paths.length > 0 && (
+        <div className="mt-2 space-y-2">
+          <textarea
+            className={`${input} h-16 text-xs`}
+            placeholder="Commit message: what changed and why"
+            value={message}
+            maxLength={5000}
+            onChange={(e) => setMessage(e.target.value)}
+            data-testid="git-message"
+          />
+          {needIdentity && (
+            <div className="grid gap-2 sm:grid-cols-2">
+              <p className="text-slate-400 sm:col-span-2">Git does not know who is committing on this computer. This name and email are written into the commit (visible to anyone who sees the repository).</p>
+              <input className={`${input} text-xs`} placeholder="Name" value={name} onChange={(e) => setName(e.target.value)} data-testid="git-name" />
+              <input className={`${input} text-xs`} placeholder="Email" value={email} onChange={(e) => setEmail(e.target.value)} data-testid="git-email" />
+            </div>
+          )}
+          {warnings && warnings.length > 0 && (
+            <div className="rounded-md border border-red-500/50 bg-red-950/40 p-2" data-testid="git-warnings">
+              <p className="font-semibold text-red-200">These look like secrets. Anyone who can see the repository can read them, also after a later deletion (it stays in the history).</p>
+              <ul className="mt-1 space-y-0.5">
+                {warnings.map((w, i) => (
+                  <li key={i}>
+                    <span className="font-mono text-slate-200">
+                      {w.file}
+                      {w.line ? `:${w.line}` : ''}
+                    </span>{' '}
+                    – <span className="text-slate-300">{w.why}</span>
+                  </li>
+                ))}
+              </ul>
+              <div className="mt-2 flex gap-2">
+                <button className="btn-secondary text-xs" onClick={() => setWarnings(null)}>
+                  Go back and untick them
+                </button>
+                <button className="btn-secondary border-red-500/60 text-xs text-red-200" onClick={() => void commit(true)} disabled={busy} data-testid="git-commit-anyway">
+                  Commit anyway
+                </button>
+              </div>
+            </div>
+          )}
+          <div className="flex items-center gap-2">
+            <button className="btn-primary text-xs" disabled={busy || picked.length === 0 || !message.trim()} onClick={() => void commit(false)} data-testid="git-commit-button">
+              {busy ? 'Committing…' : `Commit ${picked.length} file(s)`}
+            </button>
+            <span className="text-slate-500">Only the ticked files are committed. Nothing is sent to GitHub.</span>
+          </div>
+        </div>
+      )}
+      {msg && (
+        <p className={`mt-1 ${msg.error ? 'text-red-300' : 'text-emerald-300'}`} data-testid="git-commit-message">
+          {msg.text}
+        </p>
+      )}
+    </div>
+  )
+}
+
 /** Phase 9 step 1: the project's Git repositories – branch, changes, history, remotes (read-only). */
 function GitSection(props: { projectId: string }) {
   const [v, setV] = useState<GitProjectView | null>(null)
@@ -1098,15 +1234,7 @@ function GitSection(props: { projectId: string }) {
                     <div className="mb-1 text-slate-400" data-testid="git-changes-count">
                       {r.changesTotal === 0 ? 'No changes since the last commit.' : `${r.changesTotal} change(s) not committed:`}
                     </div>
-                    <ul className="max-h-40 space-y-0.5 overflow-auto">
-                      {r.changes.map((c, i) => (
-                        <li key={`${c.path}-${c.staged}-${i}`} className="flex gap-2">
-                          <span className={`w-20 shrink-0 ${c.state === 'conflict' ? 'text-red-300' : c.state === 'untracked' ? 'text-slate-500' : 'text-amber-300'}`}>{c.state}</span>
-                          <span className="font-mono break-all text-slate-300">{c.path}</span>
-                          {c.staged && <span className="text-slate-500">(staged)</span>}
-                        </li>
-                      ))}
-                    </ul>
+                    <CommitBox projectId={props.projectId} repo={r} onDone={() => void load()} />
                   </div>
                   <div>
                     <div className="mb-1 text-slate-400">Recent history</div>

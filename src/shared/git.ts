@@ -5,6 +5,8 @@ export interface GitChange {
   /** what changed, in words: modified, added, deleted, renamed, untracked, conflict … */
   state: string
   staged: boolean
+  /** the old name of a renamed or copied file */
+  from?: string
 }
 
 export interface GitCommitRow {
@@ -35,6 +37,8 @@ export interface GitRepoView {
   /** settings in this repository that would make Git run programs: DDCC does not run Git here */
   blocked: string[]
   error: string | null
+  /** who commits are made as (Git's user.name / user.email); null = not set, so DDCC asks */
+  identity: { name: string; email: string } | null
 }
 
 export interface GitProjectView {
@@ -44,3 +48,26 @@ export interface GitProjectView {
   /** project folders that are not inside any Git repository */
   notInGit: string[]
 }
+
+/** Something in the chosen files that should not usually be committed. Secrets are never shown, only a masked hint. */
+export interface GitCommitWarning {
+  file: string
+  line: number
+  why: string
+}
+
+export interface GitCommitRequest {
+  projectId: string
+  /** the repository folder, as listed by git:project */
+  repo: string
+  files: string[]
+  message: string
+  /** the administrator has seen the warnings and still wants to commit */
+  acceptWarnings?: boolean
+  /** only when the repository has no Git user.name / user.email */
+  identity?: { name: string; email: string }
+}
+
+export type GitCommitResult =
+  | { ok: true; hash: string; short: string }
+  | { ok: false; error: string; warnings?: GitCommitWarning[]; needIdentity?: boolean }

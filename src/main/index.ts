@@ -37,7 +37,7 @@ import { backupsView, pickBackupFolder, inspectBackup, restoreBackup, runBackupN
 import { resourcesView, startResourceMonitor, stopResourceMonitor } from './resources/monitor'
 import { saveResourceLimits } from './resources/resource-alerts'
 import { cleanupItems, exportStorageReport, startStorageScan, storageState } from './resources/storage'
-import { projectGit } from './git/git'
+import { commitFiles, projectGit } from './git/git'
 import { appOutput, appStatus, installApp, installPlan, openApp, projectRunStatus, runningOverview, saveRunSettings, startApp, startProject, stopAllApps, stopApp, stopEverything, stopProject } from './runner/app-runner'
 import { detectRuntimes, getFixPlan, listInstallJobs, openDownloadPage, startInstall } from './system/runtimes'
 import { inspectDatabases } from './database/inspector'
@@ -4410,6 +4410,171 @@ async function smokeTestGitView(win: BrowserWindow): Promise<string[]> {
   return failures
 }
 
+/** Phase 9 step 2: committing chosen files – only those files, hooks never run, warnings before secrets. */
+async function smokeTestGitCommit(win: BrowserWindow): Promise<string[]> {
+  const failures: string[] = []
+  const call = (channel: string, req?: unknown): Promise<any> =>
+    win.webContents.executeJavaScript(`window.ddcc.invoke(${JSON.stringify(channel)}, ${JSON.stringify(req ?? null)})`)
+  const expect = (cond: boolean, msg: string): void => {
+    if (!cond) failures.push(msg)
+  }
+  const fs = await import('node:fs')
+  const { execFileSync } = await import('node:child_process')
+  const { tmpdir } = await import('node:os')
+  const { randomBytes } = await import('node:crypto')
+  const { findOnPath } = await import('./core/safe-exec')
+  const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms))
+  const git = findOnPath('git')
+  if (!git) {
+    console.log('SMOKE_GITCOMMIT issues')
+    return ['git not installed on the test computer']
+  }
+  const base = join(tmpdir(), `ddcc-gitcommit-${process.pid}`)
+  const repo = join(base, 'commit-app')
+  const marker = join(base, 'HOOK-RAN.txt')
+  fs.mkdirSync(repo, { recursive: true })
+  // No personal Git settings during the test: DDCC must ask who is committing.
+  const emptyGlobal = join(base, 'empty-gitconfig')
+  fs.writeFileSync(emptyGlobal, '')
+  const savedEnv = { g: process.env['GIT_CONFIG_GLOBAL'], s: process.env['GIT_CONFIG_NOSYSTEM'] }
+  process.env['GIT_CONFIG_GLOBAL'] = emptyGlobal
+  process.env['GIT_CONFIG_NOSYSTEM'] = '1'
+  const g = (...args: string[]): string =>
+    execFileSync(git, ['-c', 'user.name=Setup', '-c', 'user.email=setup@example.invalid', '-c', 'init.defaultBranch=main', '-c', 'core.hooksPath=NUL', ...args], { cwd: repo, encoding: 'utf8', windowsHide: true })
+  const put = (rel: string, data: string): void => {
+    fs.mkdirSync(dirname(join(repo, rel)), { recursive: true })
+    fs.writeFileSync(join(repo, rel), data)
+  }
+  try {
+    g('init')
+    put('package.json', JSON.stringify({ name: 'commit-app', version: '1.0.0' }))
+    for (const f of ['a.js', 'd.js', 'r1.js', 'x.js', 'staged.js']) put(f, `// ${f}\nexport const v = 1\n`)
+    put('.gitignore', 'node_modules\n')
+    g('add', '-A')
+    g('commit', '-m', 'Start')
+    put('a.js', 'export const v = 2\n')
+    put('b.js', 'export const b = 1\n')
+    fs.rmSync(join(repo, 'd.js'))
+    g('mv', 'r1.js', 'r2.js')
+    put('x.js', 'export const v = 3\n')
+    put('[x].js', 'export const literal = true\n')
+    put('staged.js', 'export const staged = 2\n')
+    g('add', 'staged.js')
+    const secretValue = randomBytes(12).toString('hex')
+    put('config.js', `export const settings = { password: "${secretValue}" }\n`)
+    put('.env', `DB_PASSWORD=${secretValue}\n`)
+    // Hooks of every kind must never run.
+    const hook = `#!/bin/sh\necho ran > "${marker.replace(/\\/g, '/')}"\n`
+    put('.git/hooks/pre-commit', hook)
+    put('.git/hooks/commit-msg', hook)
+    put('.husky/pre-commit', hook)
+    g('config', 'core.hooksPath', '.husky')
+
+    await call('auth:logout')
+    await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+    const id = (await call('projects:add', { path: repo, name: 'Git Commit' })).data?.id
+    const head = (): string => g('rev-parse', 'HEAD').trim()
+    const commit = async (files: string[], message: string, extra: Record<string, unknown> = {}): Promise<any> => (await call('git:commit', { projectId: id, repo, files, message, ...extra })).data
+    const who = { identity: { name: 'Test Committer', email: 'committer@example.invalid' } }
+
+    await call('auth:logout')
+    await call('auth:login', { mode: 'user', login: 'expiring', password: 'Us3r-Passw0rd!' })
+    expect(!(await call('git:commit', { projectId: id, repo, files: ['a.js'], message: 'x', ...who })).ok, 'a user committed')
+    await call('auth:logout')
+    await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+
+    const v = (await call('git:project', { projectId: id })).data?.repos?.[0]
+    const ren = v?.changes.find((c: any) => c.path === 'r2.js')
+    expect(v?.identity === null && ren?.state === 'renamed' && ren.from === 'r1.js', `view before commit wrong: ${JSON.stringify(v && { identity: v.identity, ren })}`)
+
+    const start = head()
+    expect(!(await commit([], 'msg')).ok, 'commit with no files accepted')
+    expect(!(await commit(['a.js'], '   ', who)).ok, 'empty message accepted')
+    const noWho = await commit(['a.js'], 'msg')
+    expect(!noWho.ok && noWho.needIdentity === true, `missing identity not asked: ${JSON.stringify(noWho)}`)
+    expect(!(await commit(['a.js'], 'msg', { identity: { name: 'X', email: 'not-an-email' } })).ok, 'bad email accepted')
+    const gone = await commit(['a.js', 'nope.js'], 'msg', who)
+    expect(!gone.ok && /nope\.js/.test(gone.error), `unchanged file accepted: ${JSON.stringify(gone)}`)
+    const outside = (await call('git:commit', { projectId: id, repo: base, files: ['a.js'], message: 'm', ...who })).data
+    expect(!outside.ok, 'a folder outside the project was accepted')
+    expect(head() === start, 'a refused commit still committed')
+
+    const ok1 = await commit(['a.js', 'b.js', 'r2.js', 'd.js', '[x].js'], 'Second\n\nBody line', who)
+    expect(ok1?.ok && ok1.short.length === 7 && head() !== start, `commit failed: ${JSON.stringify(ok1)}`)
+    const names = g('show', '--name-status', '--format=%an|%ae|%s', 'HEAD').trim().split('\n').filter(Boolean)
+    const files = names.slice(1).map((l) => l.replace(/\t/g, ' ')).sort().join(',')
+    expect(names[0] === 'Test Committer|committer@example.invalid|Second', `author or message wrong: ${names[0]}`)
+    expect(files === 'A [x].js,A b.js,D d.js,M a.js,R100 r1.js r2.js', `committed files wrong: ${files}`)
+    const left = g('status', '--porcelain').split('\n').map((l) => l.trim()).filter(Boolean).sort().join(',')
+    expect(/M\s+staged\.js/.test(left) && /M\s+x\.js/.test(left) && /\?\? config\.js/.test(left) && /\?\? \.env/.test(left), `other work touched: ${left}`)
+
+    const warn = await commit(['config.js', '.env'], 'Add settings', who)
+    expect(!warn.ok && warn.warnings?.some((w: any) => w.file === '.env') && warn.warnings?.some((w: any) => w.file === 'config.js' && w.line === 1), `no warnings: ${JSON.stringify(warn)}`)
+    expect(!JSON.stringify(warn).includes(secretValue), 'a warning showed the secret')
+    const before = head()
+    expect(before === ok1?.hash, 'commit happened despite warnings')
+    const ok2 = await commit(['config.js'], 'Add settings', { ...who, acceptWarnings: true })
+    expect(ok2?.ok && head() !== before, `commit after accepting warnings failed: ${JSON.stringify(ok2)}`)
+    expect(!fs.existsSync(marker), 'a Git hook ran')
+    const audit = await (await import('./database/client')).getPrisma().auditLog.findMany({ where: { action: 'git.commit', targetId: id } })
+    expect(audit.length === 2 && (audit.some((a: any) => a.details?.warningsAccepted === 1)), `audit wrong: ${audit.length}`)
+
+    // UI: tick x.js, write a message, commit (identity entered on screen).
+    const prisma = (await import('./database/client')).getPrisma()
+    const slug = (await prisma.project.findUniqueOrThrow({ where: { id } })).slug
+    await win.webContents.reload()
+    let ready = false
+    for (let i = 0; i < 360 && !ready; i++) {
+      await sleep(250)
+      ready = await win.webContents.executeJavaScript(`(() => {
+        const tab = [...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'Projects');
+        if (tab && !document.querySelector('[data-testid=projects-panel]')) tab.click();
+        const card = document.querySelector('[data-testid=project-row-${slug}]');
+        if (card && !document.querySelector('[data-testid=project-details]')) card.querySelector('[data-testid=project-open]')?.click();
+        return !!document.querySelector('[data-testid=project-details] [data-testid=git-file][data-path="x.js"]');
+      })()`)
+    }
+    await win.webContents.executeJavaScript(`(() => {
+      const set = (el, v) => { const p = Object.getPrototypeOf(el); Object.getOwnPropertyDescriptor(p, 'value').set.call(el, v); el.dispatchEvent(new Event('input', { bubbles: true })); };
+      document.querySelector('[data-testid=git-file][data-path="x.js"]').click();
+      set(document.querySelector('[data-testid=git-message]'), 'Change x from the screen');
+      set(document.querySelector('[data-testid=git-name]'), 'Screen User');
+      set(document.querySelector('[data-testid=git-email]'), 'screen@example.invalid');
+    })()`)
+    await sleep(300)
+    await win.webContents.executeJavaScript(`document.querySelector('[data-testid=git-commit-button]').click()`)
+    let shown = ''
+    for (let i = 0; i < 80 && !/Committed/.test(shown); i++) {
+      await sleep(250)
+      shown = await win.webContents.executeJavaScript(`document.querySelector('[data-testid=git-commit-message]')?.textContent ?? ''`)
+    }
+    const last = g('log', '-1', '--format=%an|%s', '--name-only').trim().split('\n').filter(Boolean).join('|')
+    expect(/Committed [0-9a-f]{7}/.test(shown) && last === 'Screen User|Change x from the screen|x.js', `UI commit wrong: "${shown}" / ${last}`)
+    await screenshot(win, 'git-commit')
+    await call('auth:logout')
+  } finally {
+    if (savedEnv.g === undefined) delete process.env['GIT_CONFIG_GLOBAL']
+    else process.env['GIT_CONFIG_GLOBAL'] = savedEnv.g
+    if (savedEnv.s === undefined) delete process.env['GIT_CONFIG_NOSYSTEM']
+    else process.env['GIT_CONFIG_NOSYSTEM'] = savedEnv.s
+    const unlock = (dir: string): void => {
+      for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+        const f = join(dir, e.name)
+        if (e.isDirectory()) unlock(f)
+        else fs.chmodSync(f, 0o666)
+      }
+    }
+    try {
+      unlock(base)
+      fs.rmSync(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 })
+    } catch (e) {
+      console.log(`git commit: test folder not removed: ${(e as Error).message}`)
+    }
+  }
+  console.log(`SMOKE_GITCOMMIT ${failures.length ? 'issues' : 'ok'}`)
+  return failures
+}
+
 /** Phase 4 step 4: loading project data (SQL files, Prisma migrations) with preview and approval. */
 async function smokeTestProjectData(win: BrowserWindow): Promise<string[]> {
   const failures: string[] = []
@@ -6604,6 +6769,7 @@ async function smokeTestDatabase(win: BrowserWindow): Promise<string[]> {
   if (restarted.state === 'running' && want('Storage')) failures.push(...(await smokeTestStorage(win)).map((f) => `storage: ${f}`))
   if (restarted.state === 'running' && want('Cleanup')) failures.push(...(await smokeTestCleanup(win)).map((f) => `cleanup: ${f}`))
   if (restarted.state === 'running' && want('GitView')) failures.push(...(await smokeTestGitView(win)).map((f) => `git view: ${f}`))
+  if (restarted.state === 'running' && want('GitCommit')) failures.push(...(await smokeTestGitCommit(win)).map((f) => `git commit: ${f}`))
 
   const stoppedAgain = await stopDatabase()
   if (stoppedAgain.state !== 'stopped') failures.push('database did not stop after restart')
@@ -6757,6 +6923,7 @@ function registerHandlers(): void {
   handle('storage:export', (req, { actor }) => exportStorageReport(actor!, req))
   handle('storage:cleanup', (req, { actor }) => cleanupItems(actor!, req))
   handle('git:project', (req, { actor }) => projectGit(actor!, req))
+  handle('git:commit', (req, { actor }) => commitFiles(actor!, req))
   handle('runner:stopAll', (_req, { actor }) => stopEverything(actor!))
   handle('security:report', (_req, { actor }) => securityReport(actor!))
   handle('security:audit', (req) => auditLog(req))

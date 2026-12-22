@@ -1,11 +1,13 @@
 import { spawn } from 'node:child_process'
-import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs'
+import { randomBytes } from 'node:crypto'
+import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
-import type { GitChange, GitCommitRow, GitProjectView, GitRepoView } from '../../shared/git'
+import type { GitChange, GitCommitRequest, GitCommitResult, GitCommitRow, GitCommitWarning, GitProjectView, GitRepoView } from '../../shared/git'
 import type { Actor } from '../auth/auth-service'
 import { paths } from '../core/paths'
 import { findOnPath } from '../core/safe-exec'
 import { getPrisma } from '../database/client'
+import { scanText } from '../security/secret-scan'
 
 /**
  * Git for projects (Phase 9). Every command:
@@ -206,8 +208,8 @@ export function parseStatus(out: string): Pick<GitRepoView, 'branch' | 'detached
       const f = line.split(' ')
       const xy = f[1]!
       const path = line.startsWith('1 ') ? f.slice(8).join(' ') : f.slice(9).join(' ')
-      if (line.startsWith('2 ')) i++ // the original name of a rename follows
-      if (xy[0] !== '.') r.changes.push({ path, state: STATE[xy[0]!] ?? xy[0]!, staged: true })
+      const from = line.startsWith('2 ') ? parts[++i] : undefined // the original name of a rename follows
+      if (xy[0] !== '.') r.changes.push({ path, state: STATE[xy[0]!] ?? xy[0]!, staged: true, ...(from ? { from } : {}) })
       if (xy[1] !== '.') r.changes.push({ path, state: STATE[xy[1]!] ?? xy[1]!, staged: false })
     } else if (line.startsWith('u ')) r.changes.push({ path: line.split(' ').slice(10).join(' '), state: 'conflict', staged: false })
     else if (line.startsWith('? ')) r.changes.push({ path: line.slice(2), state: 'untracked', staged: false })
@@ -227,7 +229,7 @@ export function parseLog(out: string): GitCommitRow[] {
 }
 
 export async function repoView(top: string, apps: string[]): Promise<GitRepoView> {
-  const view: GitRepoView = { path: top, apps, branch: null, detached: false, upstream: null, ahead: 0, behind: 0, changes: [], changesTotal: 0, commits: [], remotes: [], blocked: [], error: null }
+  const view: GitRepoView = { path: top, apps, branch: null, detached: false, upstream: null, ahead: 0, behind: 0, changes: [], changesTotal: 0, commits: [], remotes: [], blocked: [], error: null, identity: null }
   view.blocked = riskySettings(top)
   if (view.blocked.length) return view
   const st = await runGit(top, ['status', '--porcelain=v2', '--branch', '-z', '--untracked-files=all'])
@@ -253,16 +255,20 @@ export async function repoView(top: string, apps: string[]): Promise<GitRepoView
       }
     }
   }
+  view.identity = await identityOf(top)
   return view
 }
 
-/** The project's Git repositories (its folder and its apps' folders), read-only. */
-export async function projectGit(actor: Actor, req: { projectId?: unknown } | undefined): Promise<GitProjectView | null> {
-  if (!isAdmin(actor)) return null
-  const p = await getPrisma().project.findUnique({ where: { id: String(req?.projectId ?? '') }, select: { rootPath: true, apps: { select: { name: true, path: true } } } })
+async function identityOf(top: string): Promise<{ name: string; email: string } | null> {
+  const name = (await runGit(top, ['config', '--get', 'user.name'])).out.trim()
+  const email = (await runGit(top, ['config', '--get', 'user.email'])).out.trim()
+  return name && email ? { name, email } : null
+}
+
+/** The project's repository folders (its own folder and its apps' folders) and the folders outside Git. */
+async function projectRepos(projectId: unknown): Promise<{ tops: Map<string, string[]>; notInGit: string[] } | null> {
+  const p = await getPrisma().project.findUnique({ where: { id: String(projectId ?? '') }, select: { rootPath: true, apps: { select: { name: true, path: true } } } })
   if (!p) return null
-  const git = findOnPath('git')
-  const version = git ? (await runGit(paths.root, ['--version'])).out.trim() || null : null
   const tops = new Map<string, string[]>()
   const notInGit: string[] = []
   const places: Array<{ path: string; app: string | null }> = [...(p.rootPath ? [{ path: p.rootPath, app: null }] : []), ...p.apps.map((a) => ({ path: a.path, app: a.name }))]
@@ -280,6 +286,138 @@ export async function projectGit(actor: Actor, req: { projectId?: unknown } | un
   }
   // Folders inside a repository found from another place are not "outside Git".
   const outside = notInGit.filter((n) => ![...tops.keys()].some((t) => (resolve(n) + sep).toLowerCase().startsWith((t + sep).toLowerCase()) || relative(t, n) === ''))
-  const repos = git ? await Promise.all([...tops.entries()].map(([top, apps]) => repoView(top, apps))) : []
-  return { gitFound: !!git, gitVersion: version, repos, notInGit: outside }
+  return { tops, notInGit: outside }
+}
+
+/** The project's Git repositories (its folder and its apps' folders), read-only. */
+export async function projectGit(actor: Actor, req: { projectId?: unknown } | undefined): Promise<GitProjectView | null> {
+  if (!isAdmin(actor)) return null
+  const found = await projectRepos(req?.projectId)
+  if (!found) return null
+  const git = findOnPath('git')
+  const version = git ? (await runGit(paths.root, ['--version'])).out.trim() || null : null
+  const repos = git ? await Promise.all([...found.tops.entries()].map(([top, apps]) => repoView(top, apps))) : []
+  return { gitFound: !!git, gitVersion: version, repos, notInGit: found.notInGit }
+}
+
+/** Finds the repository folder of a request among the project's own repositories (never any other folder). */
+async function chosenRepo(projectId: unknown, repo: unknown): Promise<string | { error: string }> {
+  const found = await projectRepos(projectId)
+  if (!found) return { error: 'Project not found.' }
+  const top = [...found.tops.keys()].find((t) => t.toLowerCase() === resolve(String(repo ?? '')).toLowerCase())
+  if (!top) return { error: 'That Git repository is not part of this project. Read the Git details again.' }
+  const blocked = riskySettings(top)
+  if (blocked.length) return { error: `DDCC does not run Git in this folder: its Git settings would make Git start programs (${blocked.join(', ')}).` }
+  return top
+}
+
+const KEY_FILE = /(^|\/)(id_(rsa|dsa|ecdsa|ed25519)|.*\.(pem|key|p12|pfx|jks|keystore|ppk|kdbx|asc)|credentials(\..+)?\.json|service[-_]?account.*\.json|\.npmrc|\.pypirc|\.netrc|\.htpasswd|\.git-credentials)$/i
+const ENV_FILE = /(^|\/)\.env(\.[^/]*)?$/i
+const ENV_EXAMPLE = /\.(example|sample|template|dist)$/i
+
+/**
+ * Checks files about to be committed: settings files (.env – never opened), key and credential files (by name)
+ * and secrets written in the text (DDCC's secret rules, values masked).
+ */
+export function commitWarnings(top: string, files: string[]): GitCommitWarning[] {
+  const out: GitCommitWarning[] = []
+  for (const f of files) {
+    if (ENV_FILE.test(f) && !ENV_EXAMPLE.test(f)) {
+      out.push({ file: f, line: 0, why: 'Settings file (.env) – it usually holds passwords and keys and should be listed in .gitignore, not committed. (Not opened.)' })
+      continue
+    }
+    if (KEY_FILE.test(f)) out.push({ file: f, line: 0, why: 'Key or credentials file (by its name) – usually must not be committed.' })
+    const full = join(top, f)
+    try {
+      const st = lstatSync(full)
+      if (!st.isFile() || st.size > 1024 * 1024) continue
+      const buf = readFileSync(full)
+      if (buf.subarray(0, 8000).includes(0)) continue
+      for (const h of scanText(f, buf.toString('utf8'))) {
+        if (h.severity === 'INFO' || h.severity === 'LOW') continue
+        out.push({ file: f, line: h.line, why: `${h.title} (${h.evidence})` })
+      }
+    } catch {
+      // deleted or unreadable: nothing to check
+    }
+    if (out.length >= 100) break
+  }
+  return out
+}
+
+const EMAIL = /^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/
+
+/**
+ * Commits exactly the files the administrator chose (other staged work stays staged, not committed).
+ * Hooks never run (--no-verify and an empty hooks folder); paths are passed in a file, literally (no wildcards).
+ */
+export async function commitFiles(actor: Actor, req: Partial<GitCommitRequest> | undefined): Promise<GitCommitResult> {
+  if (!isAdmin(actor)) return { ok: false, error: 'Only administrators commit.' }
+  const message = String(req?.message ?? '').replace(/\r\n/g, '\n').trim()
+  if (!message) return { ok: false, error: 'Write a commit message: what changed and why.' }
+  if (message.length > 5000 || message.includes('\0')) return { ok: false, error: 'The commit message is too long (5000 characters at most).' }
+  const files = Array.isArray(req?.files) ? [...new Set(req.files.map((f) => String(f)))] : []
+  if (!files.length) return { ok: false, error: 'Tick at least one file to commit.' }
+  if (files.length > 5000 || files.some((f) => !f || f.length > 1000 || f.includes('\0'))) return { ok: false, error: 'The list of files is not valid.' }
+  const top = await chosenRepo(req?.projectId, req?.repo)
+  if (typeof top !== 'string') return { ok: false, error: top.error }
+
+  // Only files Git currently lists as changed can be committed.
+  const st = await runGit(top, ['status', '--porcelain=v2', '-z', '--untracked-files=all'])
+  if (!st.ok) return { ok: false, error: st.err.trim().split('\n').pop() || 'git status failed' }
+  const changes = parseStatus(st.out).changes
+  const byPath = new Map<string, GitChange[]>()
+  for (const c of changes) byPath.set(c.path, [...(byPath.get(c.path) ?? []), c])
+  const missing = files.filter((f) => !byPath.has(f))
+  if (missing.length) return { ok: false, error: `No longer changed (read the Git details again): ${missing.slice(0, 5).join(', ')}${missing.length > 5 ? ' …' : ''}` }
+  const conflicted = files.filter((f) => byPath.get(f)!.some((c) => c.state === 'conflict'))
+  if (conflicted.length) return { ok: false, error: `Unresolved conflict – fix these files first: ${conflicted.slice(0, 5).join(', ')}` }
+
+  const warnings = commitWarnings(top, files)
+  if (warnings.length && req?.acceptWarnings !== true) return { ok: false, error: 'Check these before committing.', warnings }
+
+  const identityArgs: string[] = []
+  if (!(await identityOf(top))) {
+    const name = String(req?.identity?.name ?? '').trim()
+    const email = String(req?.identity?.email ?? '').trim()
+    if (!name || !email) return { ok: false, error: 'Git does not know who is committing on this computer. Enter the name and email to record in the commit.', needIdentity: true }
+    if (name.length > 100 || /[<>\n\0]/.test(name) || email.length > 200 || !EMAIL.test(email)) return { ok: false, error: 'Enter a valid name and email address.', needIdentity: true }
+    identityArgs.push('-c', `user.name=${name}`, '-c', `user.email=${email}`)
+  }
+
+  // A renamed file is committed together with its old name (the old name is removed in the same commit).
+  const specs = [...new Set(files.flatMap((f) => [f, ...byPath.get(f)!.flatMap((c) => (c.from ? [c.from] : []))]))]
+  const tmp = join(paths.root, 'tmp')
+  mkdirSync(tmp, { recursive: true })
+  const id = randomBytes(6).toString('hex')
+  const list = join(tmp, `git-paths-${id}.txt`)
+  writeFileSync(list, specs.join('\0') + '\0')
+  // Only files with changes not yet staged need adding (a staged rename's old name no longer exists anywhere).
+  const toAdd = files.filter((f) => byPath.get(f)!.some((c) => !c.staged))
+  const addList = join(tmp, `git-add-${id}.txt`)
+  writeFileSync(addList, toAdd.join('\0') + '\0')
+  const lit = { GIT_LITERAL_PATHSPECS: '1' }
+  try {
+    if (toAdd.length) {
+      const add = await runGit(top, ['add', '-A', `--pathspec-from-file=${addList}`, '--pathspec-file-nul'], lit)
+      if (!add.ok) return { ok: false, error: `Git could not add the files: ${add.err.trim().split('\n').pop()}` }
+    }
+    const commit = await runGit(top, [...identityArgs, 'commit', '--no-verify', '--only', '-m', message, `--pathspec-from-file=${list}`, '--pathspec-file-nul'], lit)
+    if (!commit.ok) return { ok: false, error: `Git did not commit: ${(commit.err.trim() || commit.out.trim()).split('\n').pop()}` }
+  } finally {
+    rmSync(list, { force: true })
+    rmSync(addList, { force: true })
+  }
+  const head = await runGit(top, ['rev-parse', 'HEAD'])
+  const hash = head.out.trim()
+  await getPrisma().auditLog.create({
+    data: {
+      actorId: actor.id,
+      action: 'git.commit',
+      targetType: 'Project',
+      targetId: String(req?.projectId),
+      details: { repo: top, files: files.length, commit: hash.slice(0, 12), warningsAccepted: warnings.length, message: message.split('\n')[0]!.slice(0, 200) }
+    }
+  })
+  return { ok: true, hash, short: hash.slice(0, 7) }
 }
