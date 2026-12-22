@@ -4,6 +4,10 @@ export interface BackupFileRow {
   /** History record id when DDCC made this file here; null for a file found in the folder. */
   id: string | null
   name: string
+  /** ddcc = DDCC's own data; project-db = one project database (then `database` is its name). */
+  kind: 'ddcc' | 'project-db'
+  database: string | null
+  notCovered: string[]
   /** 'backups' = the chosen backup folder; 'safety' = automatic backups before database updates. */
   folder: 'backups' | 'safety'
   createdAt: string
@@ -30,6 +34,18 @@ export interface BackupsView {
   lastBackupAt: string | null
   files: BackupFileRow[]
   failures: Array<{ at: string; error: string }>
+  projectDatabases: Array<{
+    id: string
+    label: string
+    database: string
+    project: string | null
+    canBackup: boolean
+    why: string | null
+    lastBackupAt: string | null
+    lastFailed: string | null
+    /** What the last backup could not include (e.g. row-level security policies). */
+    notCovered: string[]
+  }>
 }
 
 export interface BackupSettingsInput {
@@ -40,4 +56,4 @@ export interface BackupSettingsInput {
   confirmPassword?: string
 }
 
-export type BackupRunResult = { ok: true; id: string; path: string; size: number; rows: number; files: number; ms: number } | { ok: false; error: string }
+export type BackupRunResult = { ok: true; id: string; path: string; size: number; rows: number; files: number; ms: number; notCovered?: string[] } | { ok: false; error: string }

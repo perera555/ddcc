@@ -33,7 +33,7 @@ import { addProject, addProjectFromParts, listCloneJobs, listProjects, pickFolde
 import { approveCommands, projectDetail, rescanProject, updateApp, updateProject } from './projects/project-details'
 import { dataLoad, dataPreview, dataSources } from './projects/project-data'
 import { applyFix, codeCheck, undoFix } from './projects/code-fixes'
-import { backupsView, pickBackupFolder, runBackupNow, saveBackupSettings, verifyBackup } from './backup/ddcc-backup'
+import { backupsView, pickBackupFolder, runBackupNow, runProjectBackup, saveBackupSettings, verifyBackup } from './backup/ddcc-backup'
 import { detectRuntimes, getFixPlan, listInstallJobs, openDownloadPage, startInstall } from './system/runtimes'
 import { inspectDatabases } from './database/inspector'
 import {
@@ -2658,6 +2658,149 @@ async function smokeTestBackup(win: BrowserWindow): Promise<string[]> {
   return failures
 }
 
+/** Phase 16 step 2: backups of project databases (DDCC's own reader), restored to prove they are complete. */
+async function smokeTestProjectBackup(win: BrowserWindow): Promise<string[]> {
+  const failures: string[] = []
+  const call = (channel: string, req?: unknown): Promise<any> =>
+    win.webContents.executeJavaScript(`window.ddcc.invoke(${JSON.stringify(channel)}, ${JSON.stringify(req ?? null)})`)
+  const expect = (cond: boolean, msg: string): void => {
+    if (!cond) failures.push(msg)
+  }
+  const fs = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const pgm = (await import('pg')).default
+  const prisma = (await import('./database/client')).getPrisma()
+  const bk = await import('./backup/ddcc-backup')
+  const bf = await import('./backup/backup-file')
+  const pm = await import('./database/postgres-manager')
+  const folder = join(tmpdir(), `ddcc-dbbackups-${process.pid}`)
+  fs.rmSync(folder, { recursive: true, force: true })
+  const PW = 'Backup-Passw0rd-2026'
+
+  await call('auth:logout')
+  await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+  expect((await call('backups:settings', { folder, mode: 'password', password: PW, confirmPassword: PW })).data?.ok === true, 'backup settings not saved')
+  const created = (await call('dbs:create', { label: 'Backup shop', name: 'pbk_shop', projectId: null })).data
+  expect(created?.ok === true, `project database not created: ${JSON.stringify(created)}`)
+  const dbId = created?.id as string
+
+  // A database with the things real projects use.
+  const src = new pgm.Client(pm.connectionConfig('pbk_shop'))
+  await src.connect()
+  await src.query(`
+    CREATE SCHEMA billing;
+    CREATE TYPE "Role" AS ENUM ('USER', 'ADMIN', 'it''s');
+    CREATE SEQUENCE order_no START 1000 INCREMENT 5;
+    CREATE FUNCTION touch() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW."updatedAt" := now(); RETURN NEW; END $$;
+    CREATE TABLE "User" (id serial PRIMARY KEY, email text NOT NULL UNIQUE, role "Role" NOT NULL DEFAULT 'USER', name text, meta jsonb, avatar bytea,
+      balance numeric(30,10), score float8, tags text[], "createdAt" timestamptz(3) NOT NULL DEFAULT now(), "updatedAt" timestamptz, CHECK (balance >= -1000));
+    CREATE TABLE billing."Order" (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, no int DEFAULT nextval('order_no'), "userId" int REFERENCES "User"(id) ON DELETE CASCADE, total numeric);
+    CREATE INDEX user_admin_email ON "User" (lower(email)) WHERE role = 'ADMIN';
+    CREATE VIEW big_orders AS SELECT o.*, u.email FROM billing."Order" o JOIN "User" u ON u.id = o."userId" WHERE o.total > 100;
+    CREATE TRIGGER user_touch BEFORE UPDATE ON "User" FOR EACH ROW EXECUTE FUNCTION touch();
+    INSERT INTO "User" (email, role, name, meta, avatar, balance, score, tags) VALUES
+      ('a@x.com', 'ADMIN', E'Marker-Ann-7731 "Q" \\\\ ✓ 漢字', '{"big":12345678901234567890,"z":null}', '\\xDEADBEEF', 12345678901234567890.0123456789, 'NaN', '{a,"b c",NULL}'),
+      ('b@x.com', 'it''s', NULL, 'null', '\\x', -5, '-Infinity', '{}');
+    INSERT INTO billing."Order" ("userId", total) SELECT 1 + (g % 2), g FROM generate_series(1, 2500) g;
+    SELECT nextval('order_no');
+  `)
+  const finger = async (c: any): Promise<string> => {
+    const q = async (s: string): Promise<unknown> => (await c.query(s)).rows
+    return JSON.stringify([
+      await q(`SELECT table_schema, table_name, column_name, data_type, udt_name, is_nullable, column_default, is_identity FROM information_schema.columns WHERE table_schema IN ('public','billing') ORDER BY 1,2,ordinal_position`),
+      await q(`SELECT conrelid::regclass::text t, conname, pg_get_constraintdef(oid) d FROM pg_constraint WHERE connamespace IN ('public'::regnamespace,'billing'::regnamespace) AND contype <> 'n' ORDER BY 1,2`),
+      await q(`SELECT indexdef FROM pg_indexes WHERE schemaname IN ('public','billing') ORDER BY 1`),
+      await q(`SELECT relname, pg_get_viewdef(oid) FROM pg_class WHERE relkind = 'v' AND relnamespace = 'public'::regnamespace`),
+      await q(`SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE NOT tgisinternal`),
+      await q(`SELECT enumlabel FROM pg_enum ORDER BY enumsortorder`),
+      await q(`SELECT md5(string_agg(x::text, '|' ORDER BY x::text)) FROM "User" x`),
+      await q(`SELECT md5(string_agg(x::text, '|' ORDER BY x::text)), count(*) FROM billing."Order" x`),
+      await q(`SELECT nextval('order_no') n`),
+      await q(`INSERT INTO "User"(email) VALUES ('new@x') RETURNING id`),
+      await q(`INSERT INTO billing."Order"(total) VALUES (1) RETURNING id`)
+    ])
+  }
+
+  // Who may do what.
+  await call('auth:logout')
+  await call('auth:login', { mode: 'user', login: 'expiring', password: 'Us3r-Passw0rd!' })
+  expect(!(await call('backups:runProject', { databaseId: dbId })).ok, 'a user backed up a project database')
+  await call('auth:logout')
+  await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+  expect((await call('backups:runProject', { databaseId: 'nope' })).data?.ok === false, 'unknown database accepted')
+  const ext = await prisma.projectDatabase.findFirst({ where: { kind: 'EXTERNAL' } })
+  if (ext) expect(/own server only/.test((await call('backups:runProject', { databaseId: ext.id })).data?.error ?? ''), 'external database backed up')
+
+  // Back up: checked, encrypted, everything inside.
+  const r = (await call('backups:runProject', { databaseId: dbId })).data
+  expect(r?.ok && r.rows === 2502 && fs.existsSync(r.path) && /project-pbk_shop-.*\.ddccbak$/.test(r.path) && !r.notCovered?.length, `project backup wrong: ${JSON.stringify(r)}`)
+  const raw = r?.path ? fs.readFileSync(r.path) : Buffer.alloc(0)
+  expect(!raw.includes(Buffer.from('Marker-Ann-7731')) && !raw.includes(Buffer.from('a@x.com')), 'project backup readable without the password')
+  const h = r?.path ? bf.readHeader(r.path) : null
+  expect(h?.header.kind === 'project-db' && h.header.database?.name === 'pbk_shop' && h.header.database.label === 'Backup shop' && /^18/.test(h.header.database.serverVersion), `project backup header wrong: ${JSON.stringify(h?.header.database)}`)
+  const rec = await prisma.dataBackup.findFirst({ where: { path: r?.path ?? '' } })
+  expect(rec?.kind === 'project-db' && rec.verifyOk === true && (await prisma.auditLog.count({ where: { action: 'backup.projectDb', targetId: dbId } })) === 1, 'project backup history or audit wrong')
+
+  // Restore into an empty database: identical structure, rows, sequence positions.
+  const before = await finger(src)
+  const admin = new pgm.Client(pm.connectionConfig('postgres'))
+  await admin.connect()
+  await admin.query('DROP DATABASE IF EXISTS pbk_restored')
+  await admin.query('CREATE DATABASE pbk_restored')
+  let restored: any = null
+  try {
+    restored = await bk.restoreProjectBackupInto(r.path, { password: PW }, 'pbk_restored')
+  } catch (err) {
+    restored = { error: (err as Error).message }
+  }
+  const dst = new pgm.Client(pm.connectionConfig('pbk_restored'))
+  await dst.connect()
+  const after = await finger(dst)
+  // `before` advanced the sequences once; compare the restore with the state at backup time by running finger on src again
+  expect(restored?.tables === 2 && restored.rows === 2502, `restore wrong: ${JSON.stringify(restored)}`)
+  const srcAgain = before
+  expect(after === srcAgain, `restored database differs:\n${after.slice(0, 500)}\n${srcAgain.slice(0, 500)}`)
+  const ann = (await dst.query(`SELECT name, meta, meta IS NULL AS sqlnull, encode(avatar, 'hex') AS av, balance::text, score::text FROM "User" ORDER BY email`)).rows
+  expect(ann[0]?.name?.startsWith('Marker-Ann-7731') && ann[0].av === 'deadbeef' && ann[0].balance === '12345678901234567890.0123456789' && ann[0].score === 'NaN' && ann[1]?.meta === null && ann[1].sqlnull === false, `restored values wrong: ${JSON.stringify(ann)}`)
+  let refused = ''
+  try {
+    await bk.restoreProjectBackupInto(r.path, { password: PW }, 'pbk_restored')
+  } catch (err) {
+    refused = (err as Error).message
+  }
+  expect(/not empty/.test(refused), `restore into a used database not refused: ${refused}`)
+  await dst.end()
+  await admin.query('DROP DATABASE IF EXISTS pbk_restored WITH (FORCE)').catch(() => undefined)
+  await admin.end()
+
+  // What DDCC cannot rebuild is named, never silently left out.
+  await src.query(`ALTER TABLE "User" ENABLE ROW LEVEL SECURITY; CREATE POLICY own ON "User" USING (true)`)
+  const r2 = (await call('backups:runProject', { databaseId: dbId })).data
+  expect(r2?.ok && r2.notCovered?.some((x: string) => /row-level security/.test(x)), `missing policies not reported: ${JSON.stringify(r2)}`)
+  await src.end()
+
+  // UI: Backups tab lists the database with its last backup and what was not included.
+  await win.webContents.reload()
+  let ui: any = null
+  for (let i = 0; i < 360 && !ui?.row; i++) {
+    await new Promise((res) => setTimeout(res, 250))
+    ui = await win.webContents.executeJavaScript(`(() => {
+      const tab = [...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'Backups');
+      if (tab && !document.querySelector('[data-testid=backups-panel]')) tab.click();
+      const row = document.querySelector('[data-testid=backups-project-row][data-db=pbk_shop]');
+      if (!row) return null;
+      return { row: row.textContent, files: [...document.querySelectorAll('[data-testid=backups-file-what]')].map(x => x.textContent), button: !!row.querySelector('[data-testid=backups-project-run]') };
+    })()`)
+  }
+  expect(/Backup shop/.test(ui?.row ?? '') && /Not included: 1 row-level security policies/.test(ui.row) && ui.button && ui.files.filter((x: string) => x === 'Database pbk_shop').length === 2, `project backups UI wrong: ${JSON.stringify(ui)}`)
+  await win.webContents.executeJavaScript(`document.querySelector('[data-testid=backups-projects]')?.scrollIntoView({ block: 'center' })`)
+  await screenshot(win, 'backups-projects')
+  await call('auth:logout')
+  fs.rmSync(folder, { recursive: true, force: true })
+  console.log(`SMOKE_BACKUPDB ${failures.length ? 'issues' : 'ok'}`)
+  return failures
+}
+
 /** Phase 4 step 4: loading project data (SQL files, Prisma migrations) with preview and approval. */
 async function smokeTestProjectData(win: BrowserWindow): Promise<string[]> {
   const failures: string[] = []
@@ -4835,6 +4978,7 @@ async function smokeTestDatabase(win: BrowserWindow): Promise<string[]> {
   if (restarted.state === 'running') failures.push(...(await smokeTestProjectData(win)).map((f) => `data: ${f}`))
   if (restarted.state === 'running') failures.push(...(await smokeTestCodeFixes(win)).map((f) => `code: ${f}`))
   if (restarted.state === 'running') failures.push(...(await smokeTestBackup(win)).map((f) => `backup: ${f}`))
+  if (restarted.state === 'running') failures.push(...(await smokeTestProjectBackup(win)).map((f) => `backup db: ${f}`))
 
   const stoppedAgain = await stopDatabase()
   if (stoppedAgain.state !== 'stopped') failures.push('database did not stop after restart')
@@ -4963,6 +5107,7 @@ function registerHandlers(): void {
   handle('backups:settings', (req, { actor }) => saveBackupSettings(actor!, req))
   handle('backups:pickFolder', (_req, { event }) => pickBackupFolder(event.sender))
   handle('backups:run', (_req, { actor }) => runBackupNow(actor!))
+  handle('backups:runProject', (req, { actor }) => runProjectBackup(actor!, req))
   handle('backups:verify', (req, { actor }) => verifyBackup(actor!, req))
   handle('security:report', (_req, { actor }) => securityReport(actor!))
   handle('security:audit', (req) => auditLog(req))

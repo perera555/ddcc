@@ -50,6 +50,18 @@ export default function BackupsPanel() {
     await load()
   }
 
+  async function backupProject(id: string, name: string): Promise<void> {
+    setBusy(true)
+    setMsg({ text: `Backing up ${name} and checking it…` })
+    const r = await callBackend('backups:runProject', { databaseId: id })
+    setBusy(false)
+    if (r.ok && r.data.ok) {
+      const missing = r.data.notCovered?.length ? ` Not included: ${r.data.notCovered.join(', ')}.` : ''
+      setMsg({ text: `Backup of ${name} made and checked: ${r.data.rows} rows, ${size(r.data.size)} (${(r.data.ms / 1000).toFixed(1)} s).${missing}` })
+    } else setMsg({ text: r.ok ? (r.data as { error: string }).error : r.error, error: true })
+    await load()
+  }
+
   async function verify(f: BackupFileRow): Promise<void> {
     setBusy(true)
     const r = await callBackend('backups:verify', { name: f.name, folder: f.folder })
@@ -177,6 +189,48 @@ export default function BackupsPanel() {
         </div>
       )}
 
+      <div className="rounded-lg border border-slate-700 bg-slate-800" data-testid="backups-projects">
+        <div className="border-b border-slate-700 px-4 py-2 font-semibold">Project databases</div>
+        {view.projectDatabases.length === 0 ? (
+          <p className="p-4 text-slate-400">No project databases yet (Databases tab › Project databases).</p>
+        ) : (
+          <table className="w-full text-left">
+            <thead className="text-slate-400">
+              <tr>
+                <th className="px-4 py-2 font-normal">Database</th>
+                <th className="px-4 py-2 font-normal">Project</th>
+                <th className="px-4 py-2 font-normal">Last backup</th>
+                <th className="px-4 py-2" />
+              </tr>
+            </thead>
+            <tbody>
+              {view.projectDatabases.map((d) => (
+                <tr key={d.id} className="border-t border-slate-700" data-testid="backups-project-row" data-db={d.database}>
+                  <td className="px-4 py-2">
+                    {d.label}
+                    <div className="text-xs text-slate-500">{d.database}</div>
+                  </td>
+                  <td className="px-4 py-2">{d.project ?? <span className="text-slate-500">—</span>}</td>
+                  <td className="px-4 py-2" data-testid="backups-project-last">
+                    {d.lastFailed ? <span className="text-red-300">Failed: {d.lastFailed}</span> : d.lastBackupAt ? when(d.lastBackupAt) : <span className="text-slate-400">None yet</span>}
+                    {d.notCovered.length > 0 && <div className="text-xs text-amber-300">Not included: {d.notCovered.join(', ')}</div>}
+                  </td>
+                  <td className="px-4 py-2 text-right">
+                    {d.canBackup ? (
+                      <button className="btn-secondary" disabled={busy || !configured} onClick={() => void backupProject(d.id, d.database)} data-testid="backups-project-run">
+                        Back up
+                      </button>
+                    ) : (
+                      <span className="text-xs text-slate-400">{d.why}</span>
+                    )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+      </div>
+
       <div className="rounded-lg border border-slate-700 bg-slate-800">
         <div className="border-b border-slate-700 px-4 py-2 font-semibold">Backup files</div>
         {view.files.length === 0 ? (
@@ -186,6 +240,7 @@ export default function BackupsPanel() {
             <thead className="text-slate-400">
               <tr>
                 <th className="px-4 py-2 font-normal">Made</th>
+                <th className="px-4 py-2 font-normal">What</th>
                 <th className="px-4 py-2 font-normal">Why</th>
                 <th className="px-4 py-2 font-normal">Size</th>
                 <th className="px-4 py-2 font-normal">Opens with</th>
@@ -200,6 +255,7 @@ export default function BackupsPanel() {
                     {when(f.createdAt)}
                     <div className="text-xs text-slate-500">{f.computer}</div>
                   </td>
+                  <td className="px-4 py-2" data-testid="backups-file-what">{f.kind === 'project-db' ? `Database ${f.database}` : 'DDCC data'}</td>
                   <td className="px-4 py-2">{REASON[f.reason]}</td>
                   <td className="px-4 py-2">{size(f.size)}</td>
                   <td className="px-4 py-2">{f.encryption === 'password' ? 'Backup password' : 'This computer'}</td>
@@ -218,8 +274,8 @@ export default function BackupsPanel() {
         )}
       </div>
       <p className="text-xs text-slate-500">
-        A backup holds every DDCC record (users, plans, payments, projects, settings, the activity log) and the bank-slip files; sign-in sessions are left out. Saved logins inside it stay protected by Windows, so after restoring on
-        another computer they must be entered again. Restoring from a backup comes in the next step.
+        A DDCC data backup holds every DDCC record (users, plans, payments, projects, settings, the activity log) and the bank-slip files; sign-in sessions are left out. Saved logins inside it stay protected by Windows, so after restoring on
+        another computer they must be entered again. A project database backup holds its structure (tables, types, constraints, indexes, views, functions, triggers) and every row; anything DDCC cannot include is named above. Restoring from a backup comes in step 4.
       </p>
     </section>
   )

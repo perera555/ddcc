@@ -24,7 +24,8 @@ export type BackupEncryption = { mode: 'password'; salt: string; N: number; r: n
 export interface BackupHeader {
   format: 'ddcc-backup'
   version: 1
-  kind: 'ddcc'
+  /** ddcc = DDCC's own data; project-db = one project database. */
+  kind: 'ddcc' | 'project-db'
   createdAt: string
   app: string
   computer: string
@@ -33,6 +34,9 @@ export interface BackupHeader {
   schemaVersion: string | null
   migrations: string[]
   encryption: BackupEncryption
+  /** project-db only: which database, and what DDCC's reader does not rebuild (never silently dropped). */
+  database?: { id: string; name: string; label: string; project: string | null; serverVersion: string }
+  notCovered?: string[]
   iv: string
   /** HMAC of a fixed text with the key: tells a wrong password apart from a damaged file. */
   keyCheck: string

@@ -10,6 +10,7 @@ import { paths } from '../core/paths'
 import { getPrisma } from '../database/client'
 import { connectionConfig } from '../database/postgres-manager'
 import { fileSha256, keyFor, newKey, openWriter, readHeader, readRecords, type BackupHeader } from './backup-file'
+import { dumpDatabase, dumpRows, restoreDatabase } from './pg-dump'
 
 /**
  * Backups of DDCC's own data (Phase 16 step 1).
@@ -92,19 +93,14 @@ export async function writeDdccBackup(
     )
     const counts: Record<string, number> = {}
     for (const t of tables) {
-      const cols = (await client.query<{ c: string }>(`SELECT column_name AS c FROM information_schema.columns WHERE table_schema = 'public' AND table_name = $1 ORDER BY ordinal_position`, [t])).rows.map((r) => r.c)
-      await writer.record({ t: 'table', name: t, columns: cols })
-      const ident = pg.escapeIdentifier(t)
-      await client.query(`DECLARE ddcc_rows NO SCROLL CURSOR FOR SELECT row_to_json(x)::text AS j FROM ${ident} x`)
-      let n = 0
-      for (;;) {
-        const batch = await client.query<{ j: string }>('FETCH 1000 FROM ddcc_rows')
-        for (const r of batch.rows) await writer.raw(`{"t":"row","d":${r.j}}`)
-        n += batch.rows.length
-        if (batch.rows.length < 1000) break
-      }
-      await client.query('CLOSE ddcc_rows')
-      counts[t] = n
+      const cols = (
+        await client.query<{ c: string; type: string }>(
+          `SELECT a.attname AS c, format_type(a.atttypid, a.atttypmod) AS type FROM pg_attribute a WHERE a.attrelid = $1::regclass AND a.attnum > 0 AND NOT a.attisdropped AND a.attgenerated = '' ORDER BY a.attnum`,
+          [pg.escapeIdentifier(t)]
+        )
+      ).rows
+      await writer.record({ t: 'table', name: t, schema: 'public', table: t, columns: cols.map((c) => c.c), types: cols.map((c) => c.type) })
+      counts[t] = await dumpRows(client, writer, pg.escapeIdentifier(t), cols.map((c) => c.c))
     }
     await client.query('COMMIT')
     // Bank slips and other uploaded evidence.
@@ -231,6 +227,9 @@ export async function backupsView(actor: Actor): Promise<BackupsView | null> {
     files.push({
       id: rec?.id ?? null,
       name: path.split(/[\\/]/).pop()!,
+      kind: h.header.kind,
+      database: h.header.database?.name ?? null,
+      notCovered: h.header.notCovered ?? ((rec?.counts ?? {}) as { notCovered?: string[] }).notCovered ?? [],
       folder: path.startsWith(safetyFolder()) ? 'safety' : 'backups',
       createdAt: h.header.createdAt,
       reason: h.header.reason,
@@ -245,7 +244,7 @@ export async function backupsView(actor: Actor): Promise<BackupsView | null> {
     })
   }
   files.sort((a, b) => b.createdAt.localeCompare(a.createdAt))
-  const last = history.find((h) => h.ok && h.reason !== 'before-update')
+  const last = history.find((h) => h.ok && h.kind === 'ddcc' && h.reason !== 'before-update')
   return {
     folder: s.folder,
     folderFound: !!s.folder && existsSync(s.folder),
@@ -255,7 +254,8 @@ export async function backupsView(actor: Actor): Promise<BackupsView | null> {
     sameDrive: !!s.folder && resolve(s.folder).slice(0, 2).toLowerCase() === resolve(paths.root).slice(0, 2).toLowerCase(),
     lastBackupAt: last?.createdAt.toISOString() ?? null,
     files: files.slice(0, 100),
-    failures: history.filter((h) => !h.ok).slice(0, 5).map((h) => ({ at: h.createdAt.toISOString(), error: h.error ?? 'failed' }))
+    failures: history.filter((h) => !h.ok).slice(0, 5).map((h) => ({ at: h.createdAt.toISOString(), error: h.error ?? 'failed' })),
+    projectDatabases: await projectDatabaseRows()
   }
 }
 
@@ -334,4 +334,118 @@ export async function verifyBackup(actor: Actor, req: { name?: unknown; folder?:
   if (!r.ok) return { ok: false, error: r.error }
   if (rec?.sha256 && sha !== rec.sha256) return { ok: false, error: 'The file reads correctly, but it is not the file DDCC wrote (its checksum changed).' }
   return { ok: true, tables: Object.keys(r.tables).length, rows: Object.values(r.tables).reduce((a, b) => a + b, 0) }
+}
+
+// ── Project databases (Phase 16 step 2) ─────────────────────────────────────
+
+/** Only databases on DDCC's own server can be read with DDCC's own login. */
+const isOwnServer = (db: { kind: string; host: string | null }): boolean => db.kind === 'LOCAL' && db.host == null
+
+async function writeProjectBackup(
+  db: { id: string; database: string; label: string; project: { name: string } | null },
+  opts: { folder: string; mode: 'password' | 'windows'; password?: string; reason: BackupHeader['reason'] }
+): Promise<{ path: string; size: number; sha256: string; tables: Record<string, number>; notCovered: string[]; objects: Record<string, number>; encryption: 'password' | 'windows' }> {
+  mkdirSync(opts.folder, { recursive: true })
+  const now = new Date()
+  const path = join(opts.folder, `project-${db.database}-${stamp(now)}.ddccbak`)
+  if (existsSync(path)) throw new Error('A backup of this database with this time already exists; try again in a moment.')
+  const { key, encryption } = await newKey(opts.mode, { password: opts.password, wrap })
+  const client = new pg.Client({ ...connectionConfig(db.database), application_name: 'DDCC backup' })
+  await client.connect()
+  let writer: ReturnType<typeof openWriter> | null = null
+  try {
+    const serverVersion = (await client.query<{ v: string }>(`SELECT current_setting('server_version') AS v`)).rows[0].v
+    writer = openWriter(
+      path,
+      {
+        format: 'ddcc-backup', version: 1, kind: 'project-db', createdAt: now.toISOString(), app: app.getVersion(), computer: hostname().slice(0, 100), reason: opts.reason,
+        schemaVersion: null, migrations: [], encryption,
+        database: { id: db.id, name: db.database, label: db.label, project: db.project?.name ?? null, serverVersion }
+      },
+      key
+    )
+    const summary = await dumpDatabase(client, writer)
+    const done = await writer.finish({ tables: summary.tables, files: 0 })
+    writer = null
+    const check = await verifyFile(path, { password: opts.password })
+    if (!check.ok) throw new Error(`The new backup did not pass its check: ${check.error}`)
+    return { path, size: done.size, sha256: done.sha256, tables: summary.tables, notCovered: summary.notCovered, objects: summary.objects, encryption: opts.mode }
+  } catch (err) {
+    writer?.abort()
+    throw err
+  } finally {
+    await client.end().catch(() => undefined)
+  }
+}
+
+export async function runProjectBackup(actor: Actor | null, req: { databaseId?: unknown } | undefined, reason: 'manual' | 'scheduled' = 'manual'): Promise<BackupRunResult> {
+  if (actor && !isAdmin(actor)) return { ok: false, error: 'Only administrators make backups.' }
+  const prisma = getPrisma()
+  const db = await prisma.projectDatabase.findUnique({ where: { id: String(req?.databaseId ?? '') }, include: { project: { select: { name: true } } } })
+  if (!db) return { ok: false, error: 'Database not found.' }
+  if (!isOwnServer(db)) return { ok: false, error: 'DDCC backs up databases on its own server only. For an external database use that server\'s own backup (for example pg_dump or the hosting provider\'s backups).' }
+  const s = await settings()
+  if (!s.folder) return { ok: false, error: 'Choose a backup folder first.' }
+  if (!existsSync(s.folder)) return { ok: false, error: `The backup folder ${s.folder} cannot be found (drive removed?).` }
+  const password = s.mode === 'password' ? savedPassword() : null
+  if (s.mode === 'password' && !password) return { ok: false, error: 'Set the backup password first.' }
+  const started = Date.now()
+  try {
+    const r = await writeProjectBackup(db, { folder: s.folder, mode: s.mode, password: password ?? undefined, reason })
+    const rows = Object.values(r.tables).reduce((a, b) => a + b, 0)
+    const rec = await prisma.dataBackup.create({
+      data: { kind: 'project-db', reason, path: r.path, size: r.size, sha256: r.sha256, encryption: r.encryption, ok: true, verifiedAt: new Date(), verifyOk: true, createdById: actor?.id ?? null, counts: { databaseId: db.id, tables: r.tables, notCovered: r.notCovered, objects: r.objects } }
+    })
+    await prisma.auditLog.create({ data: { actorId: actor?.id ?? null, action: 'backup.projectDb', targetType: 'ProjectDatabase', targetId: db.id, details: { database: db.database, path: r.path, size: r.size, rows, notCovered: r.notCovered, reason } } })
+    return { ok: true, id: rec.id, path: r.path, size: r.size, rows, files: 0, ms: Date.now() - started, notCovered: r.notCovered }
+  } catch (err) {
+    const error = (err as Error).message.slice(0, 400)
+    await prisma.dataBackup.create({ data: { kind: 'project-db', reason, path: s.folder, size: 0, sha256: '', encryption: s.mode, ok: false, error, createdById: actor?.id ?? null, counts: { databaseId: db.id } } })
+    await prisma.auditLog.create({ data: { actorId: actor?.id ?? null, action: 'backup.failed', targetType: 'ProjectDatabase', targetId: db.id, details: { database: db.database, error, reason } } })
+    return { ok: false, error: `The backup of ${db.database} was not made: ${error}` }
+  }
+}
+
+/**
+ * Rebuilds a project-database backup into an EMPTY database on DDCC's own server, in one transaction.
+ * Used to prove backups restore completely; the restore screen (with its safety backup) is step 4.
+ */
+export async function restoreProjectBackupInto(path: string, secret: { password?: string }, targetDatabase: string): Promise<{ tables: number; rows: number }> {
+  const h = readHeader(path)
+  if (!h || h.header.kind !== 'project-db') throw new Error('This is not a project database backup.')
+  const key = await keyFor(h.header, { password: secret.password ?? savedPassword() ?? undefined, unwrap })
+  if (!key) throw new Error('The backup password does not open this backup.')
+  // Read it completely first: a damaged file is found before anything is written.
+  const check = await verifyFile(path, secret)
+  if (!check.ok) throw new Error(check.error)
+  const client = new pg.Client({ ...connectionConfig(targetDatabase), application_name: 'DDCC restore' })
+  await client.connect()
+  try {
+    return await restoreDatabase(client, (each) => readRecords(path, key, each).then(() => undefined))
+  } finally {
+    await client.end().catch(() => undefined)
+  }
+}
+
+export async function projectDatabaseRows(): Promise<BackupsView['projectDatabases']> {
+  const prisma = getPrisma()
+  const [dbs, history] = await Promise.all([
+    prisma.projectDatabase.findMany({ orderBy: { label: 'asc' }, include: { project: { select: { name: true } } } }),
+    prisma.dataBackup.findMany({ where: { kind: 'project-db' }, orderBy: { createdAt: 'desc' }, take: 500 })
+  ])
+  return dbs.map((d) => {
+    const mine = history.filter((h) => (h.counts as { databaseId?: string } | null)?.databaseId === d.id)
+    const last = mine.find((h) => h.ok)
+    return {
+      id: d.id,
+      label: d.label,
+      database: d.database,
+      project: d.project?.name ?? null,
+      canBackup: isOwnServer(d),
+      why: isOwnServer(d) ? null : "External database: use that server's own backups",
+      lastBackupAt: last?.createdAt.toISOString() ?? null,
+      lastFailed: mine[0] && !mine[0].ok ? (mine[0].error ?? 'failed') : null,
+      notCovered: ((last?.counts ?? {}) as { notCovered?: string[] }).notCovered ?? []
+    }
+  })
 }

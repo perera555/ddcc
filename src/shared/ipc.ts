@@ -235,6 +235,7 @@ export interface IpcContract {
   'backups:settings': { request: BackupSettingsInput; response: ActionResult }
   'backups:pickFolder': { request: void; response: string | null }
   'backups:run': { request: void; response: BackupRunResult }
+  'backups:runProject': { request: { databaseId: string }; response: BackupRunResult }
   'backups:verify': { request: { name: string; folder: 'backups' | 'safety'; password?: string }; response: ActionResult & { tables?: number; rows?: number } }
   'security:report': { request: void; response: SecurityReport }
   'security:audit': { request: AuditQuery; response: AuditPage }
@@ -371,6 +372,7 @@ export const IPC_ACCESS: Readonly<Record<IpcChannel, Access>> = {
   'backups:settings': 'admin',
   'backups:pickFolder': 'admin',
   'backups:run': 'admin',
+  'backups:runProject': 'admin',
   'backups:verify': 'admin',
   'security:report': 'admin',
   'security:audit': 'admin',
