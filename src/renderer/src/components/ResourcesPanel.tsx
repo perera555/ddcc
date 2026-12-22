@@ -1,0 +1,270 @@
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { formatBytes } from '../../../shared/overview'
+import type { ResourcePoint, ResourcesView } from '../../../shared/resources'
+import { callBackend } from '../lib/backend'
+
+/** Phase 11 step 1: CPU, memory, disks, network, databases and programs on this computer (read-only). */
+
+// Checked for colour-blind separation and contrast on the dark card surface (#1e293b).
+const BLUE = '#0ea5e9'
+const AMBER = '#d97706'
+
+const rate = (n: number | null): string => (n === null ? '–' : `${formatBytes(n)}/s`)
+const time = (iso: string): string => new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
+
+interface Series {
+  name: string
+  color: string
+  value: (p: ResourcePoint) => number | null
+  format: (n: number | null) => string
+}
+
+/** A small line chart: one y-scale, recessive grid, 2px lines, crosshair and tooltip on hover. */
+function LineChart(props: { points: ResourcePoint[]; series: Series[]; max?: number; label: string; testid: string }) {
+  const [hover, setHover] = useState<number | null>(null)
+  const box = useRef<SVGSVGElement | null>(null)
+  const W = 600
+  const H = 120
+  const pad = { l: 4, r: 4, t: 8, b: 4 }
+  const pts = props.points
+  const values = pts.flatMap((p) => props.series.map((s) => s.value(p))).filter((v): v is number => v !== null)
+  const max = props.max ?? Math.max(1, ...values) * 1.15
+  const x = (i: number): number => pad.l + (pts.length <= 1 ? 0 : (i / (pts.length - 1)) * (W - pad.l - pad.r))
+  const y = (v: number): number => pad.t + (1 - v / max) * (H - pad.t - pad.b)
+  const path = (s: Series): string => {
+    let d = ''
+    let pen = false
+    pts.forEach((p, i) => {
+      const v = s.value(p)
+      if (v === null) {
+        pen = false
+        return
+      }
+      d += `${pen ? 'L' : 'M'}${x(i).toFixed(1)},${y(v).toFixed(1)}`
+      pen = true
+    })
+    return d
+  }
+  const onMove = (e: React.MouseEvent<SVGSVGElement>): void => {
+    const r = box.current?.getBoundingClientRect()
+    if (!r || pts.length < 2) return
+    const rel = ((e.clientX - r.left) / r.width) * W
+    setHover(Math.max(0, Math.min(pts.length - 1, Math.round(((rel - pad.l) / (W - pad.l - pad.r)) * (pts.length - 1)))))
+  }
+  const hp = hover !== null ? pts[hover] : null
+  return (
+    <div className="relative" data-testid={props.testid}>
+      <svg
+        ref={box}
+        viewBox={`0 0 ${W} ${H}`}
+        preserveAspectRatio="none"
+        className="h-28 w-full"
+        role="img"
+        aria-label={`${props.label}, last ${pts.length} readings`}
+        onMouseMove={onMove}
+        onMouseLeave={() => setHover(null)}
+      >
+        {[0.5, 1].map((f) => (
+          <line key={f} x1={0} x2={W} y1={y(max * f)} y2={y(max * f)} stroke="rgb(148 163 184 / 0.15)" strokeWidth={1} vectorEffect="non-scaling-stroke" />
+        ))}
+        <line x1={0} x2={W} y1={y(0)} y2={y(0)} stroke="rgb(148 163 184 / 0.3)" strokeWidth={1} vectorEffect="non-scaling-stroke" />
+        {props.series.map((s) => (
+          <path key={s.name} d={path(s)} fill="none" stroke={s.color} strokeWidth={2} strokeLinejoin="round" strokeLinecap="round" vectorEffect="non-scaling-stroke" />
+        ))}
+        {hover !== null && <line x1={x(hover)} x2={x(hover)} y1={0} y2={H} stroke="rgb(226 232 240 / 0.4)" strokeWidth={1} vectorEffect="non-scaling-stroke" />}
+      </svg>
+      {hp && (
+        <div
+          className="pointer-events-none absolute top-0 z-10 rounded-md border border-slate-600 bg-slate-900/95 px-2 py-1 text-[11px] whitespace-nowrap text-slate-200 shadow-lg"
+          style={{ left: `${(x(hover!) / W) * 100}%`, transform: `translateX(${hover! > pts.length / 2 ? '-105%' : '5%'})` }}
+        >
+          <div className="text-slate-400">{time(hp.at)}</div>
+          {props.series.map((s) => (
+            <div key={s.name} className="flex items-center gap-1.5">
+              <span className="inline-block h-2 w-2 rounded-full" style={{ background: s.color }} />
+              {s.name}: <span className="font-mono">{s.format(s.value(hp))}</span>
+            </div>
+          ))}
+        </div>
+      )}
+      <div className="mt-1 flex justify-between text-[10px] text-slate-500">
+        <span>{pts[0] ? time(pts[0].at) : ''}</span>
+        <span>top line: {props.series[0]!.format(max)}</span>
+        <span>{pts.at(-1) ? time(pts.at(-1)!.at) : ''}</span>
+      </div>
+    </div>
+  )
+}
+
+function Meter(props: { used: number; total: number; warnAt?: number }) {
+  const f = props.total ? props.used / props.total : 0
+  const cls = f >= (props.warnAt ?? 0.9) ? 'bg-red-500' : f >= 0.75 ? 'bg-amber-500' : 'bg-sky-500'
+  return (
+    <div className="h-2 w-full overflow-hidden rounded-full bg-slate-900 shadow-inner">
+      <div className={`h-full rounded-full ${cls}`} style={{ width: `${Math.min(100, f * 100).toFixed(1)}%` }} />
+    </div>
+  )
+}
+
+export default function ResourcesPanel() {
+  const [v, setV] = useState<ResourcesView | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  const load = useCallback(async () => {
+    const r = await callBackend('resources:view')
+    if (!r.ok) setError(r.error)
+    else {
+      setError(null)
+      setV(r.data)
+    }
+  }, [])
+  useEffect(() => {
+    void load()
+    const t = setInterval(() => void load(), 10000)
+    return () => clearInterval(t)
+  }, [load])
+
+  const card = 'rounded-lg border border-slate-700 bg-slate-800/60 p-4'
+  const memPct = v ? Math.round((v.now.memoryUsed / v.memoryTotal) * 1000) / 10 : null
+  const dataDrive = v?.drives.find((d) => d.ddccData)
+  return (
+    <section className="w-full max-w-6xl space-y-4" data-testid="resources-panel">
+      <div>
+        <h2 className="text-lg font-semibold">Resources</h2>
+        <p className="text-xs text-slate-400">This computer, read every 10 seconds while DDCC runs (the last 30 minutes are kept in memory only). Nothing here changes anything.</p>
+      </div>
+      {error && <p className="text-sm text-red-300">{error}</p>}
+
+      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+        <div className={card} data-testid="res-cpu">
+          <div className="text-xs text-slate-400">CPU ({v?.processors ?? '…'} processors)</div>
+          <div className="text-2xl font-semibold">{v?.now.cpu !== null && v?.now.cpu !== undefined ? `${v.now.cpu}%` : '…'}</div>
+        </div>
+        <div className={card} data-testid="res-memory">
+          <div className="text-xs text-slate-400">Memory in use</div>
+          <div className="text-2xl font-semibold">{memPct !== null ? `${memPct}%` : '…'}</div>
+          {v && <div className="text-xs text-slate-400">{formatBytes(v.now.memoryUsed)} of {formatBytes(v.memoryTotal)}</div>}
+        </div>
+        <div className={card} data-testid="res-network">
+          <div className="text-xs text-slate-400">Network</div>
+          <div className="text-sm font-semibold">
+            <span style={{ color: BLUE }}>↓</span> {rate(v?.now.netIn ?? null)} <span className="ml-2" style={{ color: AMBER }}>↑</span> {rate(v?.now.netOut ?? null)}
+          </div>
+          <div className="text-xs text-slate-400">received / sent, all adapters</div>
+        </div>
+        <div className={card} data-testid="res-disk">
+          <div className="text-xs text-slate-400">Free on the DDCC data drive{dataDrive ? ` (${dataDrive.drive})` : ''}</div>
+          <div className="text-2xl font-semibold">{dataDrive ? formatBytes(dataDrive.free) : '…'}</div>
+          {dataDrive && <Meter used={dataDrive.total - dataDrive.free} total={dataDrive.total} />}
+        </div>
+      </div>
+
+      {v && v.history.length > 1 && (
+        <div className="grid gap-3 lg:grid-cols-3">
+          <div className={card}>
+            <div className="mb-1 text-xs text-slate-400">CPU, % of all processors</div>
+            <LineChart points={v.history} max={100} label="CPU use" testid="chart-cpu" series={[{ name: 'CPU', color: BLUE, value: (p) => p.cpu, format: (n) => (n === null ? '–' : `${Math.round(n)}%`) }]} />
+          </div>
+          <div className={card}>
+            <div className="mb-1 text-xs text-slate-400">Memory in use</div>
+            <LineChart
+              points={v.history}
+              max={v.memoryTotal}
+              label="Memory use"
+              testid="chart-memory"
+              series={[{ name: 'Memory', color: BLUE, value: (p) => p.memoryUsed, format: (n) => (n === null ? '–' : formatBytes(n)) }]}
+            />
+          </div>
+          <div className={card}>
+            <div className="mb-1 flex items-center gap-3 text-xs text-slate-400">
+              Network
+              <span className="flex items-center gap-1">
+                <span className="inline-block h-0.5 w-3" style={{ background: BLUE }} /> received
+              </span>
+              <span className="flex items-center gap-1">
+                <span className="inline-block h-0.5 w-3" style={{ background: AMBER }} /> sent
+              </span>
+            </div>
+            <LineChart
+              points={v.history}
+              label="Network received and sent"
+              testid="chart-network"
+              series={[
+                { name: 'Received', color: BLUE, value: (p) => p.netIn, format: rate },
+                { name: 'Sent', color: AMBER, value: (p) => p.netOut, format: rate }
+              ]}
+            />
+          </div>
+        </div>
+      )}
+      {v && v.history.length <= 1 && <p className="text-xs text-slate-500">The history charts appear after the next reading (10 seconds).</p>}
+
+      <div className="grid gap-3 lg:grid-cols-2">
+        <div className={card} data-testid="res-drives">
+          <h3 className="mb-2 text-sm font-semibold">Drives</h3>
+          <div className="space-y-2">
+            {v?.drives.map((d) => (
+              <div key={d.drive} className="text-xs" data-testid={`res-drive-${d.drive[0]}`}>
+                <div className="mb-0.5 flex justify-between">
+                  <span>
+                    <span className="font-medium text-slate-200">{d.drive}</span>
+                    {d.ddccData && <span className="ml-2 text-slate-400">DDCC data</span>}
+                  </span>
+                  <span className="text-slate-400">
+                    {formatBytes(d.free)} free of {formatBytes(d.total)}
+                  </span>
+                </div>
+                <Meter used={d.total - d.free} total={d.total} />
+              </div>
+            ))}
+          </div>
+        </div>
+        <div className={card} data-testid="res-databases">
+          <h3 className="mb-2 text-sm font-semibold">Databases on the bundled PostgreSQL</h3>
+          {v?.databasesError && <p className="text-xs text-amber-300">{v.databasesError}</p>}
+          <table className="w-full text-xs">
+            <tbody>
+              {v?.databases.map((d) => (
+                <tr key={d.name} className="border-t border-slate-700/60">
+                  <td className="py-1 font-mono">{d.name}</td>
+                  <td className="py-1 text-slate-400">{d.system ? (d.name === 'postgres' ? 'PostgreSQL' : 'DDCC itself') : (d.project ?? 'not linked to a project')}</td>
+                  <td className="py-1 text-right font-mono">{formatBytes(d.sizeBytes)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div className={card} data-testid="res-processes">
+        <div className="mb-2 flex flex-wrap items-baseline gap-2">
+          <h3 className="text-sm font-semibold">Busiest programs on this computer</h3>
+          <span className="text-xs text-slate-400">
+            Apps DDCC started: {v?.ddccApps.running ?? 0} running{v && v.ddccApps.running ? `, ${formatBytes(v.ddccApps.memory)}` : ''} (see Running apps). {v?.builds.note}
+          </span>
+        </div>
+        {v?.processesError && <p className="text-xs text-amber-300">{v.processesError}</p>}
+        <table className="w-full text-xs">
+          <thead className="text-slate-400">
+            <tr>
+              <th className="py-1 text-left font-normal">Program</th>
+              <th className="py-1 text-right font-normal">Copies</th>
+              <th className="py-1 text-right font-normal">Memory</th>
+              <th className="py-1 text-right font-normal">CPU</th>
+            </tr>
+          </thead>
+          <tbody>
+            {v?.processes.map((p) => (
+              <tr key={p.name} className="border-t border-slate-700/60">
+                <td className="py-1 font-mono">{p.name}</td>
+                <td className="py-1 text-right">{p.count}</td>
+                <td className="py-1 text-right font-mono">{formatBytes(p.memory)}</td>
+                <td className="py-1 text-right font-mono">{p.cpu === null ? '–' : `${p.cpu}%`}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+        <p className="mt-1 text-[11px] text-slate-500">Read-only. DDCC does not stop programs it did not start.</p>
+      </div>
+    </section>
+  )
+}

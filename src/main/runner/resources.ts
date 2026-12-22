@@ -11,6 +11,7 @@ import { join } from 'node:path'
 
 export interface ProcInfo {
   pid: number
+  name: string
   ppid: number
   /** bytes */
   memory: number
@@ -29,7 +30,7 @@ let last: Sample | null = null
 let pending: Promise<Sample> | null = null
 
 const SCRIPT =
-  'Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,WorkingSetSize,KernelModeTime,UserModeTime | ConvertTo-Json -Compress'
+  'Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name,WorkingSetSize,KernelModeTime,UserModeTime | ConvertTo-Json -Compress'
 
 function readProcesses(): Promise<Sample> {
   const exe = join(process.env['SystemRoot'] ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
@@ -45,7 +46,7 @@ function readProcesses(): Promise<Sample> {
         for (const p of list) {
           const pid = Number(p['ProcessId'])
           if (!Number.isFinite(pid)) continue
-          procs.set(pid, { pid, ppid: Number(p['ParentProcessId']) || 0, memory: Number(p['WorkingSetSize']) || 0, cpuTime: (Number(p['KernelModeTime']) || 0) + (Number(p['UserModeTime']) || 0) })
+          procs.set(pid, { pid, name: String(p['Name'] ?? '?').slice(0, 80), ppid: Number(p['ParentProcessId']) || 0, memory: Number(p['WorkingSetSize']) || 0, cpuTime: (Number(p['KernelModeTime']) || 0) + (Number(p['UserModeTime']) || 0) })
         }
         resolve({ at, procs, error: null })
       } catch {

@@ -34,6 +34,7 @@ import { approveCommands, projectDetail, rescanProject, updateApp, updateProject
 import { dataLoad, dataPreview, dataSources } from './projects/project-data'
 import { applyFix, codeCheck, undoFix } from './projects/code-fixes'
 import { backupsView, pickBackupFolder, inspectBackup, restoreBackup, runBackupNow, saveSchedule, startBackupScheduler, stopBackupScheduler, runProjectBackup, runProjectFilesBackup, saveBackupSettings, verifyBackup } from './backup/ddcc-backup'
+import { resourcesView, startResourceMonitor, stopResourceMonitor } from './resources/monitor'
 import { appOutput, appStatus, installApp, installPlan, openApp, projectRunStatus, runningOverview, saveRunSettings, startApp, startProject, stopAllApps, stopApp, stopEverything, stopProject } from './runner/app-runner'
 import { detectRuntimes, getFixPlan, listInstallJobs, openDownloadPage, startInstall } from './system/runtimes'
 import { inspectDatabases } from './database/inspector'
@@ -3874,6 +3875,61 @@ async function smokeTestRunningApps(win: BrowserWindow): Promise<string[]> {
   return failures
 }
 
+/** Phase 11 step 1: Resources – CPU, memory, network, drives, databases, programs (read-only). */
+async function smokeTestResources(win: BrowserWindow): Promise<string[]> {
+  const failures: string[] = []
+  const call = (channel: string, req?: unknown): Promise<any> =>
+    win.webContents.executeJavaScript(`window.ddcc.invoke(${JSON.stringify(channel)}, ${JSON.stringify(req ?? null)})`)
+  const expect = (cond: boolean, msg: string): void => {
+    if (!cond) failures.push(msg)
+  }
+  const os = await import('node:os')
+  const mon = await import('./resources/monitor')
+  const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms))
+
+  await call('auth:logout')
+  await call('auth:login', { mode: 'user', login: 'expiring', password: 'Us3r-Passw0rd!' })
+  expect(!(await call('resources:view')).ok, 'a user reached Resources')
+  await call('auth:logout')
+  await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+
+  const net = await mon.readNetwork()
+  expect(!!net && net.rx > 0, `network counters not read: ${JSON.stringify(net)}`)
+  await mon.sampleSystem()
+  await sleep(1500)
+  const p2 = await mon.sampleSystem()
+  expect(p2.cpu !== null && p2.cpu >= 0 && p2.cpu <= 100 && p2.memoryUsed > 0 && p2.memoryUsed < os.totalmem() && p2.netIn !== null && p2.netIn >= 0, `reading wrong: ${JSON.stringify(p2)}`)
+  await sleep(4500)
+  const v = (await call('resources:view')).data
+  expect(v?.memoryTotal === os.totalmem() && v.processors === os.cpus().length && v.history.length >= 2, `view wrong: ${JSON.stringify(v && { ...v, history: v.history.length, processes: v.processes.length })}`)
+  expect(v?.drives.some((d: any) => d.drive === 'C:' && d.total > 0 && d.free >= 0 && d.free <= d.total) && v.drives.filter((d: any) => d.ddccData).length === 1, `drives wrong: ${JSON.stringify(v?.drives)}`)
+  expect(v?.databases.some((d: any) => d.name === 'ddcc' && d.system && d.sizeBytes > 0) && !v.databasesError, `databases wrong: ${JSON.stringify(v?.databases)}`)
+  // Projects' own databases show their project.
+  expect(v?.databases.some((d: any) => !d.system && d.project), `no database linked to a project: ${JSON.stringify(v?.databases)}`)
+  expect(v?.processes.length > 0 && !v.processesError && v.processes.every((p: any) => p.count >= 1 && p.memory >= 0), `processes wrong: ${JSON.stringify(v?.processes?.slice(0, 3))} ${v?.processesError}`)
+  const v2 = (await call('resources:view')).data
+  expect(v2?.processes.some((p: any) => p.cpu !== null), 'process CPU never measured')
+
+  // UI
+  await win.webContents.reload()
+  let ui: any = null
+  for (let i = 0; i < 360 && !ui; i++) {
+    await sleep(250)
+    ui = await win.webContents.executeJavaScript(`(() => {
+      const tab = [...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'Resources');
+      if (tab && !document.querySelector('[data-testid=resources-panel]')) tab.click();
+      const p = document.querySelector('[data-testid=resources-panel]');
+      if (!p || !p.querySelector('[data-testid=chart-cpu] path') || !p.querySelector('[data-testid=res-drive-C]')) return null;
+      return { memory: p.querySelector('[data-testid=res-memory]').textContent, cpu: p.querySelector('[data-testid=res-cpu]').textContent, dbs: p.querySelector('[data-testid=res-databases]').textContent, procs: p.querySelectorAll('[data-testid=res-processes] tbody tr').length };
+    })()`)
+  }
+  expect(!!ui && /\d+(\.\d)?%/.test(ui.memory) && /\d+(\.\d)?%/.test(ui.cpu) && /DDCC itself/.test(ui.dbs) && ui.procs > 0, `Resources tab wrong: ${JSON.stringify(ui)}`)
+  await screenshot(win, 'resources')
+  await call('auth:logout')
+  console.log(`SMOKE_RESOURCES ${failures.length ? 'issues' : 'ok'}`)
+  return failures
+}
+
 /** Phase 4 step 4: loading project data (SQL files, Prisma migrations) with preview and approval. */
 async function smokeTestProjectData(win: BrowserWindow): Promise<string[]> {
   const failures: string[] = []
@@ -6060,6 +6116,7 @@ async function smokeTestDatabase(win: BrowserWindow): Promise<string[]> {
   if (restarted.state === 'running') failures.push(...(await smokeTestInstall(win)).map((f) => `install: ${f}`))
   if (restarted.state === 'running') failures.push(...(await smokeTestProjectRun(win)).map((f) => `project run: ${f}`))
   if (restarted.state === 'running') failures.push(...(await smokeTestRunningApps(win)).map((f) => `running apps: ${f}`))
+  if (restarted.state === 'running') failures.push(...(await smokeTestResources(win)).map((f) => `resources: ${f}`))
 
   const stoppedAgain = await stopDatabase()
   if (stoppedAgain.state !== 'stopped') failures.push('database did not stop after restart')
@@ -6206,6 +6263,7 @@ function registerHandlers(): void {
   handle('runner:stopProject', (req, { actor }) => stopProject(actor!, req))
   handle('runner:projectStatus', (req, { actor }) => projectRunStatus(actor!, req))
   handle('runner:overview', (_req, { actor }) => runningOverview(actor!))
+  handle('resources:view', (_req, { actor }) => resourcesView(actor!))
   handle('runner:stopAll', (_req, { actor }) => stopEverything(actor!))
   handle('security:report', (_req, { actor }) => securityReport(actor!))
   handle('security:audit', (req) => auditLog(req))
@@ -6279,6 +6337,7 @@ app.on('before-quit', (event) => {
   quitting = true
   stopScheduler()
   stopBackupScheduler()
+  stopResourceMonitor()
   stopPairing()
   stopSync()
   void stopAllApps()
@@ -6322,6 +6381,7 @@ if (!app.requestSingleInstanceLock()) {
     void startDatabase()
     // Scheduled backups (only when turned on in the Backups tab).
     startBackupScheduler()
+    startResourceMonitor()
     // Automatic website and project checks (only when turned on in Security > Alerts & schedules).
     startScheduler({
       checkWebsite: (id) => checkWebsite(null, { id }),

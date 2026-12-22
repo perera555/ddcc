@@ -14,8 +14,18 @@ _Last updated: 2026-12-20_
 | 7 – Sync between computers (up to 5) | ✅ All 5 steps done (2026-12-20), full smoke suite passed (stand-in computers on 127.0.0.1). Not yet tried between two real computers |
 | 16 – Backup and recovery | ✅ All steps done (2026-12-22). Not yet tried on the real installation (only in the automated tests) |
 | 6 – Local hosting | ✅ All 4 steps done (2026-12-22). Not yet tried with a real project |
-| 5, 9–11, 13–15, 17 | ⬜ Not started |
+| 11 – Capacity and resource manager | 🔄 Step 1 of 4 done (2026-12-22) |
+| 5, 9–10, 13–15, 17 | ⬜ Not started |
 | 18 – Digital Marketing & Promotion Centre (added by the user 2026-12-20; to be done after the security steps) | ⬜ Planned |
+
+### Phase 11 steps (small pieces) – capacity and resource manager
+Read-only figures; never deletes user files automatically; deletion only after confirmation, and only to the Recycle Bin.
+| # | Step | Status |
+|---|---|---|
+| 1 | Resources tab: CPU, memory, network (netstat -e) every 10 s with 30 min history charts; drives; database sizes with their project; busiest programs; DDCC's apps; builds noted for Phase 10 | ✅ Done – smoke test "RESOURCES" |
+| 2 | Resource alerts (CPU or memory high for a while, low disk space) through the Alerts system, with settings | ⬜ |
+| 3 | Storage report per project: size, large files, duplicate files, temporary/cache files, build output; CSV/HTML report | ⬜ |
+| 4 | Safe cleanup: recommendations for re-creatable items only, chosen by the administrator, confirmation, moved to the Recycle Bin, audit log | ⬜ |
 
 ### Phase 6 steps (small pieces) – local hosting
 Only scripts the administrator approved are run, exactly as approved (the package file is read again before each start); apps are told to listen on 127.0.0.1 only, and DDCC checks what they really listen on; nothing is installed without confirmation.
@@ -266,4 +276,4 @@ Rules from the user's plan: official platform APIs only, following each platform
 - Fixed: two garbled characters in the setup wizard ("·" and "…"), caused by a PowerShell edit. Source files must be edited with UTF-8-safe tools only.
 
 ## Next step
-The "raised cards" 3D style is applied to all pages (2026-12-22, `src/renderer/src/index.css`: layered shadows, light top edge, gradient buttons, pressed-in fields, small cards lift on hover; off when Windows asks for reduced motion). Next candidates: Phase 11 (capacity), Phase 13 (public deployment), Phase 9 (GitHub), Phase 10 (build centre), Phase 5 (multi-app), Phases 14–15, 17; Phase 18 later. Still to try on the real installation: backup/restore, local hosting; Phase 7 with a second real computer.
+Phase 11 step 2: resource alerts. Then steps 3–4. Still to try on the real installation: backup/restore, local hosting; Phase 7 with a second real computer. Later: Phases 5, 9, 10, 13–15, 17, 18.

@@ -10,6 +10,7 @@ import type { AuditPage, AuditQuery, FindingRow, ProjectScanRow, ScanRunResult, 
 import type { AddPartsInput, AddProjectInput, AddProjectResult, CloneJob, ApplyFixInput, CloneRequest, CodeCheckView, DataLoadInput, DataLoadResult, DataPreview, DataSourcesView, ProjectDetail, ProjectRow, RescanResult, ScanResult, StartCloneResult, UpdateAppInput, UpdateProjectInput } from './projects'
 import type { DatabaseCentreResult } from './databases'
 import type { BackupInspect, BackupRunResult, BackupSchedule, BackupSettingsInput, BackupsView, RestoreInput, RestoreResult } from './backups'
+import type { ResourcesView } from './resources'
 import type { InstallInput, InstallPlan, ProjectRun, RunningApp, RunningOverview, RunSettingsInput } from './runner'
 import type { AlertCentre, AlertSettings } from './alerts'
 import type { ReportRequest, ReportResult } from './reports'
@@ -253,6 +254,7 @@ export interface IpcContract {
   'runner:stopProject': { request: { projectId: string }; response: ActionResult }
   'runner:projectStatus': { request: { projectId: string }; response: ProjectRun | null }
   'runner:overview': { request: void; response: RunningOverview | null }
+  'resources:view': { request: void; response: ResourcesView | null }
   'runner:stopAll': { request: void; response: ActionResult & { stopped?: number } }
   'backups:verify': { request: { name: string; folder: 'backups' | 'safety'; password?: string }; response: ActionResult & { tables?: number; rows?: number } }
   'security:report': { request: void; response: SecurityReport }
@@ -408,6 +410,7 @@ export const IPC_ACCESS: Readonly<Record<IpcChannel, Access>> = {
   'runner:stopProject': 'admin',
   'runner:projectStatus': 'admin',
   'runner:overview': 'admin',
+  'resources:view': 'admin',
   'runner:stopAll': 'admin',
   'security:report': 'admin',
   'security:audit': 'admin',
