@@ -11,6 +11,7 @@ import { getPrisma } from '../database/client'
 import { connectionConfig } from '../database/postgres-manager'
 import { fileSha256, keyFor, newKey, openWriter, readHeader, readRecords, type BackupHeader } from './backup-file'
 import { dumpDatabase, dumpRows, restoreDatabase } from './pg-dump'
+import { checkRoom, fileChecker, planFiles, projectRoots, restoreFilesInto, writeFiles } from './file-backup'
 
 /**
  * Backups of DDCC's own data (Phase 16 step 1).
@@ -149,8 +150,11 @@ export async function verifyFile(path: string, secret: { password?: string }): P
   const seen: Record<string, number> = {}
   let files = 0
   let table = ''
+  const content = fileChecker()
   try {
     const end = await readRecords(path, key, (rec) => {
+      const problem = content.each(rec)
+      if (problem) throw new Error(problem)
       if (rec['t'] === 'table') {
         table = String(rec['name'])
         seen[table] = 0
@@ -228,7 +232,7 @@ export async function backupsView(actor: Actor): Promise<BackupsView | null> {
       id: rec?.id ?? null,
       name: path.split(/[\\/]/).pop()!,
       kind: h.header.kind,
-      database: h.header.database?.name ?? null,
+      database: h.header.database?.name ?? h.header.project?.name ?? null,
       notCovered: h.header.notCovered ?? ((rec?.counts ?? {}) as { notCovered?: string[] }).notCovered ?? [],
       folder: path.startsWith(safetyFolder()) ? 'safety' : 'backups',
       createdAt: h.header.createdAt,
@@ -255,7 +259,8 @@ export async function backupsView(actor: Actor): Promise<BackupsView | null> {
     lastBackupAt: last?.createdAt.toISOString() ?? null,
     files: files.slice(0, 100),
     failures: history.filter((h) => !h.ok).slice(0, 5).map((h) => ({ at: h.createdAt.toISOString(), error: h.error ?? 'failed' })),
-    projectDatabases: await projectDatabaseRows()
+    projectDatabases: await projectDatabaseRows(),
+    projectFiles: await projectFileRows()
   }
 }
 
@@ -446,6 +451,90 @@ export async function projectDatabaseRows(): Promise<BackupsView['projectDatabas
       lastBackupAt: last?.createdAt.toISOString() ?? null,
       lastFailed: mine[0] && !mine[0].ok ? (mine[0].error ?? 'failed') : null,
       notCovered: ((last?.counts ?? {}) as { notCovered?: string[] }).notCovered ?? []
+    }
+  })
+}
+
+// ── Project files (Phase 16 step 3) ─────────────────────────────────────────
+
+export async function runProjectFilesBackup(actor: Actor | null, req: { projectId?: unknown } | undefined, reason: 'manual' | 'scheduled' = 'manual'): Promise<BackupRunResult> {
+  if (actor && !isAdmin(actor)) return { ok: false, error: 'Only administrators make backups.' }
+  const prisma = getPrisma()
+  const project = await prisma.project.findUnique({ where: { id: String(req?.projectId ?? '') }, include: { apps: { select: { name: true, role: true, path: true } } } })
+  if (!project) return { ok: false, error: 'Project not found.' }
+  const roots = projectRoots(project.rootPath, project.apps)
+  if (!roots.length) return { ok: false, error: "None of this project's folders can be found (moved or on a removed drive?)." }
+  const s = await settings()
+  if (!s.folder) return { ok: false, error: 'Choose a backup folder first.' }
+  if (!existsSync(s.folder)) return { ok: false, error: `The backup folder ${s.folder} cannot be found (drive removed?).` }
+  if (roots.some((r) => (resolve(s.folder!) + sep).toLowerCase().startsWith(r.path.toLowerCase() + sep))) return { ok: false, error: 'The backup folder is inside this project; choose a folder outside it.' }
+  const password = s.mode === 'password' ? savedPassword() : null
+  if (s.mode === 'password' && !password) return { ok: false, error: 'Set the backup password first.' }
+  const started = Date.now()
+  const plan = planFiles(roots)
+  const room = checkRoom(s.folder, plan.bytes)
+  if (room) return { ok: false, error: room }
+  const now = new Date()
+  const path = join(s.folder, `files-${project.slug}-${stamp(now)}.ddccbak`)
+  let writer: ReturnType<typeof openWriter> | null = null
+  try {
+    if (existsSync(path)) throw new Error('A backup of this project with this time already exists; try again in a moment.')
+    const { key, encryption } = await newKey(s.mode, { password: password ?? undefined, wrap })
+    writer = openWriter(
+      path,
+      { format: 'ddcc-backup', version: 1, kind: 'project-files', createdAt: now.toISOString(), app: app.getVersion(), computer: hostname().slice(0, 100), reason, schemaVersion: null, migrations: [], encryption, project: { id: project.id, name: project.name, roots } },
+      key
+    )
+    const w = await writeFiles(writer, plan)
+    const done = await writer.finish({ tables: {}, files: w.files })
+    writer = null
+    const check = await verifyFile(path, { password: password ?? undefined })
+    if (!check.ok) throw new Error(`The new backup did not pass its check: ${check.error}`)
+    const counts = { projectId: project.id, files: w.files, bytes: w.bytes, skippedDirs: plan.skippedDirs.slice(0, 100), skippedDirCount: plan.skippedDirs.length, links: plan.skippedLinks.slice(0, 50), unreadable: w.unreadable.slice(0, 50) }
+    const rec = await prisma.dataBackup.create({ data: { kind: 'project-files', reason, path, size: done.size, sha256: done.sha256, encryption: s.mode, ok: true, verifiedAt: new Date(), verifyOk: true, createdById: actor?.id ?? null, counts } })
+    await prisma.auditLog.create({ data: { actorId: actor?.id ?? null, action: 'backup.projectFiles', targetType: 'Project', targetId: project.id, details: { path, size: done.size, files: w.files, bytes: w.bytes, unreadable: w.unreadable.length, reason } } })
+    return { ok: true, id: rec.id, path, size: done.size, rows: 0, files: w.files, ms: Date.now() - started, bytes: w.bytes, skippedDirs: plan.skippedDirs.slice(0, 20), skippedDirCount: plan.skippedDirs.length, links: plan.skippedLinks.slice(0, 20), unreadable: w.unreadable.slice(0, 20) }
+  } catch (err) {
+    writer?.abort()
+    const error = (err as Error).message.slice(0, 400)
+    await prisma.dataBackup.create({ data: { kind: 'project-files', reason, path: s.folder, size: 0, sha256: '', encryption: s.mode, ok: false, error, createdById: actor?.id ?? null, counts: { projectId: project.id } } })
+    await prisma.auditLog.create({ data: { actorId: actor?.id ?? null, action: 'backup.failed', targetType: 'Project', targetId: project.id, details: { error, reason } } })
+    return { ok: false, error: `The backup of ${project.name} was not made: ${error}` }
+  }
+}
+
+/** Writes a project-files backup into a NEW or empty folder (checked completely first). Restore screen: step 4. */
+export async function restoreProjectFilesInto(path: string, secret: { password?: string }, target: string): Promise<{ files: number; bytes: number }> {
+  const h = readHeader(path)
+  if (!h || h.header.kind !== 'project-files') throw new Error('This is not a project files backup.')
+  const key = await keyFor(h.header, { password: secret.password ?? savedPassword() ?? undefined, unwrap })
+  if (!key) throw new Error('The backup password does not open this backup.')
+  const check = await verifyFile(path, secret)
+  if (!check.ok) throw new Error(check.error)
+  return restoreFilesInto(target, (each) => readRecords(path, key, each))
+}
+
+export async function projectFileRows(): Promise<BackupsView['projectFiles']> {
+  const prisma = getPrisma()
+  const [projects, history] = await Promise.all([
+    prisma.project.findMany({ orderBy: { name: 'asc' }, include: { apps: { select: { name: true, role: true, path: true } } } }),
+    prisma.dataBackup.findMany({ where: { kind: 'project-files' }, orderBy: { createdAt: 'desc' }, take: 500 })
+  ])
+  return projects.map((p) => {
+    const mine = history.filter((h) => (h.counts as { projectId?: string } | null)?.projectId === p.id)
+    const last = mine.find((h) => h.ok)
+    const c = (last?.counts ?? {}) as { files?: number; bytes?: number; unreadable?: string[] }
+    const roots = projectRoots(p.rootPath, p.apps)
+    return {
+      id: p.id,
+      name: p.name,
+      folders: roots.map((r) => r.path),
+      found: roots.length > 0,
+      lastBackupAt: last?.createdAt.toISOString() ?? null,
+      lastFiles: c.files ?? null,
+      lastBytes: c.bytes ?? null,
+      lastUnreadable: c.unreadable?.length ?? 0,
+      lastFailed: mine[0] && !mine[0].ok ? (mine[0].error ?? 'failed') : null
     }
   })
 }

@@ -5,7 +5,8 @@ export interface BackupFileRow {
   id: string | null
   name: string
   /** ddcc = DDCC's own data; project-db = one project database (then `database` is its name). */
-  kind: 'ddcc' | 'project-db'
+  kind: 'ddcc' | 'project-db' | 'project-files'
+  /** project-db: database name; project-files: project name. */
   database: string | null
   notCovered: string[]
   /** 'backups' = the chosen backup folder; 'safety' = automatic backups before database updates. */
@@ -46,6 +47,18 @@ export interface BackupsView {
     /** What the last backup could not include (e.g. row-level security policies). */
     notCovered: string[]
   }>
+  projectFiles: Array<{
+    id: string
+    name: string
+    folders: string[]
+    /** At least one of the project's folders exists. */
+    found: boolean
+    lastBackupAt: string | null
+    lastFiles: number | null
+    lastBytes: number | null
+    lastUnreadable: number
+    lastFailed: string | null
+  }>
 }
 
 export interface BackupSettingsInput {
@@ -56,4 +69,4 @@ export interface BackupSettingsInput {
   confirmPassword?: string
 }
 
-export type BackupRunResult = { ok: true; id: string; path: string; size: number; rows: number; files: number; ms: number; notCovered?: string[] } | { ok: false; error: string }
+export type BackupRunResult = { ok: true; id: string; path: string; size: number; rows: number; files: number; ms: number; notCovered?: string[]; bytes?: number; skippedDirs?: string[]; skippedDirCount?: number; links?: string[]; unreadable?: string[] } | { ok: false; error: string }

@@ -50,6 +50,7 @@ export const ACTION_LABELS: Record<string, string> = {
   'project.fixUndone': 'Undid a code fix',
   'backup.made': 'Made a backup of DDCC data (checked)',
   'backup.projectDb': 'Made a backup of a project database (checked)',
+  'backup.projectFiles': 'Made a backup of project files (checked)',
   'backup.failed': 'A backup failed',
   'backup.verified': 'Checked a backup file',
   'backup.settings': 'Changed backup settings',
