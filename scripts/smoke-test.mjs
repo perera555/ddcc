@@ -9,7 +9,9 @@ const dataDir = mkdtempSync(join(tmpdir(), 'ddcc-smoke-data-'))
 const env = { ...process.env, DDCC_SMOKE_TEST: '1', DDCC_DATA_DIR: dataDir }
 delete env.ELECTRON_RUN_AS_NODE
 
-const child = spawn(electronPath, ['.'], { env, stdio: ['ignore', 'pipe', 'pipe'] })
+// DDCC_APP_EXE=release/win-unpacked/DDCC.exe runs the same checks against the packaged app (Phase 2).
+const packaged = process.env.DDCC_APP_EXE
+const child = packaged ? spawn(packaged, [], { env, stdio: ['ignore', 'pipe', 'pipe'] }) : spawn(electronPath, ['.'], { env, stdio: ['ignore', 'pipe', 'pipe'] })
 let output = ''
 child.stdout.on('data', (d) => (output += d))
 child.stderr.on('data', (d) => (output += d))

@@ -14,6 +14,9 @@ files:
   - package.json
   - '!**/*.map'
 
+# Use the Electron already installed for development (same version) instead of downloading it again.
+electronDist: node_modules/electron/dist
+
 asar: true
 # PostgreSQL programs cannot run from inside the app.asar archive.
 asarUnpack:

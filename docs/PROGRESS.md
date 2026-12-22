@@ -6,7 +6,7 @@ _Last updated: 2026-12-20_
 | Phase | Status |
 |---|---|
 | 1 – Architecture and foundation | ✅ Complete (2026-12-19) |
-| 2 – Self-contained Windows installation | ⏸ Paused: `electron-builder` download keeps failing on the slow connection (ECONNRESET ×2). Config, icon and licence notices are ready. |
+| 2 – Self-contained Windows installation | ✅ Complete (2026-12-22): `npm run dist` → `release/DDCC-Setup.exe` (163 MB). Full smoke suite passed against the packaged and the installed app; silent install/uninstall checked. Not code-signed (Windows shows "unknown publisher"; a signing certificate is a paid, optional extra) |
 | 8 – Administrator and FREE/PAID user management | ✅ All 6 steps done (2026-12-19). Device-limit check at sign-in added with Phase 7. Left for later phases: storage/build counters (with those features) |
 | 3 – Local runtime and database management | ✅ All 5 steps done (2026-12-20). Left for later phases: Prisma migrations for imported projects (Phase 4), database backups and restore (Phase 16). |
 | 4 – Project import and analysis | ✅ Complete – all 5 steps done (2026-12-22); the user confirmed Phase 4 as done. Optional extras not built: running seed scripts, pg_dump custom format, loading into external databases |
@@ -126,9 +126,9 @@ Rules from the user's plan: official platform APIs only, following each platform
 |---|---|---|
 | 1 | electron-builder config (`electron-builder.yml`): NSIS `DDCC-Setup.exe`, per-user install, desktop + Start Menu shortcuts, icon (`build/icon.png`), DDCC licence page (`build/LICENSE-DDCC.txt`), data kept on uninstall | ✅ Written, not yet built |
 | 2 | PostgreSQL binaries outside `app.asar` (`asarUnpack`), migrations as extra resources | ✅ Written, not yet built |
-| 3 | Install `electron-builder` and build the installer on this PC | ⏸ Blocked by network |
-| 4 | Install, launch, smoke-test the installed app (no Node.js needed) | ⬜ |
-| 5 | Uninstall keeps user data in `%LOCALAPPDATA%\DDCC`; reinstall reuses it | ⬜ |
+| 3 | Install `electron-builder` 26.18.0 and build the installer on this PC (`npm run dist`; uses the local Electron, no second download) | ✅ Done – `release/DDCC-Setup.exe` |
+| 4 | Install, launch, smoke-test the installed app (no Node.js needed) | ✅ Done – silent per-user install, desktop + Start Menu shortcut and Windows "installed apps" entry created; full smoke suite PASS against the installed DDCC.exe (`DDCC_APP_EXE=...`) |
+| 5 | Uninstall keeps user data in `%LOCALAPPDATA%\DDCC`; reinstall reuses it | ✅ Done – silent uninstall removed the program, shortcut and Windows entry; the real data folder was unchanged (file list compared before/after). A reinstall uses the same folder |
 | 6 | Third-party licence notices (`npm run licences` → `build/THIRD-PARTY-NOTICES.txt`) | ✅ Script done; items flagged for human review: LGPL libiconv/libintl DLLs and wxWidgets DLLs inside the PostgreSQL build, plus a few npm packages that ship no licence file |
 
 ## Completed features
@@ -266,4 +266,4 @@ Rules from the user's plan: official platform APIs only, following each platform
 - Fixed: two garbled characters in the setup wizard ("·" and "…"), caused by a PowerShell edit. Source files must be edited with UTF-8-safe tools only.
 
 ## Next step
-Phase 2: build the installer (electron-builder 26.18.0 is installed now), install and test it. Then the 3D style for all pages – the user chose "raised cards" (layered shadows, light top edge, soft gradients, slight lift on hover). Later: try backup/restore and local hosting on the real installation; Phase 7 with a second real computer; Phases 5, 9–11, 13–15, 17, 18.
+The 3D style for all pages – the user chose "raised cards" (layered shadows, light top edge, soft gradients, slight lift on hover). Later: try backup/restore and local hosting on the real installation; Phase 7 with a second real computer; Phases 5, 9–11, 13–15, 17, 18.
