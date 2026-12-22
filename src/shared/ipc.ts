@@ -10,6 +10,7 @@ import type { AuditPage, AuditQuery, FindingRow, ProjectScanRow, ScanRunResult, 
 import type { AddPartsInput, AddProjectInput, AddProjectResult, CloneJob, ApplyFixInput, CloneRequest, CodeCheckView, DataLoadInput, DataLoadResult, DataPreview, DataSourcesView, ProjectDetail, ProjectRow, RescanResult, ScanResult, StartCloneResult, UpdateAppInput, UpdateProjectInput } from './projects'
 import type { DatabaseCentreResult } from './databases'
 import type { BackupInspect, BackupRunResult, BackupSchedule, BackupSettingsInput, BackupsView, RestoreInput, RestoreResult } from './backups'
+import type { RunningApp } from './runner'
 import type { AlertCentre, AlertSettings } from './alerts'
 import type { ReportRequest, ReportResult } from './reports'
 import type { ToolKey, ToolsReport, ToolVerifyResult } from './tools'
@@ -240,6 +241,11 @@ export interface IpcContract {
   'backups:inspect': { request: { name: string; folder: 'backups' | 'safety'; password?: string }; response: BackupInspect }
   'backups:restore': { request: RestoreInput; response: RestoreResult }
   'backups:schedule': { request: BackupSchedule; response: ActionResult }
+  'runner:start': { request: { appId: string }; response: ActionResult }
+  'runner:stop': { request: { appId: string }; response: ActionResult }
+  'runner:status': { request: { appIds?: string[] }; response: RunningApp[] | null }
+  'runner:output': { request: { appId: string; after?: number }; response: { lines: string[]; lineCount: number } | null }
+  'runner:open': { request: { appId: string }; response: ActionResult }
   'backups:verify': { request: { name: string; folder: 'backups' | 'safety'; password?: string }; response: ActionResult & { tables?: number; rows?: number } }
   'security:report': { request: void; response: SecurityReport }
   'security:audit': { request: AuditQuery; response: AuditPage }
@@ -382,6 +388,11 @@ export const IPC_ACCESS: Readonly<Record<IpcChannel, Access>> = {
   'backups:restore': 'admin',
   'backups:schedule': 'admin',
   'backups:verify': 'admin',
+  'runner:start': 'admin',
+  'runner:stop': 'admin',
+  'runner:status': 'admin',
+  'runner:output': 'admin',
+  'runner:open': 'admin',
   'security:report': 'admin',
   'security:audit': 'admin',
   'security:endSession': 'admin',

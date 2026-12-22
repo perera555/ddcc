@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { formatBytes } from '../../../shared/overview'
 import { APP_ROLES, APP_ROLE_LABELS, type AppRoleKey, type CodeCheckView, type CodeProblem, type DataPreview, type DataSourcesView, type ProjectAppDetail, type ProjectDetail } from '../../../shared/projects'
+import type { RunningApp } from '../../../shared/runner'
 import { callBackend } from '../lib/backend'
 
 const input = 'w-full rounded-md border border-slate-600 bg-slate-900 px-2 py-1.5 text-sm outline-none focus:border-sky-500'
@@ -717,6 +718,127 @@ function AppEditor(props: {
           </span>
         )}
       </div>
+      {props.canApprove && a.commandsApproved && a.startCommand && <RunPanel app={a} />}
+    </div>
+  )
+}
+
+const RUN_CHIP: Record<RunningApp['status'], { text: string; cls: string }> = {
+  starting: { text: 'Starting…', cls: 'border-sky-500/40 bg-sky-500/10 text-sky-300' },
+  running: { text: 'Running', cls: 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300' },
+  stopping: { text: 'Stopping…', cls: 'border-slate-500/40 bg-slate-500/10 text-slate-300' },
+  stopped: { text: 'Stopped', cls: 'border-slate-600 text-slate-400' },
+  crashed: { text: 'Stopped by itself', cls: 'border-red-500/40 bg-red-500/10 text-red-300' }
+}
+
+/** Run / Stop for one app (Phase 6 step 1): only its approved start script, on 127.0.0.1, with live output. */
+function RunPanel(props: { app: ProjectAppDetail }) {
+  const a = props.app
+  const [run, setRun] = useState<RunningApp | null>(null)
+  const [lines, setLines] = useState<string[]>([])
+  const [busy, setBusy] = useState(false)
+  const [msg, setMsg] = useState<string | null>(null)
+  const [showOutput, setShowOutput] = useState(false)
+  const count = useRef(0)
+  const box = useRef<HTMLPreElement | null>(null)
+
+  const refresh = useCallback(async () => {
+    const st = await callBackend('runner:status', { appIds: [a.id] })
+    const r = st.ok && st.data ? (st.data[0] ?? null) : null
+    setRun(r)
+    if (r && r.lineCount !== count.current) {
+      const o = await callBackend('runner:output', { appId: a.id, after: count.current })
+      if (o.ok && o.data) {
+        // A new start begins again at line 0.
+        const fresh = o.data.lineCount < count.current
+        const got = o.data.lines
+        count.current = o.data.lineCount
+        setLines((prev) => (fresh ? got : [...prev, ...got]).slice(-1000))
+      }
+    }
+  }, [a.id])
+
+  const active = run?.status === 'starting' || run?.status === 'running' || run?.status === 'stopping'
+  useEffect(() => {
+    void refresh()
+    const t = setInterval(() => void refresh(), active ? 1000 : 4000)
+    return () => clearInterval(t)
+  }, [refresh, active])
+  useEffect(() => {
+    if (box.current) box.current.scrollTop = box.current.scrollHeight
+  }, [lines, showOutput])
+
+  async function start(): Promise<void> {
+    setBusy(true)
+    setMsg(null)
+    count.current = 0
+    setLines([])
+    const r = await callBackend('runner:start', { appId: a.id })
+    setBusy(false)
+    if (!r.ok || !r.data.ok) setMsg(r.ok ? (r.data as { error: string }).error : r.error)
+    else setShowOutput(true)
+    await refresh()
+  }
+  async function stop(): Promise<void> {
+    setBusy(true)
+    setMsg(null)
+    const r = await callBackend('runner:stop', { appId: a.id })
+    setBusy(false)
+    if (!r.ok || !r.data.ok) setMsg(r.ok ? (r.data as { error: string }).error : r.error)
+    await refresh()
+  }
+  async function open(): Promise<void> {
+    const r = await callBackend('runner:open', { appId: a.id })
+    if (!r.ok || !r.data.ok) setMsg(r.ok ? (r.data as { error: string }).error : r.error)
+  }
+
+  const chip = RUN_CHIP[run?.status ?? 'stopped']
+  return (
+    <div className="mt-3 rounded-md border border-slate-700/70 bg-slate-950/40 p-3" data-testid="app-run">
+      <div className="flex flex-wrap items-center gap-2 text-xs">
+        <span className="text-slate-400">On this computer:</span>
+        <span className={`rounded-full border px-2 py-0.5 text-[11px] ${chip.cls}`} data-testid="app-run-status" data-status={run?.status ?? 'stopped'}>
+          {chip.text}
+          {run?.status === 'crashed' && run.exitCode !== null ? ` (exit code ${run.exitCode})` : ''}
+        </span>
+        {run?.url && (
+          <button className="font-mono text-sky-300 underline" onClick={() => void open()} data-testid="app-run-url">
+            {run.url}
+          </button>
+        )}
+        {run?.status === 'running' && run.exposure === 'local' && <span className="text-slate-500">only this computer can reach it</span>}
+        <span className="ml-auto flex items-center gap-2">
+          {lines.length > 0 && (
+            <button className="btn-secondary text-xs" onClick={() => setShowOutput(!showOutput)} data-testid="app-run-toggle">
+              {showOutput ? 'Hide output' : 'Show output'}
+            </button>
+          )}
+          {active ? (
+            <button className="btn-secondary text-xs" onClick={() => void stop()} disabled={busy || run?.status === 'stopping'} data-testid="app-stop">
+              {busy ? 'Stopping…' : 'Stop'}
+            </button>
+          ) : (
+            <button className="btn-primary text-xs" onClick={() => void start()} disabled={busy || !a.folderFound} data-testid="app-run-start" title={`Runs ${a.startCommand} in ${a.path}`}>
+              {busy ? 'Starting…' : `Run (${a.startCommand})`}
+            </button>
+          )}
+        </span>
+      </div>
+      {run?.status === 'running' && run.exposure === 'network' && (
+        <p className="mt-2 text-xs text-amber-300" data-testid="app-run-exposed">
+          ! This app listens on a network address, so other devices may reach it if Windows Firewall allows. Set it to listen on 127.0.0.1.
+        </p>
+      )}
+      {msg && (
+        <p className="mt-2 text-xs text-red-300" data-testid="app-run-error">
+          {msg}
+        </p>
+      )}
+      {showOutput && (
+        <pre ref={box} className="mt-2 max-h-64 overflow-auto rounded bg-black/50 p-2 font-mono text-[11px] leading-snug whitespace-pre-wrap text-slate-300" data-testid="app-run-output">
+          {lines.join('\n') || 'No output yet.'}
+        </pre>
+      )}
     </div>
   )
 }

@@ -34,6 +34,7 @@ import { approveCommands, projectDetail, rescanProject, updateApp, updateProject
 import { dataLoad, dataPreview, dataSources } from './projects/project-data'
 import { applyFix, codeCheck, undoFix } from './projects/code-fixes'
 import { backupsView, pickBackupFolder, inspectBackup, restoreBackup, runBackupNow, saveSchedule, startBackupScheduler, stopBackupScheduler, runProjectBackup, runProjectFilesBackup, saveBackupSettings, verifyBackup } from './backup/ddcc-backup'
+import { appOutput, appStatus, openApp, startApp, stopAllApps, stopApp } from './runner/app-runner'
 import { detectRuntimes, getFixPlan, listInstallJobs, openDownloadPage, startInstall } from './system/runtimes'
 import { inspectDatabases } from './database/inspector'
 import {
@@ -3311,6 +3312,163 @@ async function smokeTestBackupSchedule(win: BrowserWindow): Promise<string[]> {
   return failures
 }
 
+/** Phase 6 step 1: running an app locally – approved start script only, 127.0.0.1, output, stop, crash. */
+async function smokeTestRunApp(win: BrowserWindow): Promise<string[]> {
+  const failures: string[] = []
+  const call = (channel: string, req?: unknown): Promise<any> =>
+    win.webContents.executeJavaScript(`window.ddcc.invoke(${JSON.stringify(channel)}, ${JSON.stringify(req ?? null)})`)
+  const expect = (cond: boolean, msg: string): void => {
+    if (!cond) failures.push(msg)
+  }
+  const fs = await import('node:fs')
+  const net = await import('node:net')
+  const http = await import('node:http')
+  const { tmpdir } = await import('node:os')
+  const prisma = (await import('./database/client')).getPrisma()
+  const base = join(tmpdir(), `ddcc-runapp-${process.pid}`)
+  fs.rmSync(base, { recursive: true, force: true })
+  const root = join(base, 'run-api')
+  fs.mkdirSync(root, { recursive: true })
+  const pkg = (start: string): string => JSON.stringify({ name: 'run-api', scripts: { start, crash: 'node crash.js' } }, null, 2)
+  fs.writeFileSync(join(root, 'package.json'), pkg('node server.js'))
+  fs.writeFileSync(join(root, 'server.js'), "const http = require('http')\nconst port = Number(process.env.PORT)\nhttp.createServer((q, s) => s.end('hello from run-api')).listen(port, process.env.HOST, () => console.log('listening on ' + process.env.HOST + ':' + port + ' postgres://app:s3cret@db/x'))\n")
+  fs.writeFileSync(join(root, 'crash.js'), "console.error('about to fail')\nprocess.exit(3)\n")
+  const freePort = (): Promise<number> =>
+    new Promise((resolve) => {
+      const s = net.createServer().listen(0, '127.0.0.1', () => {
+        const p = (s.address() as { port: number }).port
+        s.close(() => resolve(p))
+      })
+    })
+  const port = await freePort()
+  const get = (): Promise<string | null> =>
+    new Promise((resolve) => {
+      const r = http.get({ host: '127.0.0.1', port, path: '/', timeout: 3000 }, (res) => {
+        let b = ''
+        res.on('data', (c) => (b += c))
+        res.on('end', () => resolve(b))
+      })
+      r.on('error', () => resolve(null))
+      r.on('timeout', () => r.destroy())
+    })
+  const status = async (appId: string): Promise<any> => (await call('runner:status', { appIds: [appId] })).data?.[0]
+  const waitFor = async (appId: string, want: string[], ms = 60000): Promise<any> => {
+    let st: any = null
+    for (let i = 0; i < ms / 250; i++) {
+      st = await status(appId)
+      if (want.includes(st?.status)) return st
+      await new Promise((r) => setTimeout(r, 250))
+    }
+    return st
+  }
+
+  await call('auth:logout')
+  await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+  const added = (await call('projects:add', { path: root, name: 'Run Test' })).data
+  expect(added?.ok && added.apps === 1, `project not added: ${JSON.stringify(added)}`)
+  const id = added?.id as string
+  let d = (await call('projects:detail', { id })).data
+  const a = d?.apps?.[0]
+  const edit = (change: Record<string, unknown>): Promise<any> =>
+    call('projects:updateApp', { id: a.id, name: a.name, role: a.role, port, startOrder: 0, startScript: 'start', buildScript: null, ownsMigrations: false, needs: [], ...change }).then((r) => r.data)
+  expect((await edit({}))?.ok, 'app edit failed')
+
+  // Not approved yet: refused. Users: refused.
+  const r0 = (await call('runner:start', { appId: a.id })).data
+  expect(r0?.ok === false && /not approved/.test(r0.error), `unapproved app started: ${JSON.stringify(r0)}`)
+  expect((await call('projects:approveCommands', { id: a.id, approve: true })).data?.ok, 'approve failed')
+  await call('auth:logout')
+  await call('auth:login', { mode: 'user', login: 'expiring', password: 'Us3r-Passw0rd!' })
+  expect(!(await call('runner:start', { appId: a.id })).ok && !(await call('runner:status', {})).ok && !(await call('runner:output', { appId: a.id })).ok, 'a user reached the app runner')
+  await call('auth:logout')
+  await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+
+  // Port already taken by something else: refused.
+  const blocker = net.createServer().listen(port, '127.0.0.1')
+  await new Promise((r) => blocker.once('listening', r))
+  const rb = (await call('runner:start', { appId: a.id })).data
+  expect(rb?.ok === false && /already in use/.test(rb.error), `taken port not refused: ${JSON.stringify(rb)}`)
+  await new Promise((r) => blocker.close(r))
+
+  // Script changed on disk after approval: refused (no re-read needed).
+  fs.writeFileSync(join(root, 'package.json'), pkg('node server.js && curl example.com'))
+  const rc = (await call('runner:start', { appId: a.id })).data
+  expect(rc?.ok === false && /changed since it was approved/.test(rc.error), `changed script ran: ${JSON.stringify(rc)}`)
+  fs.writeFileSync(join(root, 'package.json'), pkg('node server.js'))
+
+  // Start: running on 127.0.0.1, answers, output with the password hidden.
+  const rs = (await call('runner:start', { appId: a.id })).data
+  expect(rs?.ok === true, `start failed: ${JSON.stringify(rs)}`)
+  expect((await call('runner:start', { appId: a.id })).data?.ok === false, 'started twice')
+  const st = await waitFor(a.id, ['running', 'crashed'])
+  expect(st?.status === 'running' && st.url === `http://127.0.0.1:${port}` && st.exposure === 'local' && st.command === 'npm run start', `not running locally: ${JSON.stringify(st)}`)
+  expect((await get()) === 'hello from run-api', 'app does not answer')
+  const out = (await call('runner:output', { appId: a.id, after: 0 })).data
+  const text = (out?.lines ?? []).join('\n')
+  expect(/listening on 127\.0\.0\.1/.test(text) && /postgres:\/\/app:\*\*\*\*@db/.test(text) && !/s3cret/.test(text) && /Ready on http:\/\/127\.0\.0\.1/.test(text), `output wrong: ${text.slice(0, 500)}`)
+  const later = (await call('runner:output', { appId: a.id, after: out?.lineCount })).data
+  expect(later?.lines.length === 0, 'output after a line number repeated lines')
+  expect((await call('runner:open', { appId: a.id })).data?.ok === true, 'open refused')
+
+  // Stop: the whole process tree ends; the port is free.
+  const rstop = (await call('runner:stop', { appId: a.id })).data
+  const st2 = await status(a.id)
+  expect(rstop?.ok && st2?.status === 'stopped' && (await get()) === null, `stop failed: ${JSON.stringify([rstop, st2])}`)
+  expect((await call('runner:stop', { appId: a.id })).data?.ok === false, 'stopped a stopped app')
+
+  // A script that fails: "stopped by itself" with its exit code.
+  expect((await edit({ startScript: 'crash' }))?.ok && (await call('projects:approveCommands', { id: a.id, approve: true })).data?.ok, 'crash script not approved')
+  expect((await call('runner:start', { appId: a.id })).data?.ok, 'crash script did not start')
+  const st3 = await waitFor(a.id, ['crashed', 'stopped'])
+  const out3 = ((await call('runner:output', { appId: a.id, after: 0 })).data?.lines ?? []).join('\n')
+  expect(st3?.status === 'crashed' && st3.exitCode !== 0 && st3.exitCode !== null && /about to fail/.test(out3) && /stopped by itself/.test(out3), `crash not reported: ${JSON.stringify(st3)} ${out3.slice(-300)}`)
+  expect((await edit({}))?.ok && (await call('projects:approveCommands', { id: a.id, approve: true })).data?.ok, 'start script not approved again')
+
+  // UI: Run and Stop in the project's Details.
+  const slug = (await prisma.project.findUniqueOrThrow({ where: { id } })).slug
+  await win.webContents.reload()
+  let ui: any = null
+  for (let i = 0; i < 360 && !ui; i++) {
+    await new Promise((r) => setTimeout(r, 250))
+    ui = await win.webContents.executeJavaScript(`(() => {
+      const tab = [...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'Projects');
+      if (tab && !document.querySelector('[data-testid=projects-panel]')) tab.click();
+      const card = document.querySelector('[data-testid=project-row-${slug}]');
+      if (card && !document.querySelector('[data-testid=project-details]')) card.querySelector('[data-testid=project-open]')?.click();
+      const b = document.querySelector('[data-testid=project-details] [data-testid=app-run-start]:not([disabled])');
+      if (!b) return null;
+      b.click();
+      return true;
+    })()`)
+  }
+  let shown: any = null
+  for (let i = 0; ui && i < 240 && shown?.status !== 'running'; i++) {
+    await new Promise((r) => setTimeout(r, 250))
+    shown = await win.webContents.executeJavaScript(`(() => {
+      const s = document.querySelector('[data-testid=project-details] [data-testid=app-run-status]');
+      const o = document.querySelector('[data-testid=project-details] [data-testid=app-run-output]');
+      const u = document.querySelector('[data-testid=project-details] [data-testid=app-run-url]');
+      return s ? { status: s.dataset.status, output: o ? o.textContent : '', url: u ? u.textContent : null } : null;
+    })()`)
+  }
+  expect(shown?.status === 'running' && /listening on/.test(shown.output) && shown.url === `http://127.0.0.1:${port}`, `Run button did not work: ${JSON.stringify(shown).slice(0, 400)}`)
+  await screenshot(win, 'app-running')
+  await win.webContents.executeJavaScript(`document.querySelector('[data-testid=project-details] [data-testid=app-stop]')?.click()`)
+  let stoppedShown = false
+  for (let i = 0; i < 120 && !stoppedShown; i++) {
+    await new Promise((r) => setTimeout(r, 250))
+    stoppedShown = await win.webContents.executeJavaScript(`document.querySelector('[data-testid=project-details] [data-testid=app-run-status]')?.dataset.status === 'stopped'`)
+  }
+  expect(stoppedShown && (await get()) === null, 'Stop button did not work')
+
+  const audits = await Promise.all(['app.started', 'app.stopped', 'app.crashed'].map((action) => prisma.auditLog.count({ where: { action, targetId: a.id } })))
+  expect(audits[0] === 3 && audits[1] === 2 && audits[2] === 1, `audit wrong: ${audits.join()}`)
+  await call('auth:logout')
+  fs.rmSync(base, { recursive: true, force: true })
+  console.log(`SMOKE_RUNAPP ${failures.length ? 'issues' : 'ok'}`)
+  return failures
+}
+
 /** Phase 4 step 4: loading project data (SQL files, Prisma migrations) with preview and approval. */
 async function smokeTestProjectData(win: BrowserWindow): Promise<string[]> {
   const failures: string[] = []
@@ -5493,6 +5651,7 @@ async function smokeTestDatabase(win: BrowserWindow): Promise<string[]> {
   if (restarted.state === 'running') failures.push(...(await smokeTestRestore(win)).map((f) => `restore: ${f}`))
   if (restarted.state === 'running') failures.push(...(await smokeTestRestoreDdcc(win)).map((f) => `restore ddcc: ${f}`))
   if (restarted.state === 'running') failures.push(...(await smokeTestBackupSchedule(win)).map((f) => `schedule: ${f}`))
+  if (restarted.state === 'running') failures.push(...(await smokeTestRunApp(win)).map((f) => `run app: ${f}`))
 
   const stoppedAgain = await stopDatabase()
   if (stoppedAgain.state !== 'stopped') failures.push('database did not stop after restart')
@@ -5627,6 +5786,11 @@ function registerHandlers(): void {
   handle('backups:restore', (req, { actor }) => restoreBackup(actor!, req))
   handle('backups:schedule', (req, { actor }) => saveSchedule(actor!, req))
   handle('backups:verify', (req, { actor }) => verifyBackup(actor!, req))
+  handle('runner:start', (req, { actor }) => startApp(actor!, req))
+  handle('runner:stop', (req, { actor }) => stopApp(actor!, req))
+  handle('runner:status', (req, { actor }) => appStatus(actor!, req))
+  handle('runner:output', (req, { actor }) => appOutput(actor!, req))
+  handle('runner:open', (req, { actor }) => openApp(actor!, req))
   handle('security:report', (_req, { actor }) => securityReport(actor!))
   handle('security:audit', (req) => auditLog(req))
   handle('security:endSession', (req, { actor }) => endSession(actor!, req))
@@ -5701,7 +5865,10 @@ app.on('before-quit', (event) => {
   stopBackupScheduler()
   stopPairing()
   stopSync()
-  void stopDatabase().finally(() => app.quit())
+  void stopAllApps()
+    .catch(() => undefined)
+    .then(() => stopDatabase())
+    .finally(() => app.quit())
 })
 
 // Tests use their own throwaway data folder so they never touch real data or clash with an open DDCC.
