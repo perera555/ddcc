@@ -29,6 +29,7 @@ import { runGitClone } from '../core/safe-exec'
 import { getPrisma } from '../database/client'
 import { createLocalDatabase } from '../database/project-databases'
 import { autoFillRunSettings } from './readiness'
+import { mariaStatus } from '../database/mariadb-manager'
 import { limitDenied } from '../users/entitlements'
 import { analyzeFolder, checkFolder } from './analyzer'
 
@@ -75,10 +76,14 @@ async function uniqueSlug(name: string): Promise<string> {
 async function arrangeDatabase(actor: Actor, projectId: string, projectName: string, a: ProjectAnalysis): Promise<{ database: string | null; note: string | null }> {
   if (!isAdmin(actor)) return { database: null, note: 'Only administrators can create databases. Ask an administrator to create one for this project.' }
   if (!a.databasePlan.canCreate || !a.databasePlan.suggestedName) return { database: null, note: a.databasePlan.reason }
+  const engine = a.databasePlan.engine === 'mysql' ? 'mariadb' : 'postgresql'
+  if (engine === 'mariadb' && mariaStatus().state !== 'running') {
+    return { database: null, note: mariaStatus().installed ? 'The project uses MySQL: start MariaDB on the Databases tab, then press "Create database" in the project\'s "Ready to run".' : 'The project uses MySQL: install MariaDB with one click in the project\'s "Ready to run" (or on the Databases tab); DDCC then creates its database.' }
+  }
   const base = a.databasePlan.suggestedName.slice(0, 37)
   for (let i = 1; i <= 9; i++) {
     const name = i === 1 ? base : `${base}_${i}`
-    const res = await createLocalDatabase(actor, { label: projectName.slice(0, 80), name, projectId })
+    const res = await createLocalDatabase(actor, { label: projectName.slice(0, 80), name, projectId, engine })
     if (res.ok) return { database: name, note: null }
     if (!/already exists/.test(res.fieldErrors?.name ?? '')) return { database: null, note: `The project was saved, but the database was not created: ${res.fieldErrors?.name ?? res.error}` }
   }

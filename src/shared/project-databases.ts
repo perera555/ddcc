@@ -4,6 +4,8 @@ export interface ProjectDatabaseRow {
   id: string
   label: string
   kind: 'LOCAL' | 'EXTERNAL'
+  /** postgresql or mariadb (MySQL projects) */
+  engine: string
   database: string
   username: string
   /** "DDCC's server (127.0.0.1:54329)" or "host:port". */
@@ -24,6 +26,8 @@ export interface CreateDatabaseInput {
   /** Database name: lowercase letters, digits and _, starting with a letter. */
   name: string
   projectId: string | null
+  /** default postgresql; mariadb for MySQL projects (DDCC's MariaDB) */
+  engine?: 'postgresql' | 'mariadb'
 }
 
 export type DatabaseErrors = Partial<Record<'label' | 'name' | 'projectId', string>>

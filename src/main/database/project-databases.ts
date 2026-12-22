@@ -17,6 +17,8 @@ import {
 import type { Actor } from '../auth/auth-service'
 import { getPrisma } from './client'
 import { APP_DATABASE, connectionConfig, getDbStatus } from './postgres-manager'
+import { createMariaDatabase, mariaSizes, testMariaDatabase } from './mariadb-projects'
+import { mariaStatus } from './mariadb-manager'
 
 /**
  * Databases for projects on the PostgreSQL inside DDCC.
@@ -53,8 +55,11 @@ async function hardenServer(c: pg.Client): Promise<void> {
 export async function listProjectDatabases(): Promise<ProjectDatabaseRow[]> {
   const prisma = getPrisma()
   const rows = await prisma.projectDatabase.findMany({ orderBy: { createdAt: 'desc' }, include: { project: { select: { name: true } } } })
-  const local = rows.filter((r) => r.kind === 'LOCAL').map((r) => r.database)
+  const local = rows.filter((r) => r.kind === 'LOCAL' && r.engine === 'postgresql').map((r) => r.database)
   const sizes = new Map<string, number>()
+  const mariaNames = rows.filter((r) => r.engine === 'mariadb').map((r) => r.database)
+  const mSizes = await mariaSizes(mariaNames).catch(() => new Map<string, number>())
+  const mPort = mariaStatus().port
   if (local.length && getDbStatus().state === 'running') {
     const found = await prisma.$queryRaw<Array<{ name: string; size: bigint }>>`
       SELECT datname AS name, pg_database_size(datname) AS size FROM pg_database WHERE datname = ANY(${local})`
@@ -65,13 +70,14 @@ export async function listProjectDatabases(): Promise<ProjectDatabaseRow[]> {
     id: r.id,
     label: r.label,
     kind: r.kind,
+    engine: r.engine,
     database: r.database,
     username: r.username,
-    server: r.kind === 'LOCAL' ? `DDCC's server (127.0.0.1:${port ?? '—'})` : `${r.host}:${r.port}`,
+    server: r.engine === 'mariadb' ? `DDCC's MariaDB (127.0.0.1:${mPort ?? '—'})` : r.kind === 'LOCAL' ? `DDCC's server (127.0.0.1:${port ?? '—'})` : `${r.host}:${r.port}`,
     sslMode: r.sslMode,
     projectId: r.projectId,
     projectName: r.project?.name ?? null,
-    sizeBytes: sizes.get(r.database) ?? null,
+    sizeBytes: (r.engine === 'mariadb' ? mSizes.get(r.database) : sizes.get(r.database)) ?? null,
     lastCheckedAt: r.lastCheckedAt?.toISOString() ?? null,
     lastCheckOk: r.lastCheckOk,
     lastCheckMessage: r.lastCheckMessage,
@@ -80,6 +86,7 @@ export async function listProjectDatabases(): Promise<ProjectDatabaseRow[]> {
 }
 
 export async function createLocalDatabase(actor: Actor, raw: CreateDatabaseInput): Promise<CreateDatabaseResult> {
+  if (raw?.engine === 'mariadb') return createMariaDatabase(actor, raw)
   const input: CreateDatabaseInput = {
     label: String(raw?.label ?? '').trim(),
     name: String(raw?.name ?? '').trim(),
@@ -168,6 +175,7 @@ export async function testProjectDatabase(raw: { id: string }): Promise<TestData
   const prisma = getPrisma()
   const row = await prisma.projectDatabase.findUnique({ where: { id: String(raw?.id ?? '') }, include: { secret: true } })
   if (!row) return { ok: false, error: 'Database not found.' }
+  if (row.engine === 'mariadb') return testMariaDatabase(row)
   if (row.kind === 'EXTERNAL') {
     const result = await tryExternal({
       label: row.label,

@@ -152,7 +152,7 @@ function readHead(path: string): string {
 }
 
 async function targets(projectId: string): Promise<DataTarget[]> {
-  const rows = await getPrisma().projectDatabase.findMany({ where: { projectId, kind: 'LOCAL' }, orderBy: { createdAt: 'asc' } })
+  const rows = await getPrisma().projectDatabase.findMany({ where: { projectId, kind: 'LOCAL', engine: 'postgresql' }, orderBy: { createdAt: 'asc' } })
   return rows.map((r) => ({ id: r.id, label: r.label, database: r.database }))
 }
 
@@ -186,7 +186,7 @@ export async function dataSources(actor: Actor, req: { projectId?: unknown } | u
 /** Connects with the project's own login to its database on DDCC's PostgreSQL. */
 async function projectClient(databaseId: string, projectId: string): Promise<{ client: pg.Client; name: string; id: string } | { error: string }> {
   const row = await getPrisma().projectDatabase.findUnique({ where: { id: databaseId }, include: { secret: true } })
-  if (!row || row.projectId !== projectId || row.kind !== 'LOCAL') return { error: "Choose one of this project's databases on DDCC's PostgreSQL." }
+  if (!row || row.projectId !== projectId || row.kind !== 'LOCAL' || row.engine !== 'postgresql') return { error: "Choose one of this project's databases on DDCC's PostgreSQL." }
   const status = getDbStatus()
   if (status.state !== 'running' || !status.port) return { error: 'The database is not running.' }
   const client = new pg.Client({

@@ -4,6 +4,7 @@ import { APP_ROLES, APP_ROLE_LABELS, type AppRoleKey, type CodeCheckView, type C
 import type { GitCommitWarning, GitProjectView, GitRepoView } from '../../../shared/git'
 import type { InstallPlan, ProjectRun, ProjectStepState, RunningApp } from '../../../shared/runner'
 import type { ProjectReadiness, SettingSource } from '../../../shared/readiness'
+import type { MariaInstallPlan } from '../../../shared/mariadb'
 import { callBackend } from '../lib/backend'
 import { FixDialog } from './SystemPanel'
 
@@ -1058,9 +1059,12 @@ function ReadinessSection(props: { projectId: string; projectName: string; stamp
   const [fixing, setFixing] = useState<string | null>(null)
   const [jobId, setJobId] = useState<string | null>(null)
   const [values, setValues] = useState<Record<string, string>>({})
+  const [mariaPlan, setMariaPlan] = useState<MariaInstallPlan | null>(null)
+  const [mariaBusy, setMariaBusy] = useState<string | null>(null)
   const load = useCallback(async () => {
     const res = await callBackend('projects:readiness', { projectId: props.projectId })
     if (res.ok) setR(res.data)
+    return res.ok ? res.data : null
   }, [props.projectId])
   useEffect(() => {
     void load()
@@ -1108,14 +1112,57 @@ function ReadinessSection(props: { projectId: string; projectName: string; stamp
       setValues({})
       return { ok: true, text }
     })
-  const createDb = (name: string): Promise<void> =>
+  const createDb = (name: string, engine: 'postgresql' | 'mariadb'): Promise<void> =>
     run(async () => {
-      const res = await callBackend('dbs:create', { label: props.projectName.slice(0, 80), name, projectId: props.projectId })
+      const res = await callBackend('dbs:create', { label: props.projectName.slice(0, 80), name, projectId: props.projectId, engine })
       if (!res.ok) return { ok: false, error: res.error }
       if (!res.data.ok) return { ok: false, error: res.data.error ?? Object.values(res.data.fieldErrors ?? {}).join(' ') }
       await callBackend('projects:autoFill', { projectId: props.projectId })
       return { ok: true, text: `Database ${name} created; the apps get its settings when they start.` }
     })
+
+  // MariaDB for MySQL projects: install (after confirming), then the project's database is created automatically.
+  const openMaria = async (): Promise<void> => {
+    setMsg(null)
+    const res = await callBackend('mariadb:plan')
+    if (!res.ok) return setMsg({ text: res.error, error: true })
+    if (!res.data.ok) return setMsg({ text: res.data.error, error: true })
+    setMariaPlan(res.data.plan)
+  }
+  const afterMaria = async (): Promise<void> => {
+    const now = await load()
+    const create = now?.checks.find((c) => c.action?.kind === 'createDatabase')?.action
+    if (create?.kind === 'createDatabase') await createDb(create.name, create.engine)
+  }
+  const installMaria = async (): Promise<void> => {
+    if (!mariaPlan) return
+    const res = await callBackend('mariadb:install', { confirmToken: mariaPlan.confirmToken })
+    setMariaPlan(null)
+    if (!res.ok) return setMsg({ text: res.error, error: true })
+    if (!res.data.ok) return setMsg({ text: res.data.error, error: true })
+    setMariaBusy('Downloading MariaDB…')
+    for (;;) {
+      await new Promise((t) => setTimeout(t, 1500))
+      const st = await callBackend('mariadb:status')
+      if (!st.ok) break
+      if (['downloading', 'installing', 'starting'].includes(st.data.state)) {
+        setMariaBusy(st.data.state === 'downloading' ? `Downloading MariaDB ${st.data.percent ?? 0}%…` : st.data.message || 'Installing MariaDB…')
+        continue
+      }
+      setMariaBusy(null)
+      if (st.data.state !== 'running') return setMsg({ text: st.data.error ?? 'MariaDB did not start.', error: true })
+      break
+    }
+    await afterMaria()
+  }
+  const startMaria = async (): Promise<void> => {
+    setMariaBusy('Starting MariaDB…')
+    const res = await callBackend('mariadb:startStop', { start: true })
+    setMariaBusy(null)
+    if (!res.ok) return setMsg({ text: res.error, error: true })
+    if (!res.data.ok) return setMsg({ text: res.data.error, error: true })
+    await afterMaria()
+  }
 
   if (!r) return null
   const typed = Object.entries(values).filter(([, v]) => v.trim())
@@ -1142,8 +1189,26 @@ function ReadinessSection(props: { projectId: string; projectName: string; stamp
               </button>
             )}
             {c.action?.kind === 'createDatabase' && (
-              <button className="btn-primary ml-auto text-xs" disabled={busy} onClick={() => void createDb((c.action as { name: string }).name)} data-testid="readiness-create-db">
+              <button
+                className="btn-primary ml-auto text-xs"
+                disabled={busy}
+                onClick={() => {
+                  const act = c.action as { name: string; engine: 'postgresql' | 'mariadb' }
+                  void createDb(act.name, act.engine)
+                }}
+                data-testid="readiness-create-db"
+              >
                 Create database
+              </button>
+            )}
+            {c.action?.kind === 'installMaria' && !mariaPlan && (
+              <button className="btn-primary ml-auto text-xs" disabled={busy || !!mariaBusy} onClick={() => void openMaria()} data-testid="readiness-install-maria">
+                {mariaBusy ?? 'Install MariaDB'}
+              </button>
+            )}
+            {c.action?.kind === 'startMaria' && (
+              <button className="btn-primary ml-auto text-xs" disabled={busy || !!mariaBusy} onClick={() => void startMaria()} data-testid="readiness-start-maria">
+                {mariaBusy ?? 'Start MariaDB'}
               </button>
             )}
             {c.action?.kind === 'appPanel' && (
@@ -1157,6 +1222,25 @@ function ReadinessSection(props: { projectId: string; projectName: string; stamp
           </li>
         ))}
       </ul>
+
+      {mariaPlan && (
+        <div className="mt-2 space-y-1 rounded-md border border-sky-500/40 bg-sky-500/10 p-3 text-xs" data-testid="readiness-maria-plan">
+          <p>
+            DDCC will download MariaDB {mariaPlan.version} (about {mariaPlan.sizeMB} MB, free and open-source) from the official MariaDB site, check its fingerprint, run it on this computer only, and then create this project's
+            database and login.
+          </p>
+          <p className="break-all text-slate-400">{mariaPlan.url}</p>
+          <div className="flex gap-2 pt-1">
+            <button className="btn-primary text-xs" onClick={() => void installMaria()} data-testid="readiness-maria-confirm">
+              Download and install
+            </button>
+            <button className="btn-secondary text-xs" onClick={() => setMariaPlan(null)}>
+              Cancel
+            </button>
+          </div>
+        </div>
+      )}
+      {mariaBusy && !mariaPlan && <p className="mt-1 text-xs text-sky-200">{mariaBusy}</p>}
 
       {(r.settings.length > 0 || r.database) && (
         <div className="mt-3 border-t border-slate-700/60 pt-2 text-xs" data-testid="readiness-settings">

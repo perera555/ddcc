@@ -5027,6 +5027,125 @@ async function smokeTestMariaDb(win: BrowserWindow): Promise<string[]> {
   return failures
 }
 
+/** Setup assistant step 4b: a MySQL project gets its own MariaDB database and login, and its settings. */
+async function smokeTestMysqlProject(win: BrowserWindow): Promise<string[]> {
+  const failures: string[] = []
+  const call = (channel: string, req?: unknown): Promise<any> =>
+    win.webContents.executeJavaScript(`window.ddcc.invoke(${JSON.stringify(channel)}, ${JSON.stringify(req ?? null)})`)
+  const expect = (cond: boolean, msg: string): void => {
+    if (!cond) failures.push(msg)
+  }
+  const fs = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms))
+  const M = await import('./database/mariadb-manager')
+  const R = await import('./projects/readiness')
+  const mysql = (await import('mysql2/promise')).default
+  const prisma = (await import('./database/client')).getPrisma()
+  const zip = process.env['DDCC_MARIADB_ZIP']
+  if (!zip || !fs.existsSync(zip)) {
+    console.log('SMOKE_MYSQLPROJECT skipped (set DDCC_MARIADB_ZIP)')
+    return failures
+  }
+  M.setMariaTestSource(zip)
+  const base = join(tmpdir(), `ddcc-mysqlproj-${process.pid}`)
+  fs.rmSync(base, { recursive: true, force: true })
+  const root = join(base, 'my-shop')
+  fs.mkdirSync(root, { recursive: true })
+  fs.writeFileSync(join(root, 'package.json'), JSON.stringify({ name: 'my-shop', scripts: { start: 'node server.js' }, dependencies: { mysql2: '^3.0.0' } }, null, 2))
+  fs.writeFileSync(join(root, 'server.js'), "console.log('hi')\n")
+  fs.writeFileSync(join(root, '.env.example'), 'DATABASE_URL=\nDB_HOST=\nDB_PASSWORD=\nMYSQL_DATABASE=\nAPP_KEY=\n')
+  try {
+    await call('auth:logout')
+    await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+    const wasInstalled = (await call('mariadb:status')).data?.installed === true
+    // When MariaDB is installed (e.g. by the MariaDB test), stop it, so the "start" path is used.
+    if (wasInstalled) await call('mariadb:startStop', { start: false })
+    const added = (await call('projects:add', { path: root, name: 'My Shop', createDatabase: true })).data
+    expect(added?.ok && added.database === null && /MariaDB/.test(added.databaseNote ?? ''), `import with MariaDB not running wrong: ${JSON.stringify(added)}`)
+    const id = added?.id as string
+    const ready = async (): Promise<any> => (await call('projects:readiness', { projectId: id })).data
+    let r = await ready()
+    const dbCheck = r?.checks?.find((c: any) => c.key === 'database')
+    expect(dbCheck?.status === 'todo' && dbCheck.action?.kind === (wasInstalled ? 'startMaria' : 'installMaria'), `database check before wrong: ${JSON.stringify(dbCheck)}`)
+
+    // The user's path: Details › Ready to run › Install / Start MariaDB → the project's database is created.
+    const slug = (await prisma.project.findUniqueOrThrow({ where: { id } })).slug
+    await win.webContents.reload()
+    let clicked = false
+    for (let i = 0; i < 360 && !clicked; i++) {
+      await sleep(250)
+      clicked = await win.webContents.executeJavaScript(`(() => {
+        const tab = [...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'Projects');
+        if (tab && !document.querySelector('[data-testid=projects-panel]')) tab.click();
+        const card = document.querySelector('[data-testid=project-row-${slug}]');
+        if (card && !document.querySelector('[data-testid=project-details]')) card.querySelector('[data-testid=project-open]')?.click();
+        const confirm = document.querySelector('[data-testid=readiness-maria-confirm]');
+        if (confirm) { confirm.click(); return true; }
+        const start = document.querySelector('[data-testid=readiness-start-maria]');
+        if (start) { start.click(); return true; }
+        document.querySelector('[data-testid=readiness-install-maria]')?.click();
+        return false;
+      })()`)
+    }
+    expect(clicked, 'MariaDB button not found in Ready to run')
+    let dbStatus = ''
+    for (let i = 0; i < 600 && dbStatus !== 'ok'; i++) {
+      await sleep(500)
+      dbStatus = await win.webContents.executeJavaScript(`document.querySelector('[data-testid=readiness-database]')?.dataset.status ?? ''`)
+    }
+    expect(dbStatus === 'ok', `database not ready after the button: ${dbStatus} / ${await win.webContents.executeJavaScript(`document.querySelector('[data-testid=readiness]')?.textContent?.slice(0, 400)`)}`)
+    await screenshot(win, 'mysql-project')
+
+    r = await ready()
+    const src = (r?.settings ?? []).map((x: any) => `${x.key}:${x.source}`).join(',')
+    expect(src === 'DATABASE_URL:database,DB_HOST:database,DB_PASSWORD:database,MYSQL_DATABASE:database,APP_KEY:generated', `settings wrong: ${src}`)
+    expect(r?.database?.engine === 'mariadb' && r.databaseKeys.includes('MYSQL_PASSWORD') && !r.databaseKeys.includes('PGPASSWORD'), `database info wrong: ${JSON.stringify(r?.database)}`)
+    const env = (await R.projectRunEnv(id)).env
+    expect(/^mysql:\/\/[^:]+:[^@]+@127\.0\.0\.1:\d+\/\w+$/.test(env['DATABASE_URL'] ?? '') && env['DB_CONNECTION'] === 'mysql' && env['MYSQL_DATABASE'] === r?.database?.name && !('PGPASSWORD' in env), `app settings wrong: ${Object.keys(env).join(',')}`)
+
+    // The project's login: its own database only.
+    const c = await mysql.createConnection({ uri: env['DATABASE_URL']! })
+    try {
+      const [[cur]] = (await c.query('SELECT DATABASE() AS db')) as any
+      const [dbs] = (await c.query('SHOW DATABASES')) as any
+      await c.query('CREATE TABLE t (id INT PRIMARY KEY)')
+      await c.query('INSERT INTO t VALUES (1)')
+      expect(cur?.db === r?.database?.name, `connected to the wrong database: ${cur?.db}`)
+      expect(dbs.map((d: any) => d.Database).sort().join() === ['information_schema', r?.database?.name].sort().join(), `login sees other databases: ${dbs.map((d: any) => d.Database).join()}`)
+      let blocked = false
+      try {
+        await c.query('SELECT * FROM mysql.user')
+      } catch {
+        blocked = true
+      }
+      expect(blocked, 'the project login can read MariaDB\'s own tables')
+    } finally {
+      await c.end()
+    }
+    const dbId = r?.database?.id
+    const t = (await call('dbs:test', { id: dbId })).data
+    expect(t?.ok && /cannot see other databases/.test(t.message), `database test wrong: ${JSON.stringify(t)}`)
+    const list = (await call('dbs:list')).data
+    const row = list?.find((x: any) => x.id === dbId)
+    expect(row?.engine === 'mariadb' && /MariaDB/.test(row.server) && typeof row.sizeBytes === 'number', `list row wrong: ${JSON.stringify(row)}`)
+    const bk = (await call('backups:runProject', { databaseId: dbId })).data
+    expect(bk && !bk.ok && /not backed up by DDCC yet/.test(bk.error ?? ''), `MariaDB backup not refused clearly: ${JSON.stringify(bk)}`)
+    // Name clash: refused, nothing created.
+    const again = (await call('dbs:create', { label: 'x', name: r?.database?.name, projectId: id, engine: 'mariadb' })).data
+    expect(!again?.ok && /already exists/.test(again?.fieldErrors?.name ?? ''), `duplicate name not refused: ${JSON.stringify(again)}`)
+    await call('auth:logout')
+    await call('auth:login', { mode: 'user', login: 'expiring', password: 'Us3r-Passw0rd!' })
+    expect(!(await call('dbs:create', { label: 'x', name: 'user_try', projectId: null, engine: 'mariadb' })).ok, 'a user created a MariaDB database')
+  } finally {
+    M.setMariaTestSource(null)
+    await call('auth:logout')
+    fs.rmSync(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 })
+  }
+  console.log(`SMOKE_MYSQLPROJECT ${failures.length ? 'issues' : 'ok'}`)
+  return failures
+}
+
 /** Phase 4 step 4: loading project data (SQL files, Prisma migrations) with preview and approval. */
 async function smokeTestProjectData(win: BrowserWindow): Promise<string[]> {
   const failures: string[] = []
@@ -7226,6 +7345,7 @@ async function smokeTestDatabase(win: BrowserWindow): Promise<string[]> {
   if (restarted.state === 'running' && want('OneClick')) failures.push(...(await smokeTestOneClick(win)).map((f) => `one-click setup: ${f}`))
   if (restarted.state === 'running' && want('Readiness')) failures.push(...(await smokeTestReadiness(win)).map((f) => `readiness: ${f}`))
   if (restarted.state === 'running' && want('MariaDb')) failures.push(...(await smokeTestMariaDb(win)).map((f) => `mariadb: ${f}`))
+  if (restarted.state === 'running' && want('MysqlProject')) failures.push(...(await smokeTestMysqlProject(win)).map((f) => `mysql project: ${f}`))
 
   const stoppedAgain = await stopDatabase()
   if (stoppedAgain.state !== 'stopped') failures.push('database did not stop after restart')

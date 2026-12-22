@@ -126,7 +126,7 @@ async function databases(): Promise<{ list: DatabaseUse[]; error: string | null 
     const prisma = getPrisma()
     const rows = await prisma.$queryRaw<Array<{ name: string; size: bigint }>>`
       SELECT datname AS name, pg_database_size(datname) AS size FROM pg_database WHERE NOT datistemplate ORDER BY pg_database_size(datname) DESC`
-    const linked = await prisma.projectDatabase.findMany({ where: { kind: 'LOCAL', host: null }, select: { database: true, project: { select: { name: true } } } })
+    const linked = await prisma.projectDatabase.findMany({ where: { kind: 'LOCAL', host: null, engine: 'postgresql' }, select: { database: true, project: { select: { name: true } } } })
     const owner = new Map(linked.map((l) => [l.database, l.project?.name ?? null]))
     return {
       list: rows.map((r) => ({ name: r.name, sizeBytes: Number(r.size), project: owner.get(r.name) ?? null, system: r.name === APP_DATABASE || r.name === 'postgres' })),

@@ -360,7 +360,9 @@ export async function verifyBackup(actor: Actor, req: { name?: unknown; folder?:
 // ── Project databases (Phase 16 step 2) ─────────────────────────────────────
 
 /** Only databases on DDCC's own server can be read with DDCC's own login. */
-const isOwnServer = (db: { kind: string; host: string | null }): boolean => db.kind === 'LOCAL' && db.host == null
+/** DDCC's own PostgreSQL. MariaDB databases (MySQL projects) are not backed up by DDCC yet. */
+const isOwnServer = (db: { kind: string; host: string | null; engine?: string }): boolean => db.kind === 'LOCAL' && db.host == null && (db.engine ?? 'postgresql') === 'postgresql'
+const MARIA_NOT_YET = 'MariaDB (MySQL) databases are not backed up by DDCC yet. Until then, copy its data with the project\'s own export (for example mysqldump).'
 
 async function writeProjectBackup(
   db: { id: string; database: string; label: string; project: { name: string } | null },
@@ -403,6 +405,7 @@ export async function runProjectBackup(actor: Actor | null, req: { databaseId?: 
   const prisma = getPrisma()
   const db = await prisma.projectDatabase.findUnique({ where: { id: String(req?.databaseId ?? '') }, include: { project: { select: { name: true } } } })
   if (!db) return { ok: false, error: 'Database not found.' }
+  if (db.engine === 'mariadb') return { ok: false, error: MARIA_NOT_YET }
   if (!isOwnServer(db)) return { ok: false, error: 'DDCC backs up databases on its own server only. For an external database use that server\'s own backup (for example pg_dump or the hosting provider\'s backups).' }
   const s = await settings()
   if (!s.folder) return { ok: false, error: 'Choose a backup folder first.' }
@@ -462,7 +465,7 @@ export async function projectDatabaseRows(): Promise<BackupsView['projectDatabas
       database: d.database,
       project: d.project?.name ?? null,
       canBackup: isOwnServer(d),
-      why: isOwnServer(d) ? null : "External database: use that server's own backups",
+      why: isOwnServer(d) ? null : d.engine === 'mariadb' ? MARIA_NOT_YET : "External database: use that server's own backups",
       lastBackupAt: last?.createdAt.toISOString() ?? null,
       lastFailed: mine[0] && !mine[0].ok ? (mine[0].error ?? 'failed') : null,
       notCovered: ((last?.counts ?? {}) as { notCovered?: string[] }).notCovered ?? []
@@ -1046,7 +1049,7 @@ export async function runDueBackups(now = new Date()): Promise<{ made: number; f
     if (d.ok) result.made++
     else await failed('ddcc', 'DDCC data', 'ddcc', d.error, {})
     if (s.projectDbs) {
-      for (const db of await prisma.projectDatabase.findMany({ where: { kind: 'LOCAL', host: null }, orderBy: { label: 'asc' } })) {
+      for (const db of await prisma.projectDatabase.findMany({ where: { kind: 'LOCAL', host: null, engine: 'postgresql' }, orderBy: { label: 'asc' } })) {
         const r = await runProjectBackup(null, { databaseId: db.id }, 'scheduled')
         if (r.ok) result.made++
         else await failed('project-db', `database ${db.database}`, `db:${db.id}`, r.error, { databaseId: db.id })

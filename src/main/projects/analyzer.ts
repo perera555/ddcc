@@ -320,18 +320,20 @@ function planDatabase(apps: DetectedApp[], folderName: string, details: ProjectD
           : all
             ? 'other'
             : null
-  if (engine === 'postgresql') {
+  if (engine === 'postgresql' || engine === 'mysql') {
     const base = suggestDbName(details.name ?? folderName) || 'project_db'
-    const name = (/^(pg_|ddcc_)/.test(base) || ['postgres', 'ddcc', 'template0', 'template1'].includes(base) ? `app_${base}` : base).slice(0, 40)
+    const name = (/^(pg_|ddcc_)/.test(base) || ['postgres', 'ddcc', 'template0', 'template1', 'mysql', 'sys', 'test'].includes(base) ? `app_${base}` : base).slice(0, 40)
     return {
       engine,
       suggestedName: name.length >= 3 ? name : `${name}_db`,
       canCreate: true,
-      reason: 'The project uses PostgreSQL. DDCC can create its own database and login for it on this computer.'
+      reason:
+        engine === 'postgresql'
+          ? 'The project uses PostgreSQL. DDCC can create its own database and login for it on this computer.'
+          : 'The project uses MySQL. DDCC can create its own database and login for it on DDCC\'s MariaDB (MySQL-compatible), on this computer.'
     }
   }
   const reasons: Record<string, string> = {
-    mysql: 'The project uses MySQL. DDCC manages PostgreSQL only, so the project keeps its own MySQL server.',
     mongodb: 'The project uses MongoDB. DDCC manages PostgreSQL only, so the project keeps its own MongoDB.',
     sqlite: 'The project uses SQLite, a file inside the project. No database server is needed.',
     other: 'The project uses a database library DDCC cannot match to a server type. You can create a PostgreSQL database later if needed.'

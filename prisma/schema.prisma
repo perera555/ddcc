@@ -390,6 +390,8 @@ model ProjectDatabase {
   projectId        String?
   project          Project?     @relation(fields: [projectId], references: [id], onDelete: Restrict)
   kind             DatabaseKind @default(LOCAL)
+  /// postgresql (DDCC's own server or external) or mariadb (DDCC's MariaDB, for MySQL projects)
+  engine           String       @default("postgresql")
   label            String
   host             String? // LOCAL: null = DDCC's own server (its port can change)
   port             Int?

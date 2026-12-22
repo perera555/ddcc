@@ -7,6 +7,7 @@ import type { AutoFillResult, ProjectReadiness, ReadinessCheck, SaveRunSettingsR
 import type { Actor } from '../auth/auth-service'
 import { getPrisma } from '../database/client'
 import { getDbStatus } from '../database/postgres-manager'
+import { mariaStatus } from '../database/mariadb-manager'
 import { checkRuntimeKeys } from '../system/runtimes'
 
 /**
@@ -31,6 +32,8 @@ const GENERATE = /(^|_)(SECRET|SECRET_KEY|APP_KEY|JWT_SECRET|SESSION_SECRET|NEXT
 
 /** Database names the apps receive (PostgreSQL). */
 export const DATABASE_KEYS = ['DATABASE_URL', 'PGHOST', 'PGPORT', 'PGDATABASE', 'PGUSER', 'PGPASSWORD', 'DB_CONNECTION', 'DB_HOST', 'DB_PORT', 'DB_DATABASE', 'DB_NAME', 'DB_USERNAME', 'DB_USER', 'DB_PASSWORD', 'POSTGRES_HOST', 'POSTGRES_PORT', 'POSTGRES_DB', 'POSTGRES_USER', 'POSTGRES_PASSWORD']
+/** Database names the apps receive (MariaDB / MySQL). */
+export const MYSQL_KEYS = ['DATABASE_URL', 'DB_CONNECTION', 'DB_HOST', 'DB_PORT', 'DB_DATABASE', 'DB_NAME', 'DB_USERNAME', 'DB_USER', 'DB_PASSWORD', 'MYSQL_HOST', 'MYSQL_PORT', 'MYSQL_DATABASE', 'MYSQL_USER', 'MYSQL_PASSWORD']
 
 interface Stored {
   useDatabase?: boolean
@@ -45,7 +48,7 @@ async function loadStored(projectId: string): Promise<Stored | null> {
 async function project(projectId: unknown) {
   return getPrisma().project.findUnique({
     where: { id: String(projectId ?? '') },
-    include: { apps: { orderBy: { startOrder: 'asc' } }, databases: { orderBy: { createdAt: 'asc' }, select: { id: true, label: true, database: true, kind: true } } }
+    include: { apps: { orderBy: { startOrder: 'asc' } }, databases: { orderBy: { createdAt: 'asc' }, select: { id: true, label: true, database: true, kind: true, engine: true } } }
   })
 }
 
@@ -62,10 +65,17 @@ function analysisOf(p: ProjectRow): { envExampleKeys: string[]; envFiles: string
   }
 }
 
+/** The project's database the apps use: MariaDB for MySQL projects, otherwise PostgreSQL (or whatever is linked). */
+function dbOf(p: ProjectRow, engine: string | null): ProjectRow['databases'][number] | null {
+  const want = engine === 'mysql' ? 'mariadb' : engine === 'postgresql' ? 'postgresql' : null
+  return (want ? p.databases.find((d) => d.engine === want) : p.databases[0]) ?? null
+}
+
 /** Default: the apps get the database settings when the project has a DDCC database and no .env of its own. */
-function useDatabaseOf(stored: Stored | null, p: ProjectRow, envFiles: string[]): boolean {
-  if (typeof stored?.useDatabase === 'boolean') return stored.useDatabase && p.databases.length > 0
-  return p.databases.length > 0 && envFiles.length === 0
+function useDatabaseOf(stored: Stored | null, p: ProjectRow, envFiles: string[], engine: string | null): boolean {
+  const has = !!dbOf(p, engine)
+  if (typeof stored?.useDatabase === 'boolean') return stored.useDatabase && has
+  return has && envFiles.length === 0
 }
 
 /** Runtime keys an app needs, from what the scan found. */
@@ -91,7 +101,7 @@ export async function projectReadiness(actor: Actor, req: { projectId?: unknown 
   if (!p) return null
   const a = analysisOf(p)
   const stored = await loadStored(p.id)
-  const useDatabase = useDatabaseOf(stored, p, a.envFiles)
+  const useDatabase = useDatabaseOf(stored, p, a.envFiles, a.engine)
   const checks: ReadinessCheck[] = []
 
   // Programs.
@@ -108,18 +118,31 @@ export async function projectReadiness(actor: Actor, req: { projectId?: unknown 
   }
 
   // Database.
-  const db = p.databases[0] ?? null
-  if (a.engine === 'postgresql' || (db && !a.engine)) {
+  const db = dbOf(p, a.engine)
+  if (a.engine === 'mysql') {
+    const m = mariaStatus()
+    if (db) {
+      checks.push(
+        m.state === 'running'
+          ? { key: 'database', label: 'Database', status: 'ok', detail: `${db.database} (MariaDB, MySQL-compatible, on this computer inside DDCC).`, action: null }
+          : { key: 'database', label: 'Database', status: 'todo', detail: `${db.database}: DDCC's MariaDB is not running.`, action: { kind: 'startMaria' } }
+      )
+    } else if (!m.installed) {
+      checks.push({ key: 'database', label: 'Database', status: 'todo', detail: 'The project uses MySQL. DDCC can install MariaDB (free, MySQL-compatible, about 95 MB) and then create the project\'s own database and login.', action: { kind: 'installMaria' } })
+    } else if (m.state !== 'running') {
+      checks.push({ key: 'database', label: 'Database', status: 'todo', detail: 'The project uses MySQL. DDCC\'s MariaDB is installed but not running.', action: { kind: 'startMaria' } })
+    } else {
+      checks.push({ key: 'database', label: 'Database', status: 'todo', detail: 'The project uses MySQL but has no database yet. DDCC can create one on its MariaDB with its own login.', action: a.suggestedName ? { kind: 'createDatabase', name: a.suggestedName, engine: 'mariadb' } : null })
+    }
+  } else if (a.engine === 'postgresql' || (db && !a.engine)) {
     const status = getDbStatus()
     if (!db) {
-      checks.push({ key: 'database', label: 'Database', status: 'todo', detail: 'The project uses PostgreSQL but has no database yet. DDCC can create one with its own login.', action: a.suggestedName ? { kind: 'createDatabase', name: a.suggestedName } : null })
+      checks.push({ key: 'database', label: 'Database', status: 'todo', detail: 'The project uses PostgreSQL but has no database yet. DDCC can create one with its own login.', action: a.suggestedName ? { kind: 'createDatabase', name: a.suggestedName, engine: 'postgresql' } : null })
     } else if (db.kind === 'LOCAL' && status.state !== 'running') {
       checks.push({ key: 'database', label: 'Database', status: 'todo', detail: `${db.database}: DDCC's database server is not running (${status.state}).`, action: null })
     } else {
       checks.push({ key: 'database', label: 'Database', status: 'ok', detail: `${db.database} (${db.kind === 'LOCAL' ? 'on this computer, inside DDCC' : 'external server'}).`, action: null })
     }
-  } else if (a.engine === 'mysql') {
-    checks.push({ key: 'database', label: 'Database', status: 'info', detail: 'The project uses MySQL. DDCC will set up MySQL / MariaDB in the next step of the setup assistant; until then it needs its own MySQL server.', action: null })
   } else if (a.engine === 'sqlite') {
     checks.push({ key: 'database', label: 'Database', status: 'ok', detail: 'SQLite: a file inside the project, no server needed.', action: null })
   } else if (a.engine) {
@@ -161,6 +184,7 @@ export async function projectReadiness(actor: Actor, req: { projectId?: unknown 
 
   // Settings.
   const entered = await secretNames(p.id)
+  const dbKeys = db?.engine === 'mariadb' || (!db && a.engine === 'mysql') ? MYSQL_KEYS : DATABASE_KEYS
   const generated = new Set(stored?.generated ?? [])
   const keys = [...new Set([...a.envExampleKeys, ...entered])]
   const settings: SettingRow[] = keys.map((key) => {
@@ -168,7 +192,7 @@ export async function projectReadiness(actor: Actor, req: { projectId?: unknown 
     let source: SettingSource
     if (DDCC_KEYS.has(up)) source = 'ddcc'
     else if (entered.includes(key)) source = generated.has(key) ? 'generated' : 'entered'
-    else if (useDatabase && DATABASE_KEYS.includes(up)) source = 'database'
+    else if (useDatabase && dbKeys.includes(up)) source = 'database'
     else if (a.envFiles.length) source = 'projectFile'
     else source = 'missing'
     return { key, source, canGenerate: GENERATE.test(key) }
@@ -190,9 +214,9 @@ export async function projectReadiness(actor: Actor, req: { projectId?: unknown 
     checks,
     settings,
     useDatabase,
-    database: db ? { id: db.id, label: db.label, name: db.database, kind: db.kind } : null,
+    database: db ? { id: db.id, label: db.label, name: db.database, kind: db.kind, engine: db.engine } : null,
     envFiles: a.envFiles,
-    databaseKeys: DATABASE_KEYS
+    databaseKeys: dbKeys
   }
 }
 
@@ -267,7 +291,7 @@ export async function autoFillRunSettings(actor: Actor, req: { projectId?: unkno
   const p = await project(req?.projectId)
   if (!p) return { ok: false, error: 'Project not found.' }
   const stored = await loadStored(p.id)
-  const useDatabase = p.databases.length > 0 && stored?.useDatabase !== false
+  const useDatabase = !!dbOf(p, analysisOf(p).engine) && stored?.useDatabase !== false
   const before = await projectReadiness(actor, { projectId: p.id })
   const toGenerate = (before?.settings ?? []).filter((s) => s.canGenerate && (s.source === 'missing' || s.source === 'projectFile')).map((s) => s.key)
   const r = await saveProjectRunSettings(actor, { projectId: p.id, useDatabase, generate: toGenerate })
@@ -292,8 +316,33 @@ export async function projectRunEnv(projectId: string): Promise<{ env: Record<st
   const stored = await loadStored(p.id)
   const env: Record<string, string> = {}
   const secrets: string[] = []
-  if (useDatabaseOf(stored, p, a.envFiles)) {
-    const row = await prisma.projectDatabase.findUnique({ where: { id: p.databases[0]!.id }, include: { secret: true } })
+  const chosen = dbOf(p, a.engine)
+  if (chosen && chosen.engine === 'mariadb' && useDatabaseOf(stored, p, a.envFiles, a.engine)) {
+    const row = await prisma.projectDatabase.findUnique({ where: { id: chosen.id }, include: { secret: true } })
+    const m = mariaStatus()
+    if (row && m.state === 'running' && m.port) {
+      const password = safeStorage.decryptString(Buffer.from(row.secret.encryptedValue))
+      secrets.push(password)
+      const host = '127.0.0.1'
+      Object.assign(env, {
+        DATABASE_URL: `mysql://${enc(row.username)}:${enc(password)}@${host}:${m.port}/${enc(row.database)}`,
+        DB_CONNECTION: 'mysql',
+        DB_HOST: host,
+        DB_PORT: String(m.port),
+        DB_DATABASE: row.database,
+        DB_NAME: row.database,
+        DB_USERNAME: row.username,
+        DB_USER: row.username,
+        DB_PASSWORD: password,
+        MYSQL_HOST: host,
+        MYSQL_PORT: String(m.port),
+        MYSQL_DATABASE: row.database,
+        MYSQL_USER: row.username,
+        MYSQL_PASSWORD: password
+      })
+    }
+  } else if (chosen && useDatabaseOf(stored, p, a.envFiles, a.engine)) {
+    const row = await prisma.projectDatabase.findUnique({ where: { id: chosen.id }, include: { secret: true } })
     const status = getDbStatus()
     const host = row?.kind === 'LOCAL' ? '127.0.0.1' : (row?.host ?? '')
     const port = row?.kind === 'LOCAL' ? status.port : (row?.port ?? 5432)

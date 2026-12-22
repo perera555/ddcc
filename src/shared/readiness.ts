@@ -4,7 +4,9 @@ export type ReadinessStatus = 'ok' | 'todo' | 'info'
 
 export type ReadinessAction =
   | { kind: 'installRuntime'; runtimeKey: string }
-  | { kind: 'createDatabase'; name: string }
+  | { kind: 'createDatabase'; name: string; engine: 'postgresql' | 'mariadb' }
+  | { kind: 'installMaria' }
+  | { kind: 'startMaria' }
   | { kind: 'settings' }
   | { kind: 'appPanel'; appId: string }
 
@@ -33,7 +35,7 @@ export interface ProjectReadiness {
   settings: SettingRow[]
   /** the apps are given the database settings (DATABASE_URL, PG…, DB_…) when DDCC starts them */
   useDatabase: boolean
-  database: { id: string; label: string; name: string; kind: 'LOCAL' | 'EXTERNAL' } | null
+  database: { id: string; label: string; name: string; kind: 'LOCAL' | 'EXTERNAL'; engine: string } | null
   /** the project has its own .env file(s) (never opened by DDCC) */
   envFiles: string[]
   /** names DDCC gives the apps from the database */
