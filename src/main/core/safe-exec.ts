@@ -105,7 +105,17 @@ export function findOnPath(program: string): string | null {
   return null
 }
 
-export function runAllowed(id: AllowedCommand): Promise<ExecResult> {
+/**
+ * Runs an allowlisted version check. A check that gives no answer in time is tried once more with
+ * more time: on a busy or slow PC (e.g. a program on a USB drive) the first start can be slow, and
+ * reporting a working tool as "not working" would send people to fix something that is fine.
+ */
+export async function runAllowed(id: AllowedCommand): Promise<ExecResult> {
+  const first = await runAllowedOnce(id, TIMEOUT_MS)
+  return first.timedOut ? runAllowedOnce(id, TIMEOUT_MS * 3) : first
+}
+
+function runAllowedOnce(id: AllowedCommand, timeoutMs: number): Promise<ExecResult & { timedOut?: boolean }> {
   const entry = Object.hasOwn(ALLOWED, id) ? ALLOWED[id] : undefined
   if (!entry) return Promise.resolve({ path: null, ok: false, output: '', error: 'Command not allowed.' })
   const path = findOnPath(entry.program)
@@ -122,15 +132,16 @@ export function runAllowed(id: AllowedCommand): Promise<ExecResult> {
     execFile(
       file,
       args,
-      { timeout: TIMEOUT_MS, maxBuffer: MAX_OUTPUT, windowsHide: true, windowsVerbatimArguments: verbatim, shell: false },
+      { timeout: timeoutMs, maxBuffer: MAX_OUTPUT, windowsHide: true, windowsVerbatimArguments: verbatim, shell: false },
       (err, stdout, stderr) => {
         const output = `${stdout ?? ''}${stderr ?? ''}`.trim().slice(0, 2000)
-        const timedOut = err && 'killed' in err && err.killed
+        const timedOut = !!(err && 'killed' in err && err.killed)
         resolve({
           path,
           ok: !err,
           output,
-          error: err ? (timedOut ? `No answer within ${TIMEOUT_MS / 1000} s.` : `Exited with an error${'code' in err ? ` (${String(err.code)})` : ''}.`) : null
+          error: err ? (timedOut ? `No answer within ${timeoutMs / 1000} s.` : `Exited with an error${'code' in err ? ` (${String(err.code)})` : ''}.`) : null,
+          timedOut
         })
       }
     )

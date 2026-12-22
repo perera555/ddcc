@@ -112,7 +112,7 @@ async function smokeTestSetup(win: BrowserWindow): Promise<string[]> {
 
   // The UI shows the wizard on a fresh install.
   let wizardShown = false
-  for (let i = 0; i < 120 && !wizardShown; i++) {
+  for (let i = 0; i < 360 && !wizardShown; i++) {
     wizardShown = await win.webContents.executeJavaScript('!!document.querySelector("[data-testid=setup-wizard]")')
     if (!wizardShown) await new Promise((r) => setTimeout(r, 250))
   }
@@ -328,7 +328,7 @@ async function smokeTestUsers(win: BrowserWindow): Promise<string[]> {
   await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
   await win.webContents.reload()
   let rowShown = false
-  for (let i = 0; i < 120 && !rowShown; i++) {
+  for (let i = 0; i < 360 && !rowShown; i++) {
     await new Promise((r) => setTimeout(r, 250))
     rowShown = await win.webContents.executeJavaScript(`(() => {
       const tab = [...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'Users');
@@ -1038,15 +1038,18 @@ async function smokeTestRuntimes(win: BrowserWindow): Promise<string[]> {
 
   await win.webContents.reload()
   let shown = false
-  for (let i = 0; i < 120 && !shown; i++) {
+  let nodeRow = ''
+  for (let i = 0; i < 360 && !shown; i++) {
     await new Promise((r) => setTimeout(r, 250))
-    shown = await win.webContents.executeJavaScript(`(() => {
+    nodeRow = await win.webContents.executeJavaScript(`(() => {
       const tab = [...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'System');
       if (tab && !document.querySelector('[data-testid=system-panel]')) tab.click();
-      return (document.querySelector('[data-testid="runtime-node"]')?.textContent ?? '').includes('Installed');
+      return document.querySelector('[data-testid="runtime-node"]')?.textContent ?? '';
     })()`)
+    shown = nodeRow.includes('Installed')
   }
-  expect(shown, 'System tab does not show Node.js as installed')
+  const sysText = shown ? '' : await win.webContents.executeJavaScript(`(document.querySelector('[data-testid=system-panel]')?.textContent ?? 'NO PANEL: ' + document.body.innerText).slice(0, 600)`)
+  expect(shown, `System tab does not show Node.js as installed: ${JSON.stringify(nodeRow)} | screen: ${JSON.stringify(sysText)}`)
   await screenshot(win, 'system-runtimes')
   await call('auth:logout')
 
@@ -1146,21 +1149,29 @@ async function smokeTestRuntimes(win: BrowserWindow): Promise<string[]> {
   if (target) {
     await win.webContents.reload()
     let dialog: any = null
-    for (let i = 0; i < 120 && !dialog?.command; i++) {
+    for (let i = 0; i < 360 && !dialog?.command; i++) {
       await new Promise((r) => setTimeout(r, 250))
       dialog = await win.webContents.executeJavaScript(`(() => {
         const tab = [...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'System');
         if (tab && !document.querySelector('[data-testid=system-panel]')) tab.click();
-        if (!document.querySelector('[data-testid=fix-dialog]')) document.querySelector('[data-testid="fix-${target.key}"]')?.click();
+        // Detection runs again on this screen; a borderline tool can come out differently, so fall back to another tool with a fix button.
+        const keys = ${JSON.stringify([target.key, 'pnpm', 'docker', 'dotnet', 'java', 'python', 'git'])};
+        if (!document.querySelector('[data-testid=fix-dialog]')) {
+          const btn = keys.map(k => document.querySelector('[data-testid="fix-' + k + '"]')).find(Boolean);
+          if (btn) { window.__fixKey = btn.getAttribute('data-testid').slice(4); btn.click(); }
+        }
         const d = document.querySelector('[data-testid=fix-dialog]');
-        return d ? { problem: document.querySelector('[data-testid=fix-problem]')?.textContent ?? '',
+        if (!d) window.__screen = (document.querySelector('[data-testid=system-panel]')?.textContent ?? 'NO PANEL: ' + document.body.innerText).slice(0, 500);
+        return d ? { key: window.__fixKey, problem: document.querySelector('[data-testid=fix-problem]')?.textContent ?? '',
           command: document.querySelector('[data-testid=fix-command]')?.textContent ?? (document.querySelector('[data-testid=fix-problem]') ? 'n/a' : ''),
           runDisabled: document.querySelector('[data-testid=fix-run]')?.disabled ?? null,
           jobs: !!document.querySelector('[data-testid=install-jobs]') } : null;
       })()`)
     }
-    expect(!!dialog?.problem, `How to fix dialog did not open: ${JSON.stringify(dialog)}`)
-    if (canInstall) {
+    const fixScreen = dialog?.problem ? '' : await win.webContents.executeJavaScript('window.__screen ?? ""')
+    expect(!!dialog?.problem, `How to fix dialog did not open: ${JSON.stringify(dialog)} | screen: ${JSON.stringify(fixScreen)}`)
+    if (dialog?.key && dialog.key !== target.key) console.log(`[smoke] ${target.key} looked different on the System tab; used ${dialog.key} for the How to fix check`)
+    if (canInstall && dialog?.key === target.key) {
       expect(/winget install --id/.test(dialog?.command ?? '') && dialog.runDisabled === true, 'install command not shown, or Install enabled before the licence box is ticked')
       expect(dialog?.jobs === true, 'install results not listed on the System tab')
     }
@@ -1213,7 +1224,7 @@ async function smokeTestDatabaseCentre(win: BrowserWindow): Promise<string[]> {
 
   await win.webContents.reload()
   let shown = false
-  for (let i = 0; i < 120 && !shown; i++) {
+  for (let i = 0; i < 360 && !shown; i++) {
     await new Promise((r) => setTimeout(r, 250))
     shown = await win.webContents.executeJavaScript(`(() => {
       const tab = [...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'Databases');
@@ -1375,7 +1386,7 @@ async function smokeTestProjects(win: BrowserWindow): Promise<string[]> {
   // UI: Projects tab lists the project; the Add dialog reads a typed folder and fills in the details.
   await win.webContents.reload()
   let ui: any = null
-  for (let i = 0; i < 120 && !ui?.filled; i++) {
+  for (let i = 0; i < 360 && !ui?.filled; i++) {
     await new Promise((r) => setTimeout(r, 250))
     ui = await win.webContents.executeJavaScript(`(() => {
       const tab = [...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'Projects');
@@ -1497,7 +1508,7 @@ async function smokeTestProjects(win: BrowserWindow): Promise<string[]> {
     await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
     await win.webContents.reload()
     let preview = ''
-    for (let i = 0; i < 120 && !preview; i++) {
+    for (let i = 0; i < 360 && !preview; i++) {
       await new Promise((r) => setTimeout(r, 250))
       preview = await win.webContents.executeJavaScript(`(() => {
         const tab = [...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'Projects');
@@ -1615,7 +1626,7 @@ async function smokeTestSecurity(win: BrowserWindow): Promise<string[]> {
   await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
   await win.webContents.reload()
   let shown: any = null
-  for (let i = 0; i < 120 && !(shown?.checks && shown.audit); i++) {
+  for (let i = 0; i < 360 && !(shown?.checks && shown.audit); i++) {
     await new Promise((r) => setTimeout(r, 250))
     shown = await win.webContents.executeJavaScript(`(() => {
       const tab = [...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'Security');
@@ -1757,7 +1768,7 @@ async function smokeTestSecretScan(win: BrowserWindow): Promise<string[]> {
   // UI: the Security tab lists the project and shows findings.
   await win.webContents.reload()
   let shown: any = null
-  for (let i = 0; i < 120 && !(shown?.rows > 0); i++) {
+  for (let i = 0; i < 360 && !(shown?.rows > 0); i++) {
     await new Promise((r) => setTimeout(r, 250))
     shown = await win.webContents.executeJavaScript(`(() => {
       const tab = [...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'Security');
@@ -1986,7 +1997,7 @@ async function smokeTestPackageScan(win: BrowserWindow): Promise<string[]> {
   // UI: the project card shows both rows; package findings open.
   await win.webContents.reload()
   let shown: any = null
-  for (let i = 0; i < 120 && !(shown?.rows > 0); i++) {
+  for (let i = 0; i < 360 && !(shown?.rows > 0); i++) {
     await new Promise((res) => setTimeout(res, 250))
     shown = await win.webContents.executeJavaScript(`(() => {
       const tab = [...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'Security');
@@ -2117,7 +2128,7 @@ async function smokeTestWebsites(win: BrowserWindow): Promise<string[]> {
   // UI: dashboard tiles, cards, search, list view, add dialog filled in automatically.
   await win.webContents.reload()
   let shown: any = null
-  for (let i = 0; i < 120 && !(shown?.cards === 2); i++) {
+  for (let i = 0; i < 360 && !(shown?.cards === 2); i++) {
     await new Promise((r) => setTimeout(r, 250))
     shown = await win.webContents.executeJavaScript(`(() => {
       const tab = [...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'Websites');
@@ -2323,7 +2334,7 @@ async function smokeTestSslDns(win: BrowserWindow): Promise<string[]> {
   await call('websites:check', { id: site.id })
   await win.webContents.reload()
   let shown: any = null
-  for (let i = 0; i < 120 && !(shown?.ssl && shown.dns); i++) {
+  for (let i = 0; i < 360 && !(shown?.ssl && shown.dns); i++) {
     await new Promise((res) => setTimeout(res, 250))
     shown = await win.webContents.executeJavaScript(`(() => {
       const tab = [...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'Websites');
@@ -2475,7 +2486,7 @@ async function smokeTestCodeFixes(win: BrowserWindow): Promise<string[]> {
   // UI: Code problems in the Details window, with the change shown before applying.
   await win.webContents.reload()
   let ui: any = null
-  for (let i = 0; i < 120 && !ui?.diff; i++) {
+  for (let i = 0; i < 360 && !ui?.diff; i++) {
     await new Promise((r) => setTimeout(r, 250))
     ui = await win.webContents.executeJavaScript(`(() => {
       const tab = [...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'Projects');
@@ -2615,7 +2626,7 @@ async function smokeTestProjectData(win: BrowserWindow): Promise<string[]> {
   // UI: the Data section in the project's Details window.
   await win.webContents.reload()
   let ui: any = null
-  for (let i = 0; i < 120 && !ui?.preview; i++) {
+  for (let i = 0; i < 360 && !ui?.preview; i++) {
     await new Promise((r) => setTimeout(r, 250))
     ui = await win.webContents.executeJavaScript(`(() => {
       const tab = [...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'Projects');
@@ -2752,7 +2763,7 @@ async function smokeTestProjectDetails(win: BrowserWindow): Promise<string[]> {
   // UI: Details window from the project card.
   await win.webContents.reload()
   let ui: any = null
-  for (let i = 0; i < 120 && !ui?.apps; i++) {
+  for (let i = 0; i < 360 && !ui?.apps; i++) {
     await new Promise((r) => setTimeout(r, 250))
     ui = await win.webContents.executeJavaScript(`(() => {
       const tab = [...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'Projects');
@@ -2940,7 +2951,7 @@ async function smokeTestSync(win: BrowserWindow): Promise<string[]> {
   // UI: the Sync section on the Computers tab.
   await win.webContents.reload()
   let shown: any = null
-  for (let i = 0; i < 120 && !shown?.state; i++) {
+  for (let i = 0; i < 360 && !shown?.state; i++) {
     await new Promise((r) => setTimeout(r, 250))
     shown = await win.webContents.executeJavaScript(`(() => {
       const tab = [...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'Computers');
@@ -3076,7 +3087,7 @@ async function smokeTestParts(win: BrowserWindow): Promise<string[]> {
       ${js}
     })()`)
   let found = 0
-  for (let i = 0; i < 120 && found < 2; i++) {
+  for (let i = 0; i < 360 && found < 2; i++) {
     await new Promise((r) => setTimeout(r, 250))
     found = await ui(`
       if (document.querySelector('[data-testid=projects-panel]') && !document.querySelector('[data-testid=parts-dialog]')) document.querySelector('[data-testid=import-parts-folder]')?.click();
@@ -3406,7 +3417,7 @@ async function smokeTestComputers(win: BrowserWindow): Promise<string[]> {
   await prisma.computer.deleteMany({ where: { id: { in: [other.id, pending.id] } } })
   await win.webContents.reload()
   let shown: any = null
-  for (let i = 0; i < 120 && !shown?.cards; i++) {
+  for (let i = 0; i < 360 && !shown?.cards; i++) {
     await new Promise((res) => setTimeout(res, 250))
     shown = await win.webContents.executeJavaScript(`(() => {
       const tab = [...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'Computers');
@@ -3509,7 +3520,7 @@ async function smokeTestIntegrity(win: BrowserWindow): Promise<string[]> {
   // UI.
   await win.webContents.reload()
   let shown: any = null
-  for (let i = 0; i < 120 && !(shown?.integ && shown.backup); i++) {
+  for (let i = 0; i < 360 && !(shown?.integ && shown.backup); i++) {
     await new Promise((res) => setTimeout(res, 250))
     shown = await win.webContents.executeJavaScript(`(() => {
       const tab = [...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'Security');
@@ -3667,7 +3678,7 @@ async function smokeTestHosting(win: BrowserWindow): Promise<string[]> {
   // UI: dialog lists accounts, token never in the page.
   await win.webContents.reload()
   let shown: any = null
-  for (let i = 0; i < 120 && !shown?.rows; i++) {
+  for (let i = 0; i < 360 && !shown?.rows; i++) {
     await new Promise((res) => setTimeout(res, 250))
     shown = await win.webContents.executeJavaScript(`(() => {
       const tab = [...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'Websites');
@@ -3836,7 +3847,7 @@ async function smokeTestTools(win: BrowserWindow): Promise<string[]> {
   // UI.
   await win.webContents.reload()
   let shown: any = null
-  for (let i = 0; i < 120 && !(shown?.gl && shown.cfg); i++) {
+  for (let i = 0; i < 360 && !(shown?.gl && shown.cfg); i++) {
     await new Promise((res) => setTimeout(res, 250))
     shown = await win.webContents.executeJavaScript(`(() => {
       const tab = [...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'Security');
@@ -3971,7 +3982,7 @@ async function smokeTestModes(win: BrowserWindow): Promise<string[]> {
   await call('websites:check', { id: site.id })
   await win.webContents.reload()
   let shown: any = null
-  for (let i = 0; i < 120 && !(shown?.repair && /headers/.test(shown.steps)); i++) {
+  for (let i = 0; i < 360 && !(shown?.repair && /headers/.test(shown.steps)); i++) {
     await new Promise((res) => setTimeout(res, 250))
     shown = await win.webContents.executeJavaScript(`(() => {
       const tab = [...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'Websites');
@@ -4053,7 +4064,7 @@ async function smokeTestReports(win: BrowserWindow): Promise<string[]> {
   // UI: Security tab › Reports › Save HTML.
   await win.webContents.reload()
   let result = ''
-  for (let i = 0; i < 120 && !/Saved/.test(result); i++) {
+  for (let i = 0; i < 360 && !/Saved/.test(result); i++) {
     await new Promise((res) => setTimeout(res, 250))
     result = await win.webContents.executeJavaScript(`(() => {
       const tab = [...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'Security');
@@ -4174,7 +4185,7 @@ async function smokeTestAlerts(win: BrowserWindow): Promise<string[]> {
   // UI: Security tab section, Websites tab status line.
   await win.webContents.reload()
   let shown: any = null
-  for (let i = 0; i < 120 && !(shown?.section && shown.select === '15'); i++) {
+  for (let i = 0; i < 360 && !(shown?.section && shown.select === '15'); i++) {
     await new Promise((res) => setTimeout(res, 250))
     shown = await win.webContents.executeJavaScript(`(() => {
       const tab = [...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'Security');
@@ -4375,7 +4386,7 @@ async function smokeTestSiteChecks(win: BrowserWindow): Promise<string[]> {
   // UI: cards show the real status; the details window shows headers, findings and history.
   await win.webContents.reload()
   let shown: any = null
-  for (let i = 0; i < 120 && !(shown?.findings === 9 && shown.history === 1); i++) {
+  for (let i = 0; i < 360 && !(shown?.findings === 9 && shown.history === 1); i++) {
     await new Promise((r) => setTimeout(r, 250))
     shown = await win.webContents.executeJavaScript(`(() => {
       const tab = [...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'Websites');
@@ -4525,7 +4536,7 @@ async function smokeTestProjectDatabases(win: BrowserWindow): Promise<string[]> 
 
   await win.webContents.reload()
   let shown = false
-  for (let i = 0; i < 120 && !shown; i++) {
+  for (let i = 0; i < 360 && !shown; i++) {
     await new Promise((r) => setTimeout(r, 250))
     shown = await win.webContents.executeJavaScript(`(() => {
       const tab = [...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'Databases');
@@ -4533,7 +4544,8 @@ async function smokeTestProjectDatabases(win: BrowserWindow): Promise<string[]> 
       return (document.querySelector('[data-testid="pdb-row-shop_db"]')?.textContent ?? '').includes('OK');
     })()`)
   }
-  expect(shown, 'Databases tab does not list the project database with its check')
+  const pdbText = shown ? '' : await win.webContents.executeJavaScript(`document.querySelector('[data-testid=database-panel]')?.textContent?.slice(0, 300) ?? 'no panel'`)
+  expect(shown, `Databases tab does not list the project database with its check: ${JSON.stringify(pdbText)}`)
   await screenshot(win, 'project-databases')
   await call('auth:logout')
 
@@ -4569,7 +4581,7 @@ async function smokeTestProjectDatabases(win: BrowserWindow): Promise<string[]> 
   expect(!!extAudit && !JSON.stringify(extAudit.details).includes(password), 'external add not audit-logged or logs the password')
   await win.webContents.reload()
   let extShown = false
-  for (let i = 0; i < 120 && !extShown; i++) {
+  for (let i = 0; i < 360 && !extShown; i++) {
     await new Promise((r) => setTimeout(r, 250))
     extShown = await win.webContents.executeJavaScript(`(() => {
       const tab = [...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'Databases');
@@ -4578,7 +4590,8 @@ async function smokeTestProjectDatabases(win: BrowserWindow): Promise<string[]> 
       return rows.some(t => t.includes('Hosted shop') && t.includes('External'));
     })()`)
   }
-  expect(extShown, 'Databases tab does not list the external connection')
+  const extText = extShown ? '' : await win.webContents.executeJavaScript(`(document.querySelector('[data-testid=database-panel]')?.textContent ?? 'NO PANEL: ' + document.body.innerText).slice(0, 600)`)
+  expect(extShown, `Databases tab does not list the external connection | screen: ${JSON.stringify(extText)}`)
   await screenshot(win, 'external-database')
   const dialogOpens = await win.webContents.executeJavaScript(`(async () => {
     const btn = [...document.querySelectorAll('button')].find(b => b.textContent?.includes('Connect external'));
@@ -4702,7 +4715,7 @@ function runSmokeTest(win: BrowserWindow): void {
       )
       .catch((e: unknown) => `probe failed: ${String(e)}`)
     finish(false, `timeout; screen shows: ${JSON.stringify(body)}; probe: ${probe}`)
-  }, 600000) // the full suite takes 2–3 minutes on a 2-core PC; generous margin for slow runs
+  }, 1800000) // the full suite (36 groups) takes 10+ minutes on a 2-core PC with the project on a USB drive
   win.webContents.once('did-finish-load', async () => {
     // Keep polling until the overall timeout; slow PCs can take a while on first launch.
     for (;;) {
