@@ -12,7 +12,7 @@ export interface BackupFileRow {
   /** 'backups' = the chosen backup folder; 'safety' = automatic backups before database updates. */
   folder: 'backups' | 'safety'
   createdAt: string
-  reason: 'manual' | 'before-update' | 'scheduled'
+  reason: 'manual' | 'before-update' | 'scheduled' | 'before-restore'
   computer: string
   schemaVersion: string | null
   /** password = opens on any computer with the backup password; windows = only this computer and Windows account. */
@@ -70,3 +70,45 @@ export interface BackupSettingsInput {
 }
 
 export type BackupRunResult = { ok: true; id: string; path: string; size: number; rows: number; files: number; ms: number; notCovered?: string[]; bytes?: number; skippedDirs?: string[]; skippedDirCount?: number; links?: string[]; unreadable?: string[] } | { ok: false; error: string }
+
+/** What a backup file holds, read and fully checked before restoring. */
+export type BackupInspect =
+  | {
+      ok: true
+      name: string
+      folder: 'backups' | 'safety'
+      kind: 'ddcc' | 'project-db' | 'project-files'
+      createdAt: string
+      computer: string
+      sameComputer: boolean
+      reason: BackupFileRow['reason']
+      encryption: 'password' | 'windows'
+      /** project-db: the database it came from (and whether that database still exists here). */
+      database: { id: string; name: string; label: string; project: string | null; existsHere: boolean } | null
+      /** project-files: the project and its folders. */
+      project: { id: string; name: string; roots: Array<{ label: string; path: string }> } | null
+      tables: number
+      rows: number
+      files: number
+      notCovered: string[]
+    }
+  | { ok: false; error: string; needsPassword?: boolean }
+
+export type RestoreTarget =
+  /** Replace the contents of an existing project database (on DDCC's server). The old one is kept, renamed. */
+  | { kind: 'replace'; databaseId: string; confirmName: string }
+  /** Restore into a new project database. */
+  | { kind: 'newDatabase'; name: string; label: string; projectId?: string | null }
+  /** Restore project files into a new or empty folder. */
+  | { kind: 'folder'; path: string }
+
+export interface RestoreInput {
+  name: string
+  folder: 'backups' | 'safety'
+  password?: string
+  target: RestoreTarget
+}
+
+export type RestoreResult =
+  | { ok: true; message: string; safetyBackup: string | null; keptAs: string | null; tables?: number; rows?: number; files?: number }
+  | { ok: false; error: string }

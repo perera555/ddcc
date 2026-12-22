@@ -29,7 +29,7 @@ export interface BackupHeader {
   createdAt: string
   app: string
   computer: string
-  reason: 'manual' | 'before-update' | 'scheduled'
+  reason: 'manual' | 'before-update' | 'scheduled' | 'before-restore'
   /** Last database update (migration) applied when the backup was made. */
   schemaVersion: string | null
   migrations: string[]

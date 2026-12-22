@@ -51,6 +51,8 @@ export const ACTION_LABELS: Record<string, string> = {
   'backup.made': 'Made a backup of DDCC data (checked)',
   'backup.projectDb': 'Made a backup of a project database (checked)',
   'backup.projectFiles': 'Made a backup of project files (checked)',
+  'backup.restored': 'Restored from a backup (safety backup first)',
+  'backup.restoreFailed': 'A restore failed (nothing was changed)',
   'backup.failed': 'A backup failed',
   'backup.verified': 'Checked a backup file',
   'backup.settings': 'Changed backup settings',

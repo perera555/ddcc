@@ -1,12 +1,12 @@
 import { useCallback, useEffect, useState } from 'react'
-import type { BackupFileRow, BackupsView } from '../../../shared/backups'
+import type { BackupFileRow, BackupInspect, BackupsView, RestoreTarget } from '../../../shared/backups'
 import { callBackend } from '../lib/backend'
 
 const FIELD = 'rounded-md border border-slate-600 bg-slate-900 px-3 py-1.5 text-sm'
 
 const size = (n: number): string => (n < 1024 * 1024 ? `${Math.max(1, Math.round(n / 1024))} KB` : `${(n / 1024 / 1024).toFixed(1)} MB`)
 const when = (iso: string): string => new Date(iso).toLocaleString()
-const REASON: Record<BackupFileRow['reason'], string> = { manual: 'Made by hand', scheduled: 'Scheduled', 'before-update': 'Before a database update' }
+const REASON: Record<BackupFileRow['reason'], string> = { manual: 'Made by hand', scheduled: 'Scheduled', 'before-update': 'Before a database update', 'before-restore': 'Before a restore' }
 
 /** Backups (Phase 16): backups of DDCC's own data, encrypted and checked after writing. */
 export default function BackupsPanel() {
@@ -15,6 +15,7 @@ export default function BackupsPanel() {
   const [msg, setMsg] = useState<{ text: string; error?: boolean } | null>(null)
   const [form, setForm] = useState<{ folder: string; mode: 'password' | 'windows'; password: string; confirmPassword: string } | null>(null)
   const [busy, setBusy] = useState(false)
+  const [restoreFile, setRestoreFile] = useState<BackupFileRow | null>(null)
 
   const load = useCallback(async () => {
     const r = await callBackend('backups:view')
@@ -326,9 +327,14 @@ export default function BackupsPanel() {
                     {f.verifiedAt == null ? <span className="text-slate-400">Not checked here</span> : f.verifyOk ? <span className="text-emerald-300">OK {when(f.verifiedAt)}</span> : <span className="text-red-300">Failed: {f.verifyError}</span>}
                   </td>
                   <td className="px-4 py-2 text-right">
-                    <button className="btn-secondary" disabled={busy} onClick={() => void verify(f)} data-testid="backups-verify">
-                      Check
-                    </button>
+                    <div className="flex justify-end gap-2">
+                      <button className="btn-secondary" disabled={busy} onClick={() => void verify(f)} data-testid="backups-verify">
+                        Check
+                      </button>
+                      <button className="btn-secondary" disabled={busy} onClick={() => setRestoreFile(f)} data-testid="backups-restore">
+                        Restore…
+                      </button>
+                    </div>
                   </td>
                 </tr>
               ))}
@@ -336,10 +342,198 @@ export default function BackupsPanel() {
           </table>
         )}
       </div>
+      {restoreFile && (
+        <RestoreDialog
+          file={restoreFile}
+          view={view}
+          onClose={(changed) => {
+            setRestoreFile(null)
+            if (changed) void load()
+          }}
+        />
+      )}
       <p className="text-xs text-slate-500">
         A DDCC data backup holds every DDCC record (users, plans, payments, projects, settings, the activity log) and the bank-slip files; sign-in sessions are left out. Saved logins inside it stay protected by Windows, so after restoring on
-        another computer they must be entered again. A project database backup holds its structure (tables, types, constraints, indexes, views, functions, triggers) and every row; anything DDCC cannot include is named above. A project files backup holds the project's folders including .env files and Git history (encrypted), without folders that installing or building re-creates (node_modules, dist, build, .next …). Restoring from a backup comes in step 4.
+        another computer they must be entered again. A project database backup holds its structure (tables, types, constraints, indexes, views, functions, triggers) and every row; anything DDCC cannot include is named above. A project files backup holds the project's folders including .env files and Git history (encrypted), without folders that installing or building re-creates (node_modules, dist, build, .next …). Restore… checks the whole backup again, makes a safety backup before replacing a database, and restores files only into a new or empty folder. Restoring DDCC's own data comes in step 4b.
       </p>
     </section>
+  )
+}
+
+/** Restore one backup file: shows what it holds (fully checked), then where to restore it. */
+function RestoreDialog({ file, view, onClose }: { file: BackupFileRow; view: BackupsView; onClose: (changed: boolean) => void }) {
+  const [info, setInfo] = useState<BackupInspect | null>(null)
+  const [password, setPassword] = useState('')
+  const [mode, setMode] = useState<'replace' | 'new'>('replace')
+  const [dbId, setDbId] = useState('')
+  const [confirm, setConfirm] = useState('')
+  const [newName, setNewName] = useState('')
+  const [newLabel, setNewLabel] = useState('')
+  const [folder, setFolder] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [result, setResult] = useState<{ text: string; error?: boolean } | null>(null)
+  const [changed, setChanged] = useState(false)
+
+  const inspect = useCallback(
+    async (pw?: string) => {
+      setInfo(null)
+      const r = await callBackend('backups:inspect', { name: file.name, folder: file.folder, password: pw || undefined })
+      const data: BackupInspect = r.ok ? r.data : { ok: false, error: r.error }
+      setInfo(data)
+      if (data.ok && data.kind === 'project-db') {
+        const own = data.database?.existsHere ? data.database.id : ''
+        setDbId(own)
+        setMode(own ? 'replace' : 'new')
+        setNewName(`${data.database?.name ?? 'restored'}_restored`.slice(0, 40))
+        setNewLabel(`${data.database?.label ?? 'Restored'} (restored)`.slice(0, 60))
+      }
+    },
+    [file.name, file.folder]
+  )
+  useEffect(() => {
+    void inspect()
+  }, [inspect])
+
+  const targetDb = view.projectDatabases.find((d) => d.id === dbId)
+  async function go(): Promise<void> {
+    if (!info?.ok) return
+    const target: RestoreTarget =
+      info.kind === 'project-files'
+        ? { kind: 'folder', path: folder }
+        : mode === 'replace'
+          ? { kind: 'replace', databaseId: dbId, confirmName: confirm }
+          : { kind: 'newDatabase', name: newName, label: newLabel }
+    setBusy(true)
+    setResult({ text: 'Restoring… (the backup is checked again first)' })
+    const r = await callBackend('backups:restore', { name: file.name, folder: file.folder, password: password || undefined, target })
+    setBusy(false)
+    if (r.ok && r.data.ok) {
+      setResult({ text: r.data.message })
+      setChanged(true)
+    } else setResult({ text: r.ok ? (r.data as { error: string }).error : r.error, error: true })
+  }
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
+      <div className="max-h-full w-full max-w-2xl space-y-3 overflow-y-auto rounded-lg border border-slate-600 bg-slate-800 p-5 text-sm" data-testid="restore-dialog">
+        <h2 className="text-lg font-semibold">Restore from backup</h2>
+        <div className="text-xs text-slate-400">{file.name}</div>
+        {!info && <p className="text-slate-400">Reading and checking the whole backup…</p>}
+        {info && !info.ok && (
+          <div className="space-y-2">
+            <p className="text-red-300" data-testid="restore-error">
+              {info.error}
+            </p>
+            {info.needsPassword && (
+              <div className="flex gap-2">
+                <input type="password" className={`${FIELD} flex-1`} placeholder="Password this backup was made with" value={password} onChange={(e) => setPassword(e.target.value)} data-testid="restore-password" />
+                <button className="btn-secondary" onClick={() => void inspect(password)} data-testid="restore-open">
+                  Open
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+        {info?.ok && (
+          <>
+            <dl className="grid grid-cols-[10rem_1fr] gap-y-1 rounded-md border border-slate-700 p-3" data-testid="restore-summary">
+              <dt className="text-slate-400">Holds</dt>
+              <dd>{info.kind === 'ddcc' ? "DDCC's own data" : info.kind === 'project-db' ? `Database ${info.database?.name} (${info.database?.label})` : `Files of ${info.project?.name}`}</dd>
+              <dt className="text-slate-400">Made</dt>
+              <dd>
+                {when(info.createdAt)} on {info.computer}
+                {!info.sameComputer && <span className="text-amber-300"> (another computer)</span>}
+              </dd>
+              <dt className="text-slate-400">Content</dt>
+              <dd>{info.kind === 'project-files' ? `${info.files} files` : `${info.tables} tables, ${info.rows} rows`} · checked, complete</dd>
+              {info.notCovered.length > 0 && (
+                <>
+                  <dt className="text-slate-400">Not included</dt>
+                  <dd className="text-amber-300">{info.notCovered.join(', ')}</dd>
+                </>
+              )}
+            </dl>
+
+            {info.kind === 'ddcc' && <p className="text-slate-300">Restoring DDCC's own data comes in the next step (4b). This backup can be checked but not restored yet.</p>}
+
+            {info.kind === 'project-db' && (
+              <div className="space-y-2">
+                <label className="flex items-start gap-2">
+                  <input type="radio" checked={mode === 'replace'} onChange={() => setMode('replace')} data-testid="restore-mode-replace" />
+                  <span>
+                    <b>Replace an existing database.</b> A safety backup of it is made first; its current contents are kept as a renamed database (never deleted). Apps using it are disconnected for a moment.
+                  </span>
+                </label>
+                {mode === 'replace' && (
+                  <div className="ml-6 space-y-2">
+                    <select className={`${FIELD} w-full`} value={dbId} onChange={(e) => { setDbId(e.target.value); setConfirm('') }} data-testid="restore-db-select">
+                      <option value="">Choose the database…</option>
+                      {view.projectDatabases.filter((d) => d.canBackup).map((d) => (
+                        <option key={d.id} value={d.id}>
+                          {d.label} ({d.database})
+                        </option>
+                      ))}
+                    </select>
+                    {targetDb && (
+                      <input className={`${FIELD} w-full`} placeholder={`Type ${targetDb.database} to confirm`} value={confirm} onChange={(e) => setConfirm(e.target.value)} data-testid="restore-confirm" />
+                    )}
+                  </div>
+                )}
+                <label className="flex items-start gap-2">
+                  <input type="radio" checked={mode === 'new'} onChange={() => setMode('new')} data-testid="restore-mode-new" />
+                  <span>
+                    <b>Restore into a new database</b> (with its own login), leaving every existing database as it is.
+                  </span>
+                </label>
+                {mode === 'new' && (
+                  <div className="ml-6 grid gap-2 sm:grid-cols-2">
+                    <input className={FIELD} value={newName} onChange={(e) => setNewName(e.target.value)} placeholder="database_name" data-testid="restore-new-name" />
+                    <input className={FIELD} value={newLabel} onChange={(e) => setNewLabel(e.target.value)} placeholder="Label" data-testid="restore-new-label" />
+                  </div>
+                )}
+              </div>
+            )}
+
+            {info.kind === 'project-files' && (
+              <div className="space-y-1">
+                <span className="text-slate-400">Restore into a new or empty folder (the project's own folders are never touched):</span>
+                <div className="flex gap-2">
+                  <input className={`${FIELD} flex-1`} value={folder} onChange={(e) => setFolder(e.target.value)} placeholder="D:\Restored\project" data-testid="restore-folder" />
+                  <button
+                    className="btn-secondary"
+                    onClick={async () => {
+                      const r = await callBackend('backups:pickFolder')
+                      if (r.ok && r.data) setFolder(r.data)
+                    }}
+                  >
+                    Choose…
+                  </button>
+                </div>
+              </div>
+            )}
+          </>
+        )}
+        {result && (
+          <p className={result.error ? 'text-red-300' : 'text-emerald-300'} data-testid="restore-result">
+            {result.text}
+          </p>
+        )}
+        <div className="flex justify-end gap-2">
+          <button className="btn-secondary" onClick={() => onClose(changed)} data-testid="restore-close">
+            Close
+          </button>
+          {info?.ok && info.kind !== 'ddcc' && !changed && (
+            <button
+              className="btn-primary"
+              disabled={busy || (info.kind === 'project-files' ? !folder : mode === 'replace' ? !targetDb || confirm !== targetDb.database : !newName || !newLabel)}
+              onClick={() => void go()}
+              data-testid="restore-go"
+            >
+              Restore
+            </button>
+          )}
+        </div>
+      </div>
+    </div>
   )
 }

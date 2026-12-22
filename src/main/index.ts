@@ -33,7 +33,7 @@ import { addProject, addProjectFromParts, listCloneJobs, listProjects, pickFolde
 import { approveCommands, projectDetail, rescanProject, updateApp, updateProject } from './projects/project-details'
 import { dataLoad, dataPreview, dataSources } from './projects/project-data'
 import { applyFix, codeCheck, undoFix } from './projects/code-fixes'
-import { backupsView, pickBackupFolder, runBackupNow, runProjectBackup, runProjectFilesBackup, saveBackupSettings, verifyBackup } from './backup/ddcc-backup'
+import { backupsView, pickBackupFolder, inspectBackup, restoreBackup, runBackupNow, runProjectBackup, runProjectFilesBackup, saveBackupSettings, verifyBackup } from './backup/ddcc-backup'
 import { detectRuntimes, getFixPlan, listInstallJobs, openDownloadPage, startInstall } from './system/runtimes'
 import { inspectDatabases } from './database/inspector'
 import {
@@ -2911,6 +2911,166 @@ async function smokeTestFileBackup(win: BrowserWindow): Promise<string[]> {
   return failures
 }
 
+/** Phase 16 step 4a: restoring project databases (safety backup, old one kept) and project files (new folder only). */
+async function smokeTestRestore(win: BrowserWindow): Promise<string[]> {
+  const failures: string[] = []
+  const call = (channel: string, req?: unknown): Promise<any> =>
+    win.webContents.executeJavaScript(`window.ddcc.invoke(${JSON.stringify(channel)}, ${JSON.stringify(req ?? null)})`)
+  const expect = (cond: boolean, msg: string): void => {
+    if (!cond) failures.push(msg)
+  }
+  const fs = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const pgm = (await import('pg')).default
+  const prisma = (await import('./database/client')).getPrisma()
+  const bk = await import('./backup/ddcc-backup')
+  const bf = await import('./backup/backup-file')
+  const pm = await import('./database/postgres-manager')
+  const base = join(tmpdir(), `ddcc-restore-${process.pid}`)
+  fs.rmSync(base, { recursive: true, force: true })
+  const folder = join(base, 'backups')
+  const PW = 'Backup-Passw0rd-2026'
+  const PW2 = 'Another-Passw0rd-2027'
+  const q = async (db: string, sql: string): Promise<any[]> => {
+    const c = new pgm.Client(pm.connectionConfig(db))
+    await c.connect()
+    try {
+      return (await c.query(sql)).rows
+    } finally {
+      await c.end()
+    }
+  }
+
+  await call('auth:logout')
+  await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+  expect((await call('backups:settings', { folder, mode: 'password', password: PW, confirmPassword: PW })).data?.ok === true, 'settings not saved')
+  const created = (await call('dbs:create', { label: 'Restore shop', name: 'rst_shop', projectId: null })).data
+  const dbId = created?.id as string
+  await q('rst_shop', `CREATE TYPE "Status" AS ENUM ('NEW', 'PAID');
+    CREATE TABLE "Order" (id serial PRIMARY KEY, status "Status" NOT NULL DEFAULT 'NEW', total numeric(12,2), note text);
+    CREATE VIEW paid AS SELECT * FROM "Order" WHERE status = 'PAID';
+    INSERT INTO "Order" (status, total, note) SELECT CASE WHEN g % 3 = 0 THEN 'PAID'::"Status" ELSE 'NEW' END, g * 1.5, 'order ' || g FROM generate_series(1, 300) g;`)
+  const b1 = (await call('backups:runProject', { databaseId: dbId })).data
+  const fileName = b1?.path ? b1.path.split(/[\\/]/).pop() : ''
+  expect(b1?.ok && b1.rows === 300, `backup for restore not made: ${JSON.stringify(b1)}`)
+  // Something goes wrong after the backup.
+  await q('rst_shop', `DELETE FROM "Order" WHERE id > 10; CREATE TABLE junk (x int); INSERT INTO junk VALUES (1);`)
+
+  // Who may do what.
+  await call('auth:logout')
+  await call('auth:login', { mode: 'user', login: 'expiring', password: 'Us3r-Passw0rd!' })
+  expect(!(await call('backups:inspect', { name: fileName, folder: 'backups' })).ok && !(await call('backups:restore', { name: fileName, folder: 'backups', target: { kind: 'replace', databaseId: dbId, confirmName: 'rst_shop' } })).ok, 'a user reached restore')
+  await call('auth:logout')
+  await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+
+  // Inspect: fully checked, with what it holds.
+  const info = (await call('backups:inspect', { name: fileName, folder: 'backups' })).data
+  expect(info?.ok && info.kind === 'project-db' && info.rows === 300 && info.tables === 1 && info.database?.name === 'rst_shop' && info.database.existsHere && info.sameComputer, `inspect wrong: ${JSON.stringify(info)}`)
+  expect((await call('backups:inspect', { name: '..\\x.ddccbak', folder: 'backups' })).data?.ok === false, 'inspect accepted a path')
+
+  // Replace: refused without the exact name; then a safety backup, the old database kept, the backup's contents back.
+  const restore = async (target: unknown, password?: string): Promise<any> => (await call('backups:restore', { name: fileName, folder: 'backups', password, target })).data
+  const wrong = await restore({ kind: 'replace', databaseId: dbId, confirmName: 'rst_sho' })
+  expect(wrong?.ok === false && /Type the database name/.test(wrong.error) && Number((await q('rst_shop', 'SELECT count(*)::int n FROM "Order"'))[0].n) === 10, 'replace without the exact name ran')
+  const holder = new pgm.Client(pm.connectionConfig('rst_shop'))
+  await holder.connect()
+  holder.on('error', () => undefined)
+  const r1 = await restore({ kind: 'replace', databaseId: dbId, confirmName: 'rst_shop' })
+  await holder.end().catch(() => undefined)
+  expect(r1?.ok && r1.rows === 300 && /^rst_shop_before_\d{8}\d{6}$/.test(r1.keptAs ?? '') && !!r1.safetyBackup && fs.existsSync(r1.safetyBackup), `replace restore wrong: ${JSON.stringify(r1)}`)
+  const now = await q('rst_shop', `SELECT (SELECT count(*)::int FROM "Order") n, (SELECT count(*)::int FROM paid) p, to_regclass('junk') IS NULL nojunk, (SELECT string_agg(DISTINCT tableowner, ',') FROM pg_tables WHERE schemaname = 'public') owner`)
+  expect(now[0]?.n === 300 && now[0].p === 100 && now[0].nojunk && now[0].owner === 'rst_shop_user', `restored contents wrong: ${JSON.stringify(now)}`)
+  const ins = await q('rst_shop', `INSERT INTO "Order" (total) VALUES (1) RETURNING id`)
+  expect(ins[0]?.id === 301, `sequence not continued after restore: ${JSON.stringify(ins)}`)
+  if (r1?.keptAs) {
+    const old = await q(r1.keptAs, `SELECT (SELECT count(*)::int FROM "Order") n, to_regclass('junk') IS NOT NULL junk, has_database_privilege('rst_shop_user', current_database(), 'CONNECT') canconnect`)
+    expect(old[0]?.n === 10 && old[0].junk && old[0].canconnect === false, `previous database not kept as it was: ${JSON.stringify(old)}`)
+  }
+  const sh = r1?.safetyBackup ? bf.readHeader(r1.safetyBackup) : null
+  expect(sh?.header.kind === 'project-db' && sh.header.reason === 'before-restore' && sh.header.encryption.mode === 'windows', 'safety backup before restore wrong')
+  expect((await call('dbs:test', { id: dbId })).data?.ok === true, 'project login does not work after restore')
+
+  // Into a new database (own login); a taken name is refused.
+  const r2 = await restore({ kind: 'newDatabase', name: 'rst_copy', label: 'Restore copy' })
+  const copy = await q('rst_copy', `SELECT (SELECT count(*)::int FROM "Order") n, (SELECT string_agg(DISTINCT tableowner, ',') FROM pg_tables WHERE schemaname = 'public') owner`).catch(() => [])
+  expect(r2?.ok && copy[0]?.n === 300 && copy[0].owner === 'rst_copy_user', `restore into a new database wrong: ${JSON.stringify(r2)} ${JSON.stringify(copy)}`)
+  expect((await restore({ kind: 'newDatabase', name: 'rst_copy', label: 'Again' }))?.ok === false, 'taken database name accepted')
+
+  // A backup made with an earlier password asks for it.
+  expect((await call('backups:settings', { folder, mode: 'password', password: PW2, confirmPassword: PW2 })).data?.ok === true, 'password change not saved')
+  const locked = (await call('backups:inspect', { name: fileName, folder: 'backups' })).data
+  const opened = (await call('backups:inspect', { name: fileName, folder: 'backups', password: PW })).data
+  expect(locked?.ok === false && locked.needsPassword && opened?.ok === true, `old-password backup handling wrong: ${JSON.stringify([locked, opened])}`)
+  const r3 = await restore({ kind: 'newDatabase', name: 'rst_copy2', label: 'Restore copy 2' }, PW)
+  expect(r3?.ok && r3.rows === 300, `restore with the earlier password failed: ${JSON.stringify(r3)}`)
+
+  // Files: only into a new or empty folder.
+  const proj = join(base, 'rst-files')
+  fs.mkdirSync(join(proj, 'src'), { recursive: true })
+  fs.writeFileSync(join(proj, 'package.json'), '{"name":"rst-files"}')
+  fs.writeFileSync(join(proj, 'src', 'a.ts'), 'export const a = 1\n')
+  const added = (await call('projects:add', { path: proj, name: 'Rst Files' })).data
+  const fb = (await call('backups:runFiles', { projectId: added?.id })).data
+  const fname = fb?.path ? fb.path.split(/[\\/]/).pop() : ''
+  const busyDir = join(base, 'busy')
+  fs.mkdirSync(busyDir, { recursive: true })
+  fs.writeFileSync(join(busyDir, 'keep.txt'), 'mine')
+  const f1 = (await call('backups:restore', { name: fname, folder: 'backups', target: { kind: 'folder', path: busyDir } })).data
+  expect(f1?.ok === false && /not empty/.test(f1.error) && fs.readdirSync(busyDir).join() === 'keep.txt', 'files restored into a used folder')
+  const out = join(base, 'files-out')
+  const f2 = (await call('backups:restore', { name: fname, folder: 'backups', target: { kind: 'folder', path: out } })).data
+  expect(f2?.ok && f2.files === 2 && fs.readFileSync(join(out, 'src', 'a.ts'), 'utf8') === 'export const a = 1\n', `files restore wrong: ${JSON.stringify(f2)}`)
+
+  // DDCC's own data: not yet (step 4b), and says so.
+  const dd = (await call('backups:run')).data
+  const ddName = dd?.path ? dd.path.split(/[\\/]/).pop() : ''
+  expect(/next step/.test((await call('backups:restore', { name: ddName, folder: 'backups', target: { kind: 'folder', path: join(base, 'x') } })).data?.error ?? ''), 'DDCC data restore not explained')
+  // Refusals (wrong name, used folder, taken name) are stopped before anything starts, so they are not failed restores.
+  const audits = [await prisma.auditLog.count({ where: { action: 'backup.restored' } }), await prisma.auditLog.count({ where: { action: 'backup.restoreFailed' } })]
+  expect(audits[0] === 4 && audits[1] === 0, `restore audit wrong: restored ${audits[0]}, failed ${audits[1]}`)
+
+  // UI: the Restore window shows the checked summary and restores into a new database.
+  await win.webContents.reload()
+  let ui: any = null
+  for (let i = 0; i < 480 && !ui?.result; i++) {
+    await new Promise((res) => setTimeout(res, 250))
+    ui = await win.webContents.executeJavaScript(`(() => {
+      const tab = [...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'Backups');
+      if (tab && !document.querySelector('[data-testid=backups-panel]')) tab.click();
+      const set = (el, v) => { const s = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set; s.call(el, v); el.dispatchEvent(new Event('input', { bubbles: true })); };
+      const d = document.querySelector('[data-testid=restore-dialog]');
+      if (!d) {
+        const row = [...document.querySelectorAll('[data-testid=backups-file]')].find(r => r.querySelector('td')?.title === ${JSON.stringify(fileName)});
+        row?.querySelector('[data-testid=backups-restore]')?.click();
+        return { step: 'open' };
+      }
+      const pw = d.querySelector('[data-testid=restore-password]');
+      if (pw && !d.dataset.pw) { set(pw, ${JSON.stringify(PW)}); d.dataset.pw = '1'; return { step: 'pw' }; }
+      if (pw) { d.querySelector('[data-testid=restore-open]')?.click(); return { step: 'opening' }; }
+      const sum = d.querySelector('[data-testid=restore-summary]');
+      if (!sum) return { step: 'reading' };
+      const res = d.querySelector('[data-testid=restore-result]');
+      if (res && !/Restoring/.test(res.textContent)) return { result: res.textContent, summary: sum.textContent, replace: !!d.querySelector('[data-testid=restore-mode-replace]') };
+      if (res) return { step: 'restoring' };
+      const nm = d.querySelector('[data-testid=restore-new-name]');
+      if (!nm) { d.querySelector('[data-testid=restore-mode-new]')?.click(); return { step: 'mode' }; }
+      if (nm.value !== 'rst_ui') { set(nm, 'rst_ui'); return { step: 'name' }; }
+      const go = d.querySelector('[data-testid=restore-go]');
+      if (go && !go.disabled) go.click();
+      return { step: 'go' };
+    })()`)
+  }
+  expect(/rst_ui/.test(ui?.result ?? '') && /300 rows/.test(ui.result) && /Database rst_shop/.test(ui.summary) && /300 rows/.test(ui.summary) && ui.replace, `restore UI wrong: ${JSON.stringify(ui)}`)
+  await screenshot(win, 'restore')
+  await win.webContents.executeJavaScript(`document.querySelector('[data-testid=restore-close]')?.click()`)
+  await call('auth:logout')
+  for (const d of ['rst_copy', 'rst_copy2', 'rst_ui']) expect(!!(await q(d, 'SELECT 1').catch(() => null)), `${d} missing`)
+  fs.rmSync(base, { recursive: true, force: true })
+  void bk
+  console.log(`SMOKE_RESTORE ${failures.length ? 'issues' : 'ok'}`)
+  return failures
+}
+
 /** Phase 4 step 4: loading project data (SQL files, Prisma migrations) with preview and approval. */
 async function smokeTestProjectData(win: BrowserWindow): Promise<string[]> {
   const failures: string[] = []
@@ -5090,6 +5250,7 @@ async function smokeTestDatabase(win: BrowserWindow): Promise<string[]> {
   if (restarted.state === 'running') failures.push(...(await smokeTestBackup(win)).map((f) => `backup: ${f}`))
   if (restarted.state === 'running') failures.push(...(await smokeTestProjectBackup(win)).map((f) => `backup db: ${f}`))
   if (restarted.state === 'running') failures.push(...(await smokeTestFileBackup(win)).map((f) => `backup files: ${f}`))
+  if (restarted.state === 'running') failures.push(...(await smokeTestRestore(win)).map((f) => `restore: ${f}`))
 
   const stoppedAgain = await stopDatabase()
   if (stoppedAgain.state !== 'stopped') failures.push('database did not stop after restart')
@@ -5220,6 +5381,8 @@ function registerHandlers(): void {
   handle('backups:run', (_req, { actor }) => runBackupNow(actor!))
   handle('backups:runProject', (req, { actor }) => runProjectBackup(actor!, req))
   handle('backups:runFiles', (req, { actor }) => runProjectFilesBackup(actor!, req))
+  handle('backups:inspect', (req, { actor }) => inspectBackup(actor!, req))
+  handle('backups:restore', (req, { actor }) => restoreBackup(actor!, req))
   handle('backups:verify', (req, { actor }) => verifyBackup(actor!, req))
   handle('security:report', (_req, { actor }) => securityReport(actor!))
   handle('security:audit', (req) => auditLog(req))

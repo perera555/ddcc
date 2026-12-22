@@ -57,7 +57,7 @@ export async function dumpDatabase(client: pg.Client, writer: Pick<BackupWriter,
 export async function dumpRows(client: pg.Client, writer: Pick<BackupWriter, 'raw'>, qualified: string, columns: string[]): Promise<number> {
   await client.query(`SET LOCAL DateStyle = ISO; SET LOCAL IntervalStyle = postgres; SET LOCAL extra_float_digits = 3; SET LOCAL bytea_output = hex; SET LOCAL TimeZone = 'UTC'`)
   const select = columns.length ? columns.map((c) => `${q(c)}::text AS ${q(c)}`).join(', ') : 'NULL AS "-"'
-  await client.query(`DECLARE ddcc_rows NO SCROLL CURSOR FOR SELECT row_to_json(x)::text AS j FROM (SELECT ${select} FROM ONLY ${qualified}) x`)
+  await client.query(`DECLARE ddcc_rows NO SCROLL CURSOR FOR SELECT row_to_json(ddcc_r.*)::text AS j FROM (SELECT ${select} FROM ONLY ${qualified}) ddcc_r`)
   let n = 0
   for (;;) {
     const batch = await client.query<{ j: string }>('FETCH 1000 FROM ddcc_rows')
@@ -242,7 +242,11 @@ async function dumpInSnapshot(client: pg.Client, writer: Pick<BackupWriter, 'rec
  * Rebuilds a database backup into an EMPTY database, in one transaction: either everything is restored
  * or nothing changes. `records` yields the backup's records in order (see readRecords).
  */
-export async function restoreDatabase(client: pg.Client, readAll: (each: (rec: Record<string, unknown>, line: string) => Promise<void>) => Promise<void>): Promise<{ tables: number; rows: number }> {
+export async function restoreDatabase(
+  client: pg.Client,
+  readAll: (each: (rec: Record<string, unknown>, line: string) => Promise<void>) => Promise<void>,
+  opts: { role?: string } = {}
+): Promise<{ tables: number; rows: number }> {
   const used = Number(
     (await client.query<{ n: number }>(`SELECT count(*)::int AS n FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE ${USER_NS} AND c.relkind IN ('r', 'v', 'm', 'S', 'p', 'f')`)).rows[0]?.n ?? 0
   )
@@ -263,7 +267,13 @@ export async function restoreDatabase(client: pg.Client, readAll: (each: (rec: R
     await client.query('SET LOCAL search_path = public')
     await client.query(RESTORE_SETTINGS)
     await readAll(async (rec, line) => {
-      if (rec['t'] === 'pre') for (const sql of rec['sql'] as string[]) await client.query(sql)
+      if (rec['t'] === 'pre') {
+        const pre = rec['sql'] as string[]
+        // Extensions need the server's administrator; everything else is created as (and owned by) the project's login.
+        for (const sql of pre.filter((x) => x.startsWith('CREATE EXTENSION'))) await client.query(sql)
+        if (opts.role) await client.query(`SET LOCAL ROLE ${q(opts.role)}`)
+        for (const sql of pre.filter((x) => !x.startsWith('CREATE EXTENSION'))) await client.query(sql)
+      }
       else if (rec['t'] === 'table') {
         await flush()
         await client.query(String(rec['ddl']))

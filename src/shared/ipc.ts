@@ -9,7 +9,7 @@ import type { FixPlan, InstallJob, InstallRequest, RuntimeReport, StartInstallRe
 import type { AuditPage, AuditQuery, FindingRow, ProjectScanRow, ScanRunResult, ScanSecretsResult, SecurityReport } from './security'
 import type { AddPartsInput, AddProjectInput, AddProjectResult, CloneJob, ApplyFixInput, CloneRequest, CodeCheckView, DataLoadInput, DataLoadResult, DataPreview, DataSourcesView, ProjectDetail, ProjectRow, RescanResult, ScanResult, StartCloneResult, UpdateAppInput, UpdateProjectInput } from './projects'
 import type { DatabaseCentreResult } from './databases'
-import type { BackupRunResult, BackupSettingsInput, BackupsView } from './backups'
+import type { BackupInspect, BackupRunResult, BackupSettingsInput, BackupsView, RestoreInput, RestoreResult } from './backups'
 import type { AlertCentre, AlertSettings } from './alerts'
 import type { ReportRequest, ReportResult } from './reports'
 import type { ToolKey, ToolsReport, ToolVerifyResult } from './tools'
@@ -237,6 +237,8 @@ export interface IpcContract {
   'backups:run': { request: void; response: BackupRunResult }
   'backups:runProject': { request: { databaseId: string }; response: BackupRunResult }
   'backups:runFiles': { request: { projectId: string }; response: BackupRunResult }
+  'backups:inspect': { request: { name: string; folder: 'backups' | 'safety'; password?: string }; response: BackupInspect }
+  'backups:restore': { request: RestoreInput; response: RestoreResult }
   'backups:verify': { request: { name: string; folder: 'backups' | 'safety'; password?: string }; response: ActionResult & { tables?: number; rows?: number } }
   'security:report': { request: void; response: SecurityReport }
   'security:audit': { request: AuditQuery; response: AuditPage }
@@ -375,6 +377,8 @@ export const IPC_ACCESS: Readonly<Record<IpcChannel, Access>> = {
   'backups:run': 'admin',
   'backups:runProject': 'admin',
   'backups:runFiles': 'admin',
+  'backups:inspect': 'admin',
+  'backups:restore': 'admin',
   'backups:verify': 'admin',
   'security:report': 'admin',
   'security:audit': 'admin',

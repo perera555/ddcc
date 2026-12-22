@@ -1,10 +1,11 @@
+import { randomBytes } from 'node:crypto'
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { hostname } from 'node:os'
 import { join, relative, resolve, sep } from 'node:path'
 import { app, BrowserWindow, dialog, safeStorage, type WebContents } from 'electron'
 import pg from 'pg'
 import type { ActionResult } from '../../shared/ipc'
-import type { BackupFileRow, BackupRunResult, BackupSettingsInput, BackupsView } from '../../shared/backups'
+import type { BackupFileRow, BackupInspect, BackupRunResult, BackupSettingsInput, BackupsView, RestoreInput, RestoreResult } from '../../shared/backups'
 import type { Actor } from '../auth/auth-service'
 import { paths } from '../core/paths'
 import { getPrisma } from '../database/client'
@@ -16,7 +17,7 @@ import { checkRoom, fileChecker, planFiles, projectRoots, restoreFilesInto, writ
 /**
  * Backups of DDCC's own data (Phase 16 step 1).
  *  - Every table of DDCC's database (from one consistent snapshot) except sign-in sessions, plus the
- *    bank-slip files. Rows are stored exactly as PostgreSQL gives them (row_to_json), with the list of
+ *    bank-slip files. Rows are stored in PostgreSQL's own text form (see pg-dump.ts), with the list of
  *    database updates, so a restore can rebuild the same structure first.
  *  - Encrypted: with the backup password (any computer) or Windows protection (this computer only).
  *  - Each new file is read back completely and checked before it is reported as made.
@@ -537,4 +538,198 @@ export async function projectFileRows(): Promise<BackupsView['projectFiles']> {
       lastFailed: mine[0] && !mine[0].ok ? (mine[0].error ?? 'failed') : null
     }
   })
+}
+
+// ── Restore (Phase 16 step 4a: project databases and project files) ─────────
+
+let restoring = false
+
+/** The backup file chosen on screen: only by name inside the backup or safety folder, never a typed path. */
+async function chosenFile(req: { name?: unknown; folder?: unknown } | undefined): Promise<string | null> {
+  const s = await settings()
+  const dir = req?.folder === 'safety' ? safetyFolder() : s.folder
+  const name = String(req?.name ?? '')
+  if (!dir || !/^[\w.-]+\.ddccbak$/.test(name)) return null
+  const path = join(dir, name)
+  return existsSync(path) ? path : null
+}
+
+export async function inspectBackup(actor: Actor, req: { name?: unknown; folder?: unknown; password?: unknown } | undefined): Promise<BackupInspect> {
+  if (!isAdmin(actor)) return { ok: false, error: 'Only administrators restore backups.' }
+  const path = await chosenFile(req)
+  if (!path) return { ok: false, error: 'Backup not found.' }
+  const password = typeof req?.password === 'string' && req.password ? req.password : undefined
+  const r = await verifyFile(path, { password })
+  if (!r.ok) return { ok: false, error: r.error, needsPassword: r.header?.encryption.mode === 'password' && /password/.test(r.error) }
+  const h = r.header
+  let database: Extract<BackupInspect, { ok: true }>['database'] = null
+  if (h.kind === 'project-db' && h.database) {
+    const here = await getPrisma().projectDatabase.findUnique({ where: { id: h.database.id } })
+    database = { id: h.database.id, name: h.database.name, label: h.database.label, project: h.database.project, existsHere: !!here && here.database === h.database.name && isOwnServer(here) }
+  }
+  const rec = await getPrisma().dataBackup.findFirst({ where: { path } })
+  return {
+    ok: true,
+    name: path.split(/[\\/]/).pop()!,
+    folder: req?.folder === 'safety' ? 'safety' : 'backups',
+    kind: h.kind,
+    createdAt: h.createdAt,
+    computer: h.computer,
+    sameComputer: h.computer.toLowerCase() === hostname().slice(0, 100).toLowerCase(),
+    reason: h.reason,
+    encryption: h.encryption.mode,
+    database,
+    project: h.project ?? null,
+    tables: Object.keys(r.tables).length,
+    rows: Object.values(r.tables).reduce((a, b) => a + b, 0),
+    files: r.files,
+    notCovered: h.notCovered ?? ((rec?.counts ?? {}) as { notCovered?: string[] }).notCovered ?? []
+  }
+}
+
+async function adminQuery(database: string, sql: string, params: unknown[] = []): Promise<pg.QueryResult> {
+  const c = new pg.Client({ ...connectionConfig(database), connectionTimeoutMillis: 10000 })
+  await c.connect()
+  try {
+    return await c.query(sql, params)
+  } finally {
+    await c.end().catch(() => undefined)
+  }
+}
+
+const ident = (s: string): string => pg.escapeIdentifier(s)
+
+export async function restoreBackup(actor: Actor, req: RestoreInput | undefined): Promise<RestoreResult> {
+  if (!isAdmin(actor)) return { ok: false, error: 'Only administrators restore backups.' }
+  if (restoring) return { ok: false, error: 'Another restore is running; wait for it to finish.' }
+  const path = await chosenFile(req)
+  if (!path) return { ok: false, error: 'Backup not found.' }
+  const h = readHeader(path)
+  if (!h) return { ok: false, error: 'This is not a DDCC backup file.' }
+  const t = req?.target
+  const password = typeof req?.password === 'string' && req.password ? req.password : undefined
+  const prisma = getPrisma()
+  restoring = true
+  const audit = (action: string, details: Record<string, unknown>, targetType = 'Backup', targetId: string | null = null): Promise<unknown> =>
+    prisma.auditLog.create({ data: { actorId: actor.id, action, targetType, targetId, details: { file: path, ...details } as object } })
+  try {
+    if (h.header.kind === 'ddcc') return { ok: false, error: "Restoring DDCC's own data comes in the next step (4b)." }
+
+    if (h.header.kind === 'project-files') {
+      if (t?.kind !== 'folder') return { ok: false, error: 'Choose a new or empty folder for the files.' }
+      const target = String(t.path ?? '').trim()
+      if (!/^[A-Za-z]:\\|^\\\\/.test(target)) return { ok: false, error: 'Choose a full folder path, for example D:\\Restored\\shop.' }
+      const full = resolve(target)
+      if (existsSync(full) && readdirSync(full).length > 0) return { ok: false, error: 'That folder is not empty. DDCC restores files only into a new or empty folder, never over existing files.' }
+      try {
+        const r = await restoreProjectFilesInto(path, { password }, full)
+        await audit('backup.restored', { kind: 'project-files', target: full, files: r.files, bytes: r.bytes })
+        return { ok: true, message: `${r.files} files restored into ${full}. The project's own folders were not touched.`, safetyBackup: null, keptAs: null, files: r.files }
+      } catch (err) {
+        await audit('backup.restoreFailed', { kind: 'project-files', target: full, error: (err as Error).message })
+        return { ok: false, error: `The files were not restored: ${(err as Error).message}` }
+      }
+    }
+
+    // ── Project database ──
+    const key = await keyFor(h.header, { password: password ?? savedPassword() ?? undefined, unwrap })
+    if (!key) return { ok: false, error: h.header.encryption.mode === 'password' ? 'The backup password does not open this backup.' : 'This backup is protected for another computer or Windows account.' }
+    const check = await verifyFile(path, { password })
+    if (!check.ok) return { ok: false, error: `The backup did not pass its check, nothing was changed: ${check.error}` }
+    const read = (each: (rec: Record<string, unknown>, line: string) => Promise<void>): Promise<void> => readRecords(path, key, each).then(() => undefined)
+
+    if (t?.kind === 'newDatabase') {
+      const { createLocalDatabase } = await import('../database/project-databases')
+      const created = await createLocalDatabase(actor, { name: String(t.name ?? '').trim(), label: String(t.label ?? '').trim(), projectId: t.projectId ? String(t.projectId) : null })
+      if (!created.ok) return { ok: false, error: created.fieldErrors?.name ?? created.fieldErrors?.label ?? created.error }
+      const db = await prisma.projectDatabase.findUniqueOrThrow({ where: { id: created.id } })
+      const c = new pg.Client({ ...connectionConfig(db.database), application_name: 'DDCC restore' })
+      await c.connect()
+      try {
+        const r = await restoreDatabase(c, read, { role: db.username })
+        await audit('backup.restored', { kind: 'project-db', target: db.database, newDatabase: true, tables: r.tables, rows: r.rows }, 'ProjectDatabase', db.id)
+        return { ok: true, message: `Restored into the new database ${db.database}: ${r.tables} tables, ${r.rows} rows.`, safetyBackup: null, keptAs: null, tables: r.tables, rows: r.rows }
+      } catch (err) {
+        await audit('backup.restoreFailed', { kind: 'project-db', target: db.database, error: (err as Error).message }, 'ProjectDatabase', db.id)
+        return { ok: false, error: `Nothing was restored (the new database ${db.database} stays empty): ${(err as Error).message}` }
+      } finally {
+        await c.end().catch(() => undefined)
+      }
+    }
+
+    if (t?.kind !== 'replace') return { ok: false, error: 'Choose where to restore the database.' }
+    const db = await prisma.projectDatabase.findUnique({ where: { id: String(t.databaseId ?? '') }, include: { project: { select: { name: true } } } })
+    if (!db) return { ok: false, error: 'Database not found.' }
+    if (!isOwnServer(db)) return { ok: false, error: "DDCC restores only into databases on its own server." }
+    if (String(t.confirmName ?? '') !== db.database) return { ok: false, error: `Type the database name (${db.database}) to confirm that its current contents are replaced.` }
+
+    // 1. Safety backup of what is there now (this computer, Windows-protected).
+    let safety: string
+    try {
+      if (!safeStorage.isEncryptionAvailable()) throw new Error('Windows protection is not available.')
+      safety = (await writeProjectBackup(db, { folder: safetyFolder(), mode: 'windows', reason: 'before-restore' })).path
+    } catch (err) {
+      await audit('backup.restoreFailed', { kind: 'project-db', target: db.database, error: `safety backup failed: ${(err as Error).message}` }, 'ProjectDatabase', db.id)
+      return { ok: false, error: `Nothing was changed: the safety backup of ${db.database} failed (${(err as Error).message}).` }
+    }
+    // 2. Rebuild into a new database next to it.
+    const temp = `${db.database}_rs${randomBytes(3).toString('hex')}`
+    let r: { tables: number; rows: number }
+    try {
+      await adminQuery('postgres', `CREATE DATABASE ${ident(temp)} OWNER ${ident(db.username)} ENCODING 'UTF8' TEMPLATE template0`)
+      await adminQuery('postgres', `REVOKE CONNECT, TEMPORARY ON DATABASE ${ident(temp)} FROM PUBLIC`)
+      const c = new pg.Client({ ...connectionConfig(temp), application_name: 'DDCC restore' })
+      await c.connect()
+      try {
+        r = await restoreDatabase(c, read, { role: db.username })
+      } finally {
+        await c.end().catch(() => undefined)
+      }
+    } catch (err) {
+      // Only the database this restore created a moment ago is removed; the project's database was not touched.
+      await adminQuery('postgres', `DROP DATABASE IF EXISTS ${ident(temp)} WITH (FORCE)`).catch(() => undefined)
+      await audit('backup.restoreFailed', { kind: 'project-db', target: db.database, error: (err as Error).message, safetyBackup: safety }, 'ProjectDatabase', db.id)
+      return { ok: false, error: `Nothing was changed in ${db.database}: ${(err as Error).message}` }
+    }
+    // 3. Swap: the current database is kept under a new name (never deleted), the restored one takes its name.
+    const keptAs = `${db.database}_before_${stamp(new Date()).replace('-', '')}`
+    try {
+      // Apps using the database are disconnected and cannot reconnect during the switch.
+      await adminQuery('postgres', `ALTER DATABASE ${ident(db.database)} WITH ALLOW_CONNECTIONS false`)
+      await adminQuery('postgres', `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = ANY($1) AND pid <> pg_backend_pid()`, [[db.database, temp]])
+      await adminQuery('postgres', `ALTER DATABASE ${ident(db.database)} RENAME TO ${ident(keptAs)}`)
+      await adminQuery('postgres', `ALTER DATABASE ${ident(keptAs)} WITH ALLOW_CONNECTIONS true`)
+      await adminQuery('postgres', `REVOKE CONNECT, TEMPORARY ON DATABASE ${ident(keptAs)} FROM ${ident(db.username)}`)
+    } catch (err) {
+      // Put the project's database back exactly as it was before touching anything else.
+      const exists = async (n: string): Promise<boolean> => ((await adminQuery('postgres', 'SELECT 1 FROM pg_database WHERE datname = $1', [n]).catch(() => null))?.rowCount ?? 0) > 0
+      if (!(await exists(db.database)) && (await exists(keptAs))) await adminQuery('postgres', `ALTER DATABASE ${ident(keptAs)} RENAME TO ${ident(db.database)}`).catch(() => undefined)
+      await adminQuery('postgres', `GRANT CONNECT, TEMPORARY ON DATABASE ${ident(db.database)} TO ${ident(db.username)}`).catch(() => undefined)
+      await adminQuery('postgres', `ALTER DATABASE ${ident(db.database)} WITH ALLOW_CONNECTIONS true`).catch(() => undefined)
+      await adminQuery('postgres', `DROP DATABASE IF EXISTS ${ident(temp)} WITH (FORCE)`).catch(() => undefined)
+      await audit('backup.restoreFailed', { kind: 'project-db', target: db.database, error: (err as Error).message, safetyBackup: safety }, 'ProjectDatabase', db.id)
+      return { ok: false, error: `Nothing was changed in ${db.database}: it could not be switched (${(err as Error).message}). Is an app holding it open?` }
+    }
+    try {
+      await adminQuery('postgres', `ALTER DATABASE ${ident(temp)} RENAME TO ${ident(db.database)}`)
+    } catch (err) {
+      await adminQuery('postgres', `ALTER DATABASE ${ident(keptAs)} RENAME TO ${ident(db.database)}`).catch(() => undefined)
+      await adminQuery('postgres', `GRANT CONNECT, TEMPORARY ON DATABASE ${ident(db.database)} TO ${ident(db.username)}`).catch(() => undefined)
+      await adminQuery('postgres', `DROP DATABASE IF EXISTS ${ident(temp)} WITH (FORCE)`).catch(() => undefined)
+      await audit('backup.restoreFailed', { kind: 'project-db', target: db.database, error: (err as Error).message, safetyBackup: safety }, 'ProjectDatabase', db.id)
+      return { ok: false, error: `Nothing was changed in ${db.database}: the switch failed (${(err as Error).message}).` }
+    }
+    await adminQuery('postgres', `GRANT CONNECT, TEMPORARY ON DATABASE ${ident(db.database)} TO ${ident(db.username)}`)
+    await audit('backup.restored', { kind: 'project-db', target: db.database, tables: r.tables, rows: r.rows, safetyBackup: safety, previousKeptAs: keptAs }, 'ProjectDatabase', db.id)
+    return {
+      ok: true,
+      message: `${db.database} restored: ${r.tables} tables, ${r.rows} rows. Its previous contents are kept as the database ${keptAs} and in a safety backup.`,
+      safetyBackup: safety,
+      keptAs,
+      tables: r.tables,
+      rows: r.rows
+    }
+  } finally {
+    restoring = false
+  }
 }
