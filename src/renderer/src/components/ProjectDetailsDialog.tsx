@@ -3,7 +3,9 @@ import { formatBytes } from '../../../shared/overview'
 import { APP_ROLES, APP_ROLE_LABELS, type AppRoleKey, type CodeCheckView, type CodeProblem, type DataPreview, type DataSourcesView, type ProjectAppDetail, type ProjectDetail } from '../../../shared/projects'
 import type { GitCommitWarning, GitProjectView, GitRepoView } from '../../../shared/git'
 import type { InstallPlan, ProjectRun, ProjectStepState, RunningApp } from '../../../shared/runner'
+import type { ProjectReadiness, SettingSource } from '../../../shared/readiness'
 import { callBackend } from '../lib/backend'
+import { FixDialog } from './SystemPanel'
 
 const input = 'w-full rounded-md border border-slate-600 bg-slate-900 px-2 py-1.5 text-sm outline-none focus:border-sky-500'
 
@@ -136,6 +138,8 @@ export default function ProjectDetailsDialog(props: { id: string; onClose: () =>
                 </ul>
               )}
             </section>
+
+            {d.canApprove && <ReadinessSection projectId={props.id} projectName={d.project.name} stamp={d.apps.map((a) => `${a.commandsApproved}${a.startCommand}`).join()} />}
 
             <div>
               <h4 className="mb-1 text-sm font-semibold">Apps</h4>
@@ -1034,6 +1038,210 @@ function ProjectRunBar(props: { projectId: string }) {
       )}
       {msg && <p className="mt-1 text-red-300">{msg}</p>}
     </div>
+  )
+}
+
+const SOURCE_TEXT: Record<SettingSource, [string, string]> = {
+  database: ['from the project database', 'text-emerald-300'],
+  ddcc: ['set by DDCC', 'text-emerald-300'],
+  generated: ['random value made by DDCC', 'text-emerald-300'],
+  entered: ['entered in DDCC', 'text-emerald-300'],
+  projectFile: ["probably in the project's own .env (not opened)", 'text-slate-400'],
+  missing: ['needs a value', 'text-amber-300']
+}
+
+/** Setup assistant step 3: what the project needs on this computer, and its settings filled in automatically. */
+function ReadinessSection(props: { projectId: string; projectName: string; stamp: string }) {
+  const [r, setR] = useState<ProjectReadiness | null>(null)
+  const [msg, setMsg] = useState<{ text: string; error: boolean } | null>(null)
+  const [busy, setBusy] = useState(false)
+  const [fixing, setFixing] = useState<string | null>(null)
+  const [jobId, setJobId] = useState<string | null>(null)
+  const [values, setValues] = useState<Record<string, string>>({})
+  const load = useCallback(async () => {
+    const res = await callBackend('projects:readiness', { projectId: props.projectId })
+    if (res.ok) setR(res.data)
+  }, [props.projectId])
+  useEffect(() => {
+    void load()
+  }, [load, props.stamp])
+  // While a program installs, follow it and check again when it ends.
+  useEffect(() => {
+    if (!jobId) return
+    const t = setInterval(() => {
+      void callBackend('runtimes:jobs').then((j) => {
+        const job = j.ok ? j.data.find((x) => x.id === jobId) : null
+        if (job && job.state !== 'running') {
+          setJobId(null)
+          setMsg({ text: job.message, error: job.state === 'failed' })
+          void load()
+        }
+      })
+    }, 2000)
+    return () => clearInterval(t)
+  }, [jobId, load])
+
+  const run = async (work: () => Promise<{ ok: boolean; error?: string; text?: string }>): Promise<void> => {
+    setBusy(true)
+    setMsg(null)
+    const out = await work()
+    setBusy(false)
+    setMsg(out.ok ? (out.text ? { text: out.text, error: false } : null) : { text: out.error ?? 'Failed.', error: true })
+    await load()
+  }
+  const autoFill = (): Promise<void> =>
+    run(async () => {
+      const res = await callBackend('projects:autoFill', { projectId: props.projectId })
+      if (!res.ok) return { ok: false, error: res.error }
+      if (!res.data.ok) return { ok: false, error: res.data.error }
+      const x = res.data.result
+      return {
+        ok: true,
+        text: `${x.generated.length ? `Made random values for ${x.generated.join(', ')}. ` : ''}${x.useDatabase ? 'The apps get the database settings. ' : ''}${x.stillMissing.length ? `Still needed from you: ${x.stillMissing.join(', ')}.` : 'Nothing else is needed.'}`
+      }
+    })
+  const save = (body: { useDatabase?: boolean; values?: Record<string, string | null>; generate?: string[] }, text: string): Promise<void> =>
+    run(async () => {
+      const res = await callBackend('projects:saveRunEnv', { projectId: props.projectId, ...body })
+      if (!res.ok) return { ok: false, error: res.error }
+      if (!res.data.ok) return { ok: false, error: res.data.error }
+      setValues({})
+      return { ok: true, text }
+    })
+  const createDb = (name: string): Promise<void> =>
+    run(async () => {
+      const res = await callBackend('dbs:create', { label: props.projectName.slice(0, 80), name, projectId: props.projectId })
+      if (!res.ok) return { ok: false, error: res.error }
+      if (!res.data.ok) return { ok: false, error: res.data.error ?? Object.values(res.data.fieldErrors ?? {}).join(' ') }
+      await callBackend('projects:autoFill', { projectId: props.projectId })
+      return { ok: true, text: `Database ${name} created; the apps get its settings when they start.` }
+    })
+
+  if (!r) return null
+  const typed = Object.entries(values).filter(([, v]) => v.trim())
+  return (
+    <section className={`rounded-lg border p-4 ${r.ready ? 'border-emerald-500/40 bg-emerald-500/5' : 'border-sky-500/40 bg-sky-500/5'}`} data-testid="readiness" data-ready={String(r.ready)}>
+      <div className="flex flex-wrap items-center gap-2">
+        <h4 className="mr-auto text-sm font-semibold">{r.ready ? '✓ Ready to run on this computer' : 'Getting ready to run on this computer'}</h4>
+        <button className="btn-secondary text-xs" onClick={() => void autoFill()} disabled={busy} data-testid="readiness-autofill">
+          Fill in settings automatically
+        </button>
+        <button className="btn-secondary text-xs" onClick={() => void load()} disabled={busy}>
+          Check again
+        </button>
+      </div>
+      <ul className="mt-2 space-y-1 text-xs">
+        {r.checks.map((c) => (
+          <li key={c.key} className="flex flex-wrap items-center gap-2" data-testid={`readiness-${c.key}`} data-status={c.status}>
+            <span className={`w-4 ${c.status === 'ok' ? 'text-emerald-300' : c.status === 'todo' ? 'text-amber-300' : 'text-slate-400'}`}>{c.status === 'ok' ? '✓' : c.status === 'todo' ? '!' : 'i'}</span>
+            <span className="w-28 shrink-0 font-medium">{c.label}</span>
+            <span className="text-slate-300">{c.detail}</span>
+            {c.action?.kind === 'installRuntime' && (
+              <button className="btn-primary ml-auto text-xs" disabled={busy || !!jobId} onClick={() => setFixing((c.action as { runtimeKey: string }).runtimeKey)} data-testid={`readiness-install-${c.action.runtimeKey}`}>
+                {jobId ? 'Installing…' : 'Install'}
+              </button>
+            )}
+            {c.action?.kind === 'createDatabase' && (
+              <button className="btn-primary ml-auto text-xs" disabled={busy} onClick={() => void createDb((c.action as { name: string }).name)} data-testid="readiness-create-db">
+                Create database
+              </button>
+            )}
+            {c.action?.kind === 'appPanel' && (
+              <button
+                className="btn-secondary ml-auto text-xs"
+                onClick={() => document.querySelector(`[data-testid="detail-app-${(c.action as { appId: string }).appId}"]`)?.scrollIntoView({ behavior: 'smooth', block: 'start' })}
+              >
+                Show app
+              </button>
+            )}
+          </li>
+        ))}
+      </ul>
+
+      {(r.settings.length > 0 || r.database) && (
+        <div className="mt-3 border-t border-slate-700/60 pt-2 text-xs" data-testid="readiness-settings">
+          <div className="mb-1 font-medium">Settings the apps get when DDCC starts them</div>
+          <p className="mb-2 text-slate-400">
+            Given as environment variables: the project's files are not changed. Values are stored encrypted and never shown again.
+            {r.envFiles.length > 0 && ` The project also has its own ${r.envFiles.join(', ')}; values set here take priority over it.`}
+          </p>
+          {r.database && (
+            <label className="mb-2 flex cursor-pointer items-start gap-2">
+              <input
+                type="checkbox"
+                className="mt-0.5"
+                checked={r.useDatabase}
+                disabled={busy}
+                onChange={(e) => void save({ useDatabase: e.target.checked }, e.target.checked ? 'The apps get the database settings.' : 'The apps no longer get the database settings.')}
+                data-testid="readiness-use-db"
+              />
+              <span>
+                Give the apps the settings of database <span className="font-mono">{r.database.name}</span> ({r.databaseKeys.slice(0, 6).join(', ')} …)
+              </span>
+            </label>
+          )}
+          {r.settings.length > 0 && (
+            <table className="w-full">
+              <tbody>
+                {r.settings.map((st) => (
+                  <tr key={st.key} className="border-t border-slate-700/40" data-testid={`setting-${st.key}`} data-source={st.source}>
+                    <td className="py-1 pr-2 font-mono">{st.key}</td>
+                    <td className={`py-1 pr-2 ${SOURCE_TEXT[st.source][1]}`}>{SOURCE_TEXT[st.source][0]}</td>
+                    <td className="py-1">
+                      {st.source !== 'database' && st.source !== 'ddcc' && (
+                        <div className="flex items-center gap-1">
+                          <input
+                            type="password"
+                            autoComplete="off"
+                            className={`${input} py-0.5 text-xs`}
+                            placeholder={st.source === 'missing' ? 'value' : 'new value (optional)'}
+                            value={values[st.key] ?? ''}
+                            onChange={(e) => setValues((v) => ({ ...v, [st.key]: e.target.value }))}
+                            data-testid={`setting-input-${st.key}`}
+                          />
+                          {st.canGenerate && (
+                            <button className="btn-secondary shrink-0 px-2 py-0.5 text-xs" disabled={busy} onClick={() => void save({ generate: [st.key] }, `New random value made for ${st.key}.`)}>
+                              Random
+                            </button>
+                          )}
+                          {(st.source === 'entered' || st.source === 'generated') && (
+                            <button className="btn-secondary shrink-0 px-2 py-0.5 text-xs" disabled={busy} onClick={() => void save({ values: { [st.key]: null } }, `${st.key} removed.`)}>
+                              Remove
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+          {typed.length > 0 && (
+            <button className="btn-primary mt-2 text-xs" disabled={busy} onClick={() => void save({ values: Object.fromEntries(typed) }, `Saved ${typed.map(([k]) => k).join(', ')}.`)} data-testid="settings-save">
+              Save {typed.length} value(s)
+            </button>
+          )}
+        </div>
+      )}
+      {msg && (
+        <p className={`mt-2 text-xs ${msg.error ? 'text-red-300' : 'text-emerald-300'}`} data-testid="readiness-message">
+          {msg.text}
+        </p>
+      )}
+      {fixing && (
+        <FixDialog
+          runtimeKey={fixing}
+          installRunning={!!jobId}
+          onClose={() => setFixing(null)}
+          onStarted={(job) => {
+            setFixing(null)
+            setJobId(job.id)
+            setMsg({ text: job.message, error: false })
+          }}
+        />
+      )}
+    </section>
   )
 }
 

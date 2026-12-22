@@ -14,6 +14,7 @@ import type { ComputerCheck } from './computer'
 import type { GitCommitRequest, GitCommitResult, GitProjectView } from './git'
 import type { CleanupRequest, CleanupResult, ResourceLimits, ResourcesView, StorageScanState } from './resources'
 import type { InstallInput, InstallPlan, ProjectRun, RunningApp, RunningOverview, RunSettingsInput } from './runner'
+import type { AutoFillResult, ProjectReadiness, SaveRunSettingsRequest } from './readiness'
 import type { AlertCentre, AlertSettings } from './alerts'
 import type { ReportRequest, ReportResult } from './reports'
 import type { ToolKey, ToolsReport, ToolVerifyResult } from './tools'
@@ -265,6 +266,9 @@ export interface IpcContract {
   'storage:scan': { request: { projectId: string }; response: ActionResult }
   'storage:state': { request: { projectId: string }; response: StorageScanState | null }
   'git:project': { request: { projectId: string }; response: GitProjectView | null }
+  'projects:readiness': { request: { projectId: string }; response: ProjectReadiness | null }
+  'projects:saveRunEnv': { request: SaveRunSettingsRequest; response: ActionResult }
+  'projects:autoFill': { request: { projectId: string }; response: { ok: true; result: AutoFillResult } | { ok: false; error: string } }
   'git:commit': { request: GitCommitRequest; response: GitCommitResult }
   'storage:cleanup': { request: CleanupRequest; response: CleanupResult }
   'storage:export': { request: { projectId: string; format: 'csv' | 'html' }; response: ActionResult & { path?: string; cancelled?: boolean } }
@@ -434,6 +438,9 @@ export const IPC_ACCESS: Readonly<Record<IpcChannel, Access>> = {
   'storage:export': 'admin',
   'storage:cleanup': 'admin',
   'git:project': 'admin',
+  'projects:readiness': 'admin',
+  'projects:saveRunEnv': 'admin',
+  'projects:autoFill': 'admin',
   'git:commit': 'admin',
   'runner:stopAll': 'admin',
   'security:report': 'admin',

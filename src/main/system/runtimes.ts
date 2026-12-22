@@ -167,6 +167,11 @@ async function detectWinget(): Promise<WingetInfo> {
   }
 }
 
+/** Checks only the given tools (unknown keys are skipped), in parallel. */
+export async function checkRuntimeKeys(keys: string[]): Promise<RuntimeInfo[]> {
+  return Promise.all(CHECKS.filter((c) => keys.includes(c.key)).map(check))
+}
+
 /** Read-only scan. Runs the checks in parallel; each has its own time limit. */
 export async function detectRuntimes(): Promise<RuntimeReport> {
   const db = getDbStatus()

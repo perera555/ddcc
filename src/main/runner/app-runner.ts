@@ -9,6 +9,7 @@ import { sampleProcesses, usageOf } from './resources'
 import type { Actor } from '../auth/auth-service'
 import { findOnPath } from '../core/safe-exec'
 import { getPrisma } from '../database/client'
+import { projectRunEnv } from '../projects/readiness'
 
 /**
  * Local hosting (Phase 6 step 1): runs a project's app on this computer.
@@ -48,6 +49,8 @@ interface Run {
   health: RunningApp['health']
   healthNote: string | null
   healthFails: number
+  /** values DDCC gave the app (passwords, keys): hidden in its output */
+  secrets: string[]
 }
 
 const runs = new Map<string, Run>()
@@ -68,7 +71,9 @@ function addOutput(run: Run, chunk: string, rest: { text: string }): void {
 function pushLine(run: Run, line: string): void {
   // Colour codes and other terminal control sequences are dropped.
   // eslint-disable-next-line no-control-regex
-  run.lines.push(maskLine(line.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '')).slice(0, 2000))
+  let text = line.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '')
+  for (const s of run.secrets) if (s && text.includes(s)) text = text.split(s).join('****')
+  run.lines.push(maskLine(text).slice(0, 2000))
   run.lineCount++
   if (run.lines.length > MAX_LINES) run.lines.splice(0, run.lines.length - MAX_LINES)
 }
@@ -175,10 +180,14 @@ async function startAppAs(appId: string, actorId: string, restart: boolean): Pro
   if (app.port && (await portAnswers(app.port))) return { ok: false, error: `Port ${app.port} is already in use on this computer. Stop what uses it, or give ${app.name} another port.` }
   const exe = findOnPath(cmd.manager)
   if (!exe) return { ok: false, error: `${cmd.manager} is not installed (see the System tab).` }
+  // Settings DDCC gives the app (database, generated keys, values the administrator entered).
+  const settings = await projectRunEnv(app.projectId).catch(() => ({ env: {}, secrets: [] as string[] }))
 
-  const run = launch({ appId, name: app.name, project: app.project.name, path: app.path }, 'run', exe, ['run', cmd.script], app.startCommand!, app.port, actorId)
+  const run = launch({ appId, name: app.name, project: app.project.name, path: app.path }, 'run', exe, ['run', cmd.script], app.startCommand!, app.port, actorId, settings)
   if (typeof run === 'string') return { ok: false, error: run }
+  const given = Object.keys(settings.env)
   pushLine(run, `[DDCC] ${restart ? 'Starting again after it stopped by itself' : 'Starting'} ${app.name}: ${run.command}${app.port ? ` (port ${app.port}, this computer only)` : ''}`)
+  if (given.length) pushLine(run, `[DDCC] Settings given to the app: ${given.join(', ')} (values hidden)`)
   await audit(restart ? null : actorId, restart ? 'app.restarted' : 'app.started', appId, { app: app.name, project: app.project.name, command: run.command, port: app.port })
   run.child.once('exit', () => {
     if (run.status === 'crashed') void maybeRestart(appId, actorId)
@@ -189,9 +198,10 @@ async function startAppAs(appId: string, actorId: string, restart: boolean): Pro
 }
 
 /** The environment for a project's program: DDCC's own settings are not passed on; the app is told to stay on this computer. */
-function appEnv(port: number | null): NodeJS.ProcessEnv {
+function appEnv(port: number | null, extra: Record<string, string> = {}): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {}
   for (const [k, v] of Object.entries(process.env)) if (!/^(DDCC_|ELECTRON_|NODE_OPTIONS$)/i.test(k)) env[k] = v
+  Object.assign(env, extra)
   Object.assign(env, { HOST: '127.0.0.1', HOSTNAME: '127.0.0.1', BROWSER: 'none', FORCE_COLOR: '0', NO_COLOR: '1', CI: '' })
   Object.assign(env, { npm_config_audit: 'false', npm_config_fund: 'false', npm_config_update_notifier: 'false' })
   if (port) env['PORT'] = String(port)
@@ -206,7 +216,7 @@ interface AppRef {
 }
 
 /** Starts a package-manager command (fixed program, arguments built by DDCC) and tracks it. Returns an error text on failure. */
-function launch(app: AppRef, task: Run['task'], exe: string, args: string[], command: string, port: number | null, actorId: string): Run | string {
+function launch(app: AppRef, task: Run['task'], exe: string, args: string[], command: string, port: number | null, actorId: string, settings: { env: Record<string, string>; secrets: string[] } = { env: {}, secrets: [] }): Run | string {
   const isScript = ['.cmd', '.bat'].includes(extname(exe).toLowerCase())
   // Every argument is DDCC's own (script names are checked against [\w:.@/-]), so quoting for cmd.exe is safe.
   const [file, argv, verbatim] = isScript
@@ -214,12 +224,12 @@ function launch(app: AppRef, task: Run['task'], exe: string, args: string[], com
     : ([exe, args, false] as const)
   let child: ChildProcess
   try {
-    child = spawn(file, [...argv], { cwd: app.path, env: appEnv(port), windowsHide: true, windowsVerbatimArguments: verbatim, shell: false, detached: process.platform !== 'win32', stdio: ['ignore', 'pipe', 'pipe'] })
+    child = spawn(file, [...argv], { cwd: app.path, env: appEnv(port, settings.env), windowsHide: true, windowsVerbatimArguments: verbatim, shell: false, detached: process.platform !== 'win32', stdio: ['ignore', 'pipe', 'pipe'] })
   } catch (err) {
     return `${app.name} could not be started: ${(err as Error).message}`
   }
   if (!child.pid) return `${app.name} could not be started.`
-  const run: Run = { appId: app.appId, task, child, pid: child.pid, status: task === 'install' ? 'running' : 'starting', command, port: task === 'install' ? null : port, startedAt: new Date(), endedAt: null, exitCode: null, stopRequested: false, lines: [], lineCount: 0, exposure: 'unknown', actorId, ready: false, health: 'unknown', healthNote: null, healthFails: 0 }
+  const run: Run = { appId: app.appId, task, child, pid: child.pid, status: task === 'install' ? 'running' : 'starting', command, port: task === 'install' ? null : port, startedAt: new Date(), endedAt: null, exitCode: null, stopRequested: false, lines: [], lineCount: 0, exposure: 'unknown', actorId, ready: false, health: 'unknown', healthNote: null, healthFails: 0, secrets: settings.secrets }
   runs.set(app.appId, run)
   const out = { text: '' }
   const err = { text: '' }

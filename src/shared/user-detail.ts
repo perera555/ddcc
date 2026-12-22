@@ -68,6 +68,7 @@ export const ACTION_LABELS: Record<string, string> = {
   'app.unhealthy': "An app's health check is failing",
   'app.runSettings': 'Changed health check / restart settings of an app',
   'project.startAll': 'Started a whole project',
+  'project.runSettings': 'Changed the settings a project gets when it runs',
   'project.started': 'All apps of a project started',
   'project.startFailed': 'Some apps of a project did not start',
   'project.stopped': 'Stopped a whole project',

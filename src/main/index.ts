@@ -39,6 +39,7 @@ import { saveResourceLimits } from './resources/resource-alerts'
 import { cleanupItems, exportStorageReport, startStorageScan, storageState } from './resources/storage'
 import { commitFiles, projectGit } from './git/git'
 import { checkComputer } from './system/computer-check'
+import { autoFillRunSettings, projectReadiness, saveProjectRunSettings } from './projects/readiness'
 import { appOutput, appStatus, installApp, installPlan, openApp, projectRunStatus, runningOverview, saveRunSettings, startApp, startProject, stopAllApps, stopApp, stopEverything, stopProject } from './runner/app-runner'
 import { detectRuntimes, getFixPlan, listInstallJobs, openDownloadPage, setupPlan, setupStatus, startInstall, startSetup } from './system/runtimes'
 import { inspectDatabases } from './database/inspector'
@@ -4762,6 +4763,160 @@ async function smokeTestOneClick(win: BrowserWindow): Promise<string[]> {
   return failures
 }
 
+/** Setup assistant step 3: project readiness, settings filled in automatically and given to the app (values hidden). */
+async function smokeTestReadiness(win: BrowserWindow): Promise<string[]> {
+  const failures: string[] = []
+  const call = (channel: string, req?: unknown): Promise<any> =>
+    win.webContents.executeJavaScript(`window.ddcc.invoke(${JSON.stringify(channel)}, ${JSON.stringify(req ?? null)})`)
+  const expect = (cond: boolean, msg: string): void => {
+    if (!cond) failures.push(msg)
+  }
+  const fs = await import('node:fs')
+  const net = await import('node:net')
+  const { tmpdir } = await import('node:os')
+  const pgMod = (await import('pg')).default
+  const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms))
+  const R = await import('./projects/readiness')
+  const RT = await import('./system/runtimes')
+  const prisma = (await import('./database/client')).getPrisma()
+  const base = join(tmpdir(), `ddcc-ready-${process.pid}`)
+  fs.rmSync(base, { recursive: true, force: true })
+  const root = join(base, 'ready-shop')
+  fs.mkdirSync(join(root, 'prisma'), { recursive: true })
+  fs.writeFileSync(join(root, 'package.json'), JSON.stringify({ name: 'ready-shop', scripts: { start: 'node server.js' }, dependencies: {}, prisma: {} }, null, 2))
+  fs.writeFileSync(join(root, 'prisma', 'schema.prisma'), 'datasource db {\n  provider = "postgresql"\n  url = env("DATABASE_URL")\n}\n')
+  fs.writeFileSync(join(root, '.env.example'), 'DATABASE_URL=\nJWT_SECRET=\nAPP_KEY=\nSTRIPE_KEY=\nPORT=3000\n')
+  const gotFile = join(base, 'got.json')
+  fs.writeFileSync(
+    join(root, 'server.js'),
+    `const fs = require('fs'); const http = require('http'); const e = process.env;
+fs.writeFileSync(${JSON.stringify(gotFile)}, JSON.stringify({ DATABASE_URL: e.DATABASE_URL, PGPASSWORD: e.PGPASSWORD, JWT_SECRET: e.JWT_SECRET, APP_KEY: e.APP_KEY, STRIPE_KEY: e.STRIPE_KEY, PORT: e.PORT, DB_HOST: e.DB_HOST }));
+console.log('pw=' + e.PGPASSWORD + ' jwt=' + e.JWT_SECRET + ' stripe=' + e.STRIPE_KEY);
+http.createServer((q, s) => s.end('ok')).listen(Number(e.PORT), e.HOST, () => console.log('READY'));\n`
+  )
+  const port: number = await new Promise((resolve) => {
+    const srv = net.createServer().listen(0, '127.0.0.1', () => {
+      const p = (srv.address() as { port: number }).port
+      srv.close(() => resolve(p))
+    })
+  })
+  let appId = ''
+  try {
+    await call('auth:logout')
+    await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+    const added = (await call('projects:add', { path: root, name: 'Ready Shop', createDatabase: true })).data
+    expect(added?.ok && !!added.database, `project or database not created: ${JSON.stringify(added)}`)
+    const id = added?.id as string
+    await call('auth:logout')
+    await call('auth:login', { mode: 'user', login: 'expiring', password: 'Us3r-Passw0rd!' })
+    expect(!(await call('projects:readiness', { projectId: id })).ok && !(await call('projects:saveRunEnv', { projectId: id, values: { STRIPE_KEY: 'x' } })).ok && !(await call('projects:autoFill', { projectId: id })).ok, 'a user reached project settings')
+    await call('auth:logout')
+    await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+
+    const ready = async (): Promise<any> => (await call('projects:readiness', { projectId: id })).data
+    const src = (r: any): string => (r?.settings ?? []).map((x: any) => `${x.key}:${x.source}`).join(',')
+    let r = await ready()
+    // Filled in automatically at import: database settings and random secret keys.
+    expect(src(r) === 'DATABASE_URL:database,JWT_SECRET:generated,APP_KEY:generated,STRIPE_KEY:missing,PORT:ddcc', `settings after import wrong: ${src(r)}`)
+    const st = (k: string): string => r?.checks?.find((c: any) => c.key === k)?.status
+    expect(st('runtime-node') === 'ok' && st('runtime-npm') === 'ok' && st('database') === 'ok' && st('settings') === 'todo' && r.ready === false && r.useDatabase === true, `checks wrong: ${JSON.stringify(r?.checks)}`)
+    const appCheck = r?.checks?.find((c: any) => c.key.startsWith('app-'))
+    expect(appCheck?.status === 'todo' && /not approved/.test(appCheck.detail), `app check wrong: ${JSON.stringify(appCheck)}`)
+    expect(!JSON.stringify(r).match(/base64:|postgresql:\/\//), 'readiness showed a value')
+
+    // Wrong requests refused.
+    const save = async (body: any): Promise<any> => (await call('projects:saveRunEnv', { projectId: id, ...body })).data
+    expect(!(await save({ values: { PATH: 'C:\\evil' } })).ok && !(await save({ values: { NODE_OPTIONS: '--require x' } })).ok && !(await save({ values: { PORT: '1' } })).ok && !(await save({ values: { 'bad-name': 'x' } })).ok, 'a forbidden setting was accepted')
+    expect(!(await save({ generate: ['STRIPE_KEY'] })).ok, 'a random value was made for a non-secret key')
+    const stripe = 'sk_test_Value_' + Date.now()
+    expect((await save({ values: { STRIPE_KEY: stripe } })).ok, 'saving a value failed')
+    r = await ready()
+    expect(src(r).includes('STRIPE_KEY:entered') && r.checks.find((c: any) => c.key === 'settings')?.status === 'ok', `entered value not counted: ${src(r)}`)
+    const audit = await prisma.auditLog.findMany({ where: { action: 'project.runSettings', targetId: id } })
+    expect(audit.length >= 2 && !JSON.stringify(audit).includes(stripe), 'audit missing or shows a value')
+    const stored = await prisma.secret.findMany({ where: { scope: `project-env:${id}` } })
+    expect(stored.length === 3 && !stored.some((x) => Buffer.from(x.encryptedValue).toString('utf8').includes(stripe)), 'values not stored encrypted')
+
+    // The app receives the settings; its output hides them.
+    const env = await R.projectRunEnv(id)
+    const d = (await call('projects:detail', { id })).data
+    const a = d.apps[0]
+    appId = a.id
+    expect((await call('projects:updateApp', { id: a.id, name: a.name, role: a.role, port, startOrder: 0, startScript: 'start', buildScript: null, ownsMigrations: false, needs: [] })).data?.ok, 'app edit failed')
+    expect((await call('projects:approveCommands', { id: a.id, approve: true })).data?.ok, 'approve failed')
+    r = await ready()
+    expect(r?.ready === true, `not ready after approving: ${JSON.stringify(r?.checks?.filter((c: any) => c.status === 'todo'))}`)
+    expect((await call('runner:start', { appId: a.id })).data?.ok, 'start failed')
+    let lines = ''
+    for (let i = 0; i < 120 && !/READY/.test(lines); i++) {
+      await sleep(250)
+      lines = ((await call('runner:output', { appId: a.id, after: 0 })).data?.lines ?? []).join('\n')
+    }
+    const got = fs.existsSync(gotFile) ? JSON.parse(fs.readFileSync(gotFile, 'utf8')) : {}
+    expect(got.DATABASE_URL === env.env['DATABASE_URL'] && /^postgresql:\/\/[^:]+:[^@]+@127\.0\.0\.1:\d+\//.test(got.DATABASE_URL ?? '') && got.DB_HOST === '127.0.0.1', `app did not get the database settings: ${Object.keys(got).join(',')}`)
+    expect(got.JWT_SECRET?.length === 43 && /^base64:/.test(got.APP_KEY ?? '') && got.STRIPE_KEY === stripe && got.PORT === String(port), 'app did not get the other settings')
+    expect(/Settings given to the app: DATABASE_URL/.test(lines) && /pw=\*\*\*\* jwt=\*\*\*\* stripe=\*\*\*\*/.test(lines), `output not masked or settings line missing: ${lines.slice(0, 600)}`)
+    expect(!lines.includes(got.PGPASSWORD ?? '!!') && !lines.includes(got.JWT_SECRET ?? '!!') && !lines.includes(stripe), 'a value appeared in the output')
+    // The database settings really open the project's database, with its own login.
+    const client = new pgMod.Client({ connectionString: got.DATABASE_URL })
+    try {
+      await client.connect()
+      const q = await client.query<{ db: string }>('SELECT current_database() AS db')
+      expect(q.rows[0]?.db === added?.database, `wrong database: ${q.rows[0]?.db}`)
+    } catch (e) {
+      failures.push(`DATABASE_URL does not connect: ${(e as Error).message}`)
+    } finally {
+      await client.end().catch(() => undefined)
+    }
+    await call('runner:stop', { appId: a.id })
+
+    // Switched off: no database settings any more.
+    expect((await save({ useDatabase: false })).ok, 'switching off failed')
+    r = await ready()
+    const off = await R.projectRunEnv(id)
+    expect(!('DATABASE_URL' in off.env) && off.env['STRIPE_KEY'] === stripe && src(r).startsWith('DATABASE_URL:missing') && r.useDatabase === false, `switch-off wrong: ${src(r)}`)
+    // Fill in automatically keeps the administrator's choice.
+    const af = (await call('projects:autoFill', { projectId: id })).data
+    expect(af?.ok && af.result.useDatabase === false && af.result.generated.length === 0, `auto-fill wrong: ${JSON.stringify(af)}`)
+    expect((await save({ useDatabase: true })).ok, 'switching on failed')
+
+    // A missing program is offered for install.
+    RT.setRuntimeTestHooks({ status: { node: 'missing' } })
+    r = await ready()
+    const node = r?.checks?.find((c: any) => c.key === 'runtime-node')
+    expect(node?.status === 'todo' && node.action?.kind === 'installRuntime' && node.action.runtimeKey === 'node', `missing program not offered: ${JSON.stringify(node)}`)
+    RT.setRuntimeTestHooks({})
+
+    // UI: the Ready section in Details.
+    const slug = (await prisma.project.findUniqueOrThrow({ where: { id } })).slug
+    await win.webContents.reload()
+    let ui: any = null
+    for (let i = 0; i < 360 && !ui; i++) {
+      await sleep(250)
+      ui = await win.webContents.executeJavaScript(`(() => {
+        const tab = [...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'Projects');
+        if (tab && !document.querySelector('[data-testid=projects-panel]')) tab.click();
+        const card = document.querySelector('[data-testid=project-row-${slug}]');
+        if (card && !document.querySelector('[data-testid=project-details]')) card.querySelector('[data-testid=project-open]')?.click();
+        const r = document.querySelector('[data-testid=readiness]');
+        if (!r || !r.querySelector('[data-testid=setting-STRIPE_KEY]')) return null;
+        r.scrollIntoView();
+        return { ready: r.dataset.ready, stripe: r.querySelector('[data-testid=setting-STRIPE_KEY]').dataset.source, db: r.querySelector('[data-testid=setting-DATABASE_URL]').dataset.source, useDb: r.querySelector('[data-testid=readiness-use-db]')?.checked, text: r.textContent };
+      })()`)
+    }
+    expect(ui?.ready === 'true' && ui.stripe === 'entered' && ui.db === 'database' && ui.useDb === true && !ui.text.includes(stripe), `readiness UI wrong: ${JSON.stringify(ui)?.slice(0, 300)}`)
+    await screenshot(win, 'project-readiness')
+  } finally {
+    RT.setRuntimeTestHooks({})
+    if (appId) await call('runner:stop', { appId }).catch(() => undefined)
+    await call('auth:logout')
+    await sleep(500)
+    fs.rmSync(base, { recursive: true, force: true, maxRetries: 20, retryDelay: 500 })
+  }
+  console.log(`SMOKE_READY ${failures.length ? 'issues' : 'ok'}`)
+  return failures
+}
+
 /** Phase 4 step 4: loading project data (SQL files, Prisma migrations) with preview and approval. */
 async function smokeTestProjectData(win: BrowserWindow): Promise<string[]> {
   const failures: string[] = []
@@ -6959,6 +7114,7 @@ async function smokeTestDatabase(win: BrowserWindow): Promise<string[]> {
   if (restarted.state === 'running' && want('GitCommit')) failures.push(...(await smokeTestGitCommit(win)).map((f) => `git commit: ${f}`))
   if (restarted.state === 'running' && want('Computer')) failures.push(...(await smokeTestComputer(win)).map((f) => `computer: ${f}`))
   if (restarted.state === 'running' && want('OneClick')) failures.push(...(await smokeTestOneClick(win)).map((f) => `one-click setup: ${f}`))
+  if (restarted.state === 'running' && want('Readiness')) failures.push(...(await smokeTestReadiness(win)).map((f) => `readiness: ${f}`))
 
   const stoppedAgain = await stopDatabase()
   if (stoppedAgain.state !== 'stopped') failures.push('database did not stop after restart')
@@ -7113,6 +7269,9 @@ function registerHandlers(): void {
   handle('storage:export', (req, { actor }) => exportStorageReport(actor!, req))
   handle('storage:cleanup', (req, { actor }) => cleanupItems(actor!, req))
   handle('git:project', (req, { actor }) => projectGit(actor!, req))
+  handle('projects:readiness', (req, { actor }) => projectReadiness(actor!, req))
+  handle('projects:saveRunEnv', (req, { actor }) => saveProjectRunSettings(actor!, req))
+  handle('projects:autoFill', (req, { actor }) => autoFillRunSettings(actor!, req))
   handle('git:commit', (req, { actor }) => commitFiles(actor!, req))
   handle('runner:stopAll', (_req, { actor }) => stopEverything(actor!))
   handle('security:report', (_req, { actor }) => securityReport(actor!))

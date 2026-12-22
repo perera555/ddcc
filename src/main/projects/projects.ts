@@ -28,6 +28,7 @@ import type { Actor } from '../auth/auth-service'
 import { runGitClone } from '../core/safe-exec'
 import { getPrisma } from '../database/client'
 import { createLocalDatabase } from '../database/project-databases'
+import { autoFillRunSettings } from './readiness'
 import { limitDenied } from '../users/entitlements'
 import { analyzeFolder, checkFolder } from './analyzer'
 
@@ -165,6 +166,8 @@ export async function addProject(actor: Actor, raw: AddProjectInput | undefined)
   })
 
   const db = raw?.createDatabase ? await arrangeDatabase(actor, project.id, name, a) : { database: null, note: null }
+  // Settings filled in automatically: database settings and random secret keys (no project file is written).
+  if (isAdmin(actor)) await autoFillRunSettings(actor, { projectId: project.id }).catch(() => undefined)
   return { ok: true, id: project.id, apps: a.apps.length, database: db.database, databaseNote: db.note }
 }
 
@@ -293,6 +296,7 @@ export async function addProjectFromParts(actor: Actor, raw: AddPartsInput | und
   })
 
   const db = raw?.createDatabase ? await arrangeDatabase(actor, project.id, name, dbFrom.a) : { database: null, note: null }
+  if (isAdmin(actor)) await autoFillRunSettings(actor, { projectId: project.id }).catch(() => undefined)
   return { ok: true, id: project.id, apps: read.length, database: db.database, databaseNote: db.note }
 }
 
