@@ -9,6 +9,7 @@ import type { FixPlan, InstallJob, InstallRequest, RuntimeReport, StartInstallRe
 import type { AuditPage, AuditQuery, FindingRow, ProjectScanRow, ScanRunResult, ScanSecretsResult, SecurityReport } from './security'
 import type { AddPartsInput, AddProjectInput, AddProjectResult, CloneJob, ApplyFixInput, CloneRequest, CodeCheckView, DataLoadInput, DataLoadResult, DataPreview, DataSourcesView, ProjectDetail, ProjectRow, RescanResult, ScanResult, StartCloneResult, UpdateAppInput, UpdateProjectInput } from './projects'
 import type { DatabaseCentreResult } from './databases'
+import type { BackupRunResult, BackupSettingsInput, BackupsView } from './backups'
 import type { AlertCentre, AlertSettings } from './alerts'
 import type { ReportRequest, ReportResult } from './reports'
 import type { ToolKey, ToolsReport, ToolVerifyResult } from './tools'
@@ -230,6 +231,11 @@ export interface IpcContract {
   'projects:codeCheck': { request: { projectId: string }; response: CodeCheckView | null }
   'projects:applyFix': { request: ApplyFixInput; response: ActionResult }
   'projects:undoFix': { request: { id: string }; response: ActionResult }
+  'backups:view': { request: void; response: BackupsView | null }
+  'backups:settings': { request: BackupSettingsInput; response: ActionResult }
+  'backups:pickFolder': { request: void; response: string | null }
+  'backups:run': { request: void; response: BackupRunResult }
+  'backups:verify': { request: { name: string; folder: 'backups' | 'safety'; password?: string }; response: ActionResult & { tables?: number; rows?: number } }
   'security:report': { request: void; response: SecurityReport }
   'security:audit': { request: AuditQuery; response: AuditPage }
   'security:endSession': { request: { sessionId: string }; response: ActionResult }
@@ -361,6 +367,11 @@ export const IPC_ACCESS: Readonly<Record<IpcChannel, Access>> = {
   'projects:codeCheck': { module: 'projects' },
   'projects:applyFix': 'admin',
   'projects:undoFix': 'admin',
+  'backups:view': 'admin',
+  'backups:settings': 'admin',
+  'backups:pickFolder': 'admin',
+  'backups:run': 'admin',
+  'backups:verify': 'admin',
   'security:report': 'admin',
   'security:audit': 'admin',
   'security:endSession': 'admin',

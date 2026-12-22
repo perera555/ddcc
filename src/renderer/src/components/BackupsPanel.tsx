@@ -1,0 +1,226 @@
+import { useCallback, useEffect, useState } from 'react'
+import type { BackupFileRow, BackupsView } from '../../../shared/backups'
+import { callBackend } from '../lib/backend'
+
+const FIELD = 'rounded-md border border-slate-600 bg-slate-900 px-3 py-1.5 text-sm'
+
+const size = (n: number): string => (n < 1024 * 1024 ? `${Math.max(1, Math.round(n / 1024))} KB` : `${(n / 1024 / 1024).toFixed(1)} MB`)
+const when = (iso: string): string => new Date(iso).toLocaleString()
+const REASON: Record<BackupFileRow['reason'], string> = { manual: 'Made by hand', scheduled: 'Scheduled', 'before-update': 'Before a database update' }
+
+/** Backups (Phase 16): backups of DDCC's own data, encrypted and checked after writing. */
+export default function BackupsPanel() {
+  const [view, setView] = useState<BackupsView | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  const [msg, setMsg] = useState<{ text: string; error?: boolean } | null>(null)
+  const [form, setForm] = useState<{ folder: string; mode: 'password' | 'windows'; password: string; confirmPassword: string } | null>(null)
+  const [busy, setBusy] = useState(false)
+
+  const load = useCallback(async () => {
+    const r = await callBackend('backups:view')
+    if (r.ok) {
+      setView(r.data)
+      setError(null)
+    } else setError(r.error)
+  }, [])
+  useEffect(() => {
+    void load()
+  }, [load])
+
+  async function save(): Promise<void> {
+    if (!form) return
+    setBusy(true)
+    const r = await callBackend('backups:settings', { folder: form.folder, mode: form.mode, password: form.password || undefined, confirmPassword: form.confirmPassword || undefined })
+    setBusy(false)
+    const ok = r.ok && r.data.ok
+    setMsg({ text: ok ? 'Backup settings saved.' : r.ok ? (r.data as { error: string }).error : r.error, error: !ok })
+    if (ok) {
+      setForm(null)
+      await load()
+    }
+  }
+
+  async function backupNow(): Promise<void> {
+    setBusy(true)
+    setMsg({ text: 'Making the backup and checking it…' })
+    const r = await callBackend('backups:run')
+    setBusy(false)
+    if (r.ok && r.data.ok) setMsg({ text: `Backup made and checked: ${r.data.rows} rows, ${r.data.files} files, ${size(r.data.size)} (${(r.data.ms / 1000).toFixed(1)} s).` })
+    else setMsg({ text: r.ok ? (r.data as { error: string }).error : r.error, error: true })
+    await load()
+  }
+
+  async function verify(f: BackupFileRow): Promise<void> {
+    setBusy(true)
+    const r = await callBackend('backups:verify', { name: f.name, folder: f.folder })
+    setBusy(false)
+    if (r.ok && r.data.ok) setMsg({ text: `${f.name} is complete and readable: ${r.data.tables} tables, ${r.data.rows} rows.` })
+    else setMsg({ text: `${f.name}: ${r.ok ? (r.data as { error: string }).error : r.error}`, error: true })
+    await load()
+  }
+
+  if (error) return <p className="text-red-400">{error}</p>
+  if (!view) return <p className="text-slate-400">Loading backups…</p>
+
+  const configured = !!view.folder && (view.mode === 'windows' || view.hasPassword)
+  return (
+    <section className="w-full max-w-6xl space-y-4 text-sm text-slate-100" data-testid="backups-panel">
+      <div className="grid gap-3 sm:grid-cols-3">
+        <div className="rounded-lg border border-slate-700 bg-slate-800 p-4">
+          <div className="text-slate-400">Last backup</div>
+          <div className="mt-1 text-lg font-semibold" data-testid="backups-last">
+            {view.lastBackupAt ? when(view.lastBackupAt) : 'None yet'}
+          </div>
+        </div>
+        <div className="rounded-lg border border-slate-700 bg-slate-800 p-4">
+          <div className="text-slate-400">Backup folder</div>
+          <div className={`mt-1 break-all font-semibold ${view.folder && !view.folderFound ? 'text-red-300' : ''}`} data-testid="backups-folder">
+            {view.folder ?? 'Not chosen'}
+            {view.folder && !view.folderFound && ' (cannot be found)'}
+          </div>
+        </div>
+        <div className="rounded-lg border border-slate-700 bg-slate-800 p-4">
+          <div className="text-slate-400">Encryption</div>
+          <div className="mt-1 font-semibold" data-testid="backups-mode">
+            {view.mode === 'password' ? (view.hasPassword ? 'Backup password (opens on any computer)' : 'Backup password not set') : 'Windows protection (this computer only)'}
+          </div>
+        </div>
+      </div>
+
+      {view.sameDrive && (
+        <p className="rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-amber-200" data-testid="backups-same-drive">
+          The backup folder is on the same drive as DDCC's data. If that drive fails, both are lost — an external drive or another disk is safer.
+        </p>
+      )}
+      {view.failures.length > 0 && (
+        <div className="rounded-md border border-red-500/40 bg-red-500/10 p-3 text-red-200" data-testid="backups-failures">
+          <div className="font-semibold">Recent backups that failed</div>
+          {view.failures.map((f) => (
+            <div key={f.at}>
+              {when(f.at)}: {f.error}
+            </div>
+          ))}
+        </div>
+      )}
+
+      <div className="flex flex-wrap gap-2">
+        <button className="btn-primary" disabled={busy || !configured} onClick={() => void backupNow()} data-testid="backups-run">
+          Back up now
+        </button>
+        <button
+          className="btn-secondary"
+          disabled={busy}
+          onClick={() => setForm({ folder: view.folder ?? '', mode: view.mode, password: '', confirmPassword: '' })}
+          data-testid="backups-settings-open"
+        >
+          {view.folder ? 'Change settings' : 'Set up backups'}
+        </button>
+      </div>
+      {msg && (
+        <p className={msg.error ? 'text-red-400' : 'text-emerald-300'} data-testid="backups-msg">
+          {msg.text}
+        </p>
+      )}
+
+      {form && (
+        <div className="space-y-3 rounded-lg border border-slate-700 bg-slate-800 p-4" data-testid="backups-settings">
+          <label className="block">
+            <span className="text-slate-400">Folder for backups (best on another drive)</span>
+            <div className="mt-1 flex gap-2">
+              <input className={`${FIELD} flex-1`} value={form.folder} onChange={(e) => setForm({ ...form, folder: e.target.value })} data-testid="backups-folder-input" />
+              <button
+                className="btn-secondary"
+                onClick={async () => {
+                  const r = await callBackend('backups:pickFolder')
+                  if (r.ok && r.data) setForm((f) => (f ? { ...f, folder: r.data! } : f))
+                }}
+              >
+                Choose…
+              </button>
+            </div>
+          </label>
+          <fieldset className="space-y-1">
+            <label className="flex items-start gap-2">
+              <input type="radio" checked={form.mode === 'password'} onChange={() => setForm({ ...form, mode: 'password' })} data-testid="backups-mode-password" />
+              <span>
+                <b>Backup password</b> — the backup can be restored on any computer with this password. Keep it somewhere safe: without it the backup cannot be opened.
+              </span>
+            </label>
+            <label className="flex items-start gap-2">
+              <input type="radio" checked={form.mode === 'windows'} onChange={() => setForm({ ...form, mode: 'windows' })} data-testid="backups-mode-windows" />
+              <span>
+                <b>Windows protection</b> — no password, but only this Windows account on this computer can open the backup. Not enough if this computer is lost.
+              </span>
+            </label>
+          </fieldset>
+          {form.mode === 'password' && (
+            <div className="grid gap-2 sm:grid-cols-2">
+              <input
+                type="password"
+                className={FIELD}
+                placeholder={view.hasPassword ? 'New backup password (empty keeps the current one)' : 'Backup password (12+ characters)'}
+                value={form.password}
+                onChange={(e) => setForm({ ...form, password: e.target.value })}
+                data-testid="backups-password"
+              />
+              <input type="password" className={FIELD} placeholder="Type it again" value={form.confirmPassword} onChange={(e) => setForm({ ...form, confirmPassword: e.target.value })} data-testid="backups-password2" />
+            </div>
+          )}
+          <div className="flex gap-2">
+            <button className="btn-primary" disabled={busy} onClick={() => void save()} data-testid="backups-save">
+              Save
+            </button>
+            <button className="btn-secondary" onClick={() => setForm(null)}>
+              Cancel
+            </button>
+          </div>
+        </div>
+      )}
+
+      <div className="rounded-lg border border-slate-700 bg-slate-800">
+        <div className="border-b border-slate-700 px-4 py-2 font-semibold">Backup files</div>
+        {view.files.length === 0 ? (
+          <p className="p-4 text-slate-400">No backup files yet.</p>
+        ) : (
+          <table className="w-full text-left" data-testid="backups-files">
+            <thead className="text-slate-400">
+              <tr>
+                <th className="px-4 py-2 font-normal">Made</th>
+                <th className="px-4 py-2 font-normal">Why</th>
+                <th className="px-4 py-2 font-normal">Size</th>
+                <th className="px-4 py-2 font-normal">Opens with</th>
+                <th className="px-4 py-2 font-normal">Last check</th>
+                <th className="px-4 py-2" />
+              </tr>
+            </thead>
+            <tbody>
+              {view.files.map((f) => (
+                <tr key={`${f.folder}/${f.name}`} className="border-t border-slate-700" data-testid="backups-file">
+                  <td className="px-4 py-2" title={f.name}>
+                    {when(f.createdAt)}
+                    <div className="text-xs text-slate-500">{f.computer}</div>
+                  </td>
+                  <td className="px-4 py-2">{REASON[f.reason]}</td>
+                  <td className="px-4 py-2">{size(f.size)}</td>
+                  <td className="px-4 py-2">{f.encryption === 'password' ? 'Backup password' : 'This computer'}</td>
+                  <td className="px-4 py-2" data-testid="backups-file-check">
+                    {f.verifiedAt == null ? <span className="text-slate-400">Not checked here</span> : f.verifyOk ? <span className="text-emerald-300">OK {when(f.verifiedAt)}</span> : <span className="text-red-300">Failed: {f.verifyError}</span>}
+                  </td>
+                  <td className="px-4 py-2 text-right">
+                    <button className="btn-secondary" disabled={busy} onClick={() => void verify(f)} data-testid="backups-verify">
+                      Check
+                    </button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+      </div>
+      <p className="text-xs text-slate-500">
+        A backup holds every DDCC record (users, plans, payments, projects, settings, the activity log) and the bank-slip files; sign-in sessions are left out. Saved logins inside it stay protected by Windows, so after restoring on
+        another computer they must be entered again. Restoring from a backup comes in the next step.
+      </p>
+    </section>
+  )
+}

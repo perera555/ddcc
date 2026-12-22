@@ -40,6 +40,24 @@ function listMigrations(dir: string): { name: string; sql: string; checksum: str
     })
 }
 
+/**
+ * Which shipped migrations are not yet applied, and how many are. `applied` 0 means a new, empty database
+ * (nothing to protect yet).
+ */
+export async function pendingMigrations(config: pg.ClientConfig, dir = migrationsDir()): Promise<{ applied: number; pending: string[] }> {
+  const names = listMigrations(dir).map((m) => m.name)
+  const client = new pg.Client(config)
+  await client.connect()
+  try {
+    const exists = (await client.query<{ t: string | null }>(`SELECT to_regclass('public."_ddcc_migrations"')::text AS t`)).rows[0]?.t
+    if (!exists) return { applied: 0, pending: names }
+    const done = new Set((await client.query<{ name: string }>('SELECT name FROM "_ddcc_migrations"')).rows.map((r) => r.name))
+    return { applied: done.size, pending: names.filter((n) => !done.has(n)) }
+  } finally {
+    await client.end()
+  }
+}
+
 export async function runMigrations(config: pg.ClientConfig, dir = migrationsDir()): Promise<MigrationResult> {
   const migrations = listMigrations(dir)
   const client = new pg.Client(config)

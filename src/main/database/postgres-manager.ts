@@ -9,7 +9,7 @@ import type { DbStatus } from '../../shared/ipc'
 import { paths } from '../core/paths'
 import { readSecretFile, writeSecretFile } from '../core/secret-file'
 import { disconnectPrisma } from './client'
-import { runMigrations } from './migrator'
+import { pendingMigrations, runMigrations } from './migrator'
 
 /** DDCC's own PostgreSQL server: bundled, local-only (127.0.0.1), password protected. */
 
@@ -182,7 +182,7 @@ async function doStart(): Promise<DbStatus> {
 
     await ensureAppDatabase()
 
-    const result = await runMigrations(connectionConfig())
+    const result = await migrateWithSafetyBackup(connectionConfig())
     if (result.applied.length) console.log(`[db] applied migrations: ${result.applied.join(', ')}`)
     const [latest] = await query<{ name: string }>(
       'SELECT name FROM "_ddcc_migrations" ORDER BY name DESC LIMIT 1',
@@ -192,6 +192,11 @@ async function doStart(): Promise<DbStatus> {
 
     const health = await checkDbHealth()
     if (health.state === 'running') {
+      try {
+        await (await import('../backup/ddcc-backup')).recordSafetyBackups()
+      } catch (err) {
+        console.error('[backup] could not record the safety backup in the history', err)
+      }
       // Record this computer (name, hardware, last seen). A failure here must not stop DDCC.
       try {
         await (await import('../computers/computers')).registerThisComputer()
@@ -206,6 +211,24 @@ async function doStart(): Promise<DbStatus> {
     console.error('[db] start failed', err)
     return getDbStatus()
   }
+}
+
+/**
+ * Applies DDCC's database updates. When the database already holds data and updates are waiting, a
+ * safety backup is made first; if it cannot be made, no update is applied (DDCC reports the error).
+ */
+export async function migrateWithSafetyBackup(config: pg.ClientConfig, dir?: string): Promise<{ applied: string[]; safetyBackup: string | null }> {
+  const { applied, pending } = await pendingMigrations(config, dir)
+  let safetyBackup: string | null = null
+  if (applied > 0 && pending.length > 0) {
+    try {
+      safetyBackup = await (await import('../backup/ddcc-backup')).safetyBackupBeforeUpdate(config, pending)
+    } catch (err) {
+      throw new Error(`DDCC did not update its database because the safety backup before the update failed: ${(err as Error).message}`)
+    }
+  }
+  const result = await runMigrations(config, dir)
+  return { applied: result.applied, safetyBackup }
 }
 
 async function doStop(): Promise<DbStatus> {

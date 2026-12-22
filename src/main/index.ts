@@ -33,6 +33,7 @@ import { addProject, addProjectFromParts, listCloneJobs, listProjects, pickFolde
 import { approveCommands, projectDetail, rescanProject, updateApp, updateProject } from './projects/project-details'
 import { dataLoad, dataPreview, dataSources } from './projects/project-data'
 import { applyFix, codeCheck, undoFix } from './projects/code-fixes'
+import { backupsView, pickBackupFolder, runBackupNow, saveBackupSettings, verifyBackup } from './backup/ddcc-backup'
 import { detectRuntimes, getFixPlan, listInstallJobs, openDownloadPage, startInstall } from './system/runtimes'
 import { inspectDatabases } from './database/inspector'
 import {
@@ -2510,6 +2511,153 @@ async function smokeTestCodeFixes(win: BrowserWindow): Promise<string[]> {
   return failures
 }
 
+/** Phase 16 step 1: backups of DDCC's own data (encrypted, checked, safety backup before updates). */
+async function smokeTestBackup(win: BrowserWindow): Promise<string[]> {
+  const failures: string[] = []
+  const call = (channel: string, req?: unknown): Promise<any> =>
+    win.webContents.executeJavaScript(`window.ddcc.invoke(${JSON.stringify(channel)}, ${JSON.stringify(req ?? null)})`)
+  const expect = (cond: boolean, msg: string): void => {
+    if (!cond) failures.push(msg)
+  }
+  const fs = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const prisma = (await import('./database/client')).getPrisma()
+  const { paths } = await import('./core/paths')
+  const bk = await import('./backup/ddcc-backup')
+  const bf = await import('./backup/backup-file')
+  const pm = await import('./database/postgres-manager')
+  const { migrationsDir } = await import('./database/migrator')
+  const folder = join(tmpdir(), `ddcc-backups-${process.pid}`)
+  fs.rmSync(folder, { recursive: true, force: true })
+  const PW = 'Backup-Passw0rd-2026'
+
+  // Who may do what.
+  await call('auth:logout')
+  await call('auth:login', { mode: 'user', login: 'expiring', password: 'Us3r-Passw0rd!' })
+  expect(!(await call('backups:view')).ok && !(await call('backups:run')).ok && !(await call('backups:settings', { folder, mode: 'windows' })).ok, 'a user reached backups')
+  await call('auth:logout')
+  await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+
+  // Settings are checked before anything is saved.
+  expect((await call('backups:run')).data?.ok === false, 'backup ran without a folder')
+  const set = async (req: Record<string, unknown>): Promise<any> => (await call('backups:settings', req)).data
+  expect(/outside DDCC/.test((await set({ folder: join(paths.root, 'bk'), mode: 'windows' }))?.error ?? ''), 'backup folder inside DDCC data accepted')
+  expect(/at least 12/.test((await set({ folder, mode: 'password', password: 'short', confirmPassword: 'short' }))?.error ?? ''), 'short backup password accepted')
+  expect(/not the same/.test((await set({ folder, mode: 'password', password: PW, confirmPassword: PW + 'x' }))?.error ?? ''), 'different passwords accepted')
+  expect((await set({ folder, mode: 'password', password: PW, confirmPassword: PW }))?.ok === true, 'backup settings not saved')
+  const pwFile = fs.readFileSync(join(paths.config, 'backup-password.bin'))
+  expect(!pwFile.includes(Buffer.from(PW)), 'backup password stored readable')
+
+  // Make one: complete, encrypted, checked.
+  const r = (await call('backups:run')).data
+  expect(r?.ok && fs.existsSync(r.path) && r.rows > 0, `backup not made: ${JSON.stringify(r)}`)
+  const files = fs.readdirSync(folder)
+  expect(files.length === 1 && files[0].endsWith('.ddccbak'), `backup folder content wrong: ${files}`)
+  const path = join(folder, files[0] ?? 'x')
+  const raw = fs.readFileSync(path)
+  expect(!raw.includes(Buffer.from('Test Owner')) && !raw.includes(Buffer.from('payment')), 'backup content readable without the password')
+  const rec = await prisma.dataBackup.findFirst({ where: { path } })
+  expect(!!rec?.ok && rec.verifyOk === true && rec.sha256 === (await bf.fileSha256(path)) && (await prisma.auditLog.count({ where: { action: 'backup.made', targetId: rec.id } })) === 1, 'backup history or audit wrong')
+  const h = bf.readHeader(path)
+  const key = h ? await bf.keyFor(h.header, { password: PW }) : null
+  const users: any[] = []
+  const tables: string[] = []
+  let cur = ''
+  const end = key ? await bf.readRecords(path, key, (x) => {
+    if (x['t'] === 'table') tables.push((cur = String(x['name'])))
+    else if (x['t'] === 'row' && cur === 'User') users.push(x['d'])
+  }) : null
+  expect(h?.header.encryption.mode === 'password' && h.header.reason === 'manual' && h.header.migrations.length > 10 && h.header.schemaVersion === h.header.migrations.at(-1), `backup header wrong: ${JSON.stringify(h?.header).slice(0, 300)}`)
+  expect(users.length === (await prisma.user.count()) && users.some((u) => u.username === 'owner' && typeof u.passwordHash === 'string') && end?.tables['User'] === users.length, `users in backup wrong: ${users.length}`)
+  expect(tables.includes('AuditLog') && tables.includes('Payment') && tables.includes('Setting') && !tables.includes('Session') && !tables.includes('_ddcc_migrations'), `tables in backup wrong: ${tables}`)
+
+  // Wrong password, changed or cut-off files are recognised.
+  expect(!(await bk.verifyFile(path, { password: 'Wrong-Password-123' })).ok && /password does not open/.test(((await bk.verifyFile(path, { password: 'Wrong-Password-123' })) as any).error), 'wrong password not reported')
+  const tmp = join(tmpdir(), `ddcc-bk-tamper-${process.pid}.ddccbak`)
+  const body = Buffer.from(raw)
+  body[body.length - 40] ^= 1
+  fs.writeFileSync(tmp, body)
+  const t1 = await bk.verifyFile(tmp, { password: PW })
+  fs.writeFileSync(tmp, Buffer.from(raw.toString('latin1').replace(`"computer":"`, `"computer":"X`), 'latin1'))
+  const t2 = await bk.verifyFile(tmp, { password: PW })
+  fs.writeFileSync(tmp, raw.subarray(0, raw.length - 500))
+  const t3 = await bk.verifyFile(tmp, { password: PW })
+  fs.rmSync(tmp, { force: true })
+  expect(!t1.ok && /changed or damaged/.test((t1 as any).error) && !t2.ok && !t3.ok, `damaged backups not found: ${JSON.stringify([t1, t2, t3].map((x: any) => x.error))}`)
+  const v = (await call('backups:verify', { name: files[0], folder: 'backups' })).data
+  expect(v?.ok && v.rows === r?.rows && !(await call('backups:verify', { name: '..\\x.ddccbak', folder: 'backups' })).data?.ok, `check through the app wrong: ${JSON.stringify(v)}`)
+
+  // Safety backup before a database update, on a separate test database: made first; when it fails, nothing is updated.
+  const probeDb = `ddcc_backup_probe_${process.pid}`
+  const admin = new (await import('pg')).default.Client(pm.connectionConfig('postgres'))
+  await admin.connect()
+  const baseDir = join(tmpdir(), `ddcc-mig-${process.pid}`)
+  try {
+    await admin.query(`DROP DATABASE IF EXISTS ${probeDb}`)
+    await admin.query(`CREATE DATABASE ${probeDb}`)
+    const cfg = pm.connectionConfig(probeDb)
+    const names = fs.readdirSync(migrationsDir()).filter((n) => fs.existsSync(join(migrationsDir(), n, 'migration.sql'))).sort()
+    fs.rmSync(baseDir, { recursive: true, force: true })
+    for (const n of names.slice(0, -1)) fs.cpSync(join(migrationsDir(), n), join(baseDir, n), { recursive: true })
+    const first = await pm.migrateWithSafetyBackup(cfg, baseDir)
+    expect(first.safetyBackup === null && first.applied.length === names.length - 1, 'a new empty database got a safety backup')
+    // Updates waiting but no backup possible: the update must not run.
+    fs.cpSync(join(migrationsDir(), names.at(-1)!), join(baseDir, names.at(-1)!), { recursive: true })
+    const sf = bk.safetyFolder()
+    const moved = fs.existsSync(sf) ? `${sf}-moved-${process.pid}` : null
+    if (moved) fs.renameSync(sf, moved)
+    fs.mkdirSync(join(sf, '..'), { recursive: true })
+    fs.writeFileSync(sf, 'not a folder')
+    let refused = ''
+    try {
+      await pm.migrateWithSafetyBackup(cfg, baseDir)
+    } catch (err) {
+      refused = (err as Error).message
+    }
+    fs.rmSync(sf, { force: true })
+    if (moved) fs.renameSync(moved, sf)
+    const c = new (await import('pg')).default.Client(cfg)
+    await c.connect()
+    const appliedCount = async (): Promise<number> => Number((await c.query('SELECT count(*)::int AS n FROM "_ddcc_migrations"')).rows[0].n)
+    expect(/did not update its database because the safety backup/.test(refused) && (await appliedCount()) === names.length - 1, `update ran without a safety backup: ${refused}`)
+    const second = await pm.migrateWithSafetyBackup(cfg, baseDir)
+    expect(!!second.safetyBackup && second.applied.length === 1 && (await appliedCount()) === names.length, `safety backup or update wrong: ${JSON.stringify(second)}`)
+    await c.end()
+    const sv = second.safetyBackup ? await bk.verifyFile(second.safetyBackup, {}) : null
+    expect(!!sv?.ok && sv.header.reason === 'before-update' && sv.header.encryption.mode === 'windows' && sv.header.migrations.length === names.length - 1, `safety backup not readable: ${JSON.stringify(sv)?.slice(0, 300)}`)
+    await bk.recordSafetyBackups()
+    expect((await prisma.dataBackup.count({ where: { reason: 'before-update', path: second.safetyBackup ?? '' } })) === 1 && (await prisma.auditLog.count({ where: { action: 'backup.beforeUpdate' } })) >= 1, 'safety backup not in the history')
+  } finally {
+    await admin.query(`DROP DATABASE IF EXISTS ${probeDb} WITH (FORCE)`).catch(() => undefined)
+    await admin.end()
+    fs.rmSync(baseDir, { recursive: true, force: true })
+  }
+
+  // UI: the Backups tab lists the files and checks one.
+  await win.webContents.reload()
+  let ui: any = null
+  for (let i = 0; i < 360 && !ui?.msg; i++) {
+    await new Promise((res) => setTimeout(res, 250))
+    ui = await win.webContents.executeJavaScript(`(() => {
+      const tab = [...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'Backups');
+      if (tab && !document.querySelector('[data-testid=backups-panel]')) tab.click();
+      const p = document.querySelector('[data-testid=backups-panel]');
+      if (!p) return null;
+      const rows = p.querySelectorAll('[data-testid=backups-file]');
+      const m = p.querySelector('[data-testid=backups-msg]');
+      if (!m) { const b = rows[rows.length - 1]?.querySelector('[data-testid=backups-verify]'); if (b && !b.disabled) b.click(); return { step: 'verify' }; }
+      if (/Making|^$/.test(m.textContent)) return { step: 'wait' };
+      return { msg: m.textContent, rows: rows.length, folder: p.querySelector('[data-testid=backups-folder]')?.textContent, mode: p.querySelector('[data-testid=backups-mode]')?.textContent };
+    })()`)
+  }
+  expect(/complete and readable/.test(ui?.msg ?? '') && ui.rows >= 2 && ui.folder === folder && /Backup password/.test(ui.mode), `backups UI wrong: ${JSON.stringify(ui)}`)
+  await screenshot(win, 'backups')
+  await call('auth:logout')
+  fs.rmSync(folder, { recursive: true, force: true })
+  console.log(`SMOKE_BACKUP ${failures.length ? 'issues' : 'ok'}`)
+  return failures
+}
+
 /** Phase 4 step 4: loading project data (SQL files, Prisma migrations) with preview and approval. */
 async function smokeTestProjectData(win: BrowserWindow): Promise<string[]> {
   const failures: string[] = []
@@ -4686,6 +4834,7 @@ async function smokeTestDatabase(win: BrowserWindow): Promise<string[]> {
   if (restarted.state === 'running') failures.push(...(await smokeTestProjectDetails(win)).map((f) => `details: ${f}`))
   if (restarted.state === 'running') failures.push(...(await smokeTestProjectData(win)).map((f) => `data: ${f}`))
   if (restarted.state === 'running') failures.push(...(await smokeTestCodeFixes(win)).map((f) => `code: ${f}`))
+  if (restarted.state === 'running') failures.push(...(await smokeTestBackup(win)).map((f) => `backup: ${f}`))
 
   const stoppedAgain = await stopDatabase()
   if (stoppedAgain.state !== 'stopped') failures.push('database did not stop after restart')
@@ -4810,6 +4959,11 @@ function registerHandlers(): void {
   handle('projects:codeCheck', (req, { actor }) => codeCheck(actor!, req))
   handle('projects:applyFix', (req, { actor }) => applyFix(actor!, req))
   handle('projects:undoFix', (req, { actor }) => undoFix(actor!, req))
+  handle('backups:view', (_req, { actor }) => backupsView(actor!))
+  handle('backups:settings', (req, { actor }) => saveBackupSettings(actor!, req))
+  handle('backups:pickFolder', (_req, { event }) => pickBackupFolder(event.sender))
+  handle('backups:run', (_req, { actor }) => runBackupNow(actor!))
+  handle('backups:verify', (req, { actor }) => verifyBackup(actor!, req))
   handle('security:report', (_req, { actor }) => securityReport(actor!))
   handle('security:audit', (req) => auditLog(req))
   handle('security:endSession', (req, { actor }) => endSession(actor!, req))

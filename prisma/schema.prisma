@@ -613,3 +613,26 @@ model CodeFix {
 
   @@index([projectId, appliedAt])
 }
+
+/// A backup DDCC made (Phase 16). The file itself is self-describing; this is the history.
+model DataBackup {
+  id          String    @id @default(cuid())
+  /// ddcc = DDCC's own data.
+  kind        String
+  /// manual, scheduled or before-update.
+  reason      String
+  path        String
+  size        Float     @default(0)
+  sha256      String    @default("")
+  /// password or windows.
+  encryption  String
+  ok          Boolean
+  error       String?
+  verifiedAt  DateTime?
+  verifyOk    Boolean?
+  counts      Json?
+  createdById String?
+  createdAt   DateTime  @default(now())
+
+  @@index([kind, createdAt])
+}

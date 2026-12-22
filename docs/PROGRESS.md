@@ -12,8 +12,19 @@ _Last updated: 2026-12-20_
 | 4 – Project import and analysis | ✅ All 5 steps done (2026-12-22). Left for later: running seed scripts (Phase 6), pg_dump custom format, loading into external databases |
 | 12 – Security centre (extended with the user's "Website protection & cybersecurity" plan, 2026-12-20) | ✅ All 12 steps done (2026-12-20), full smoke suite passed (Gitleaks and Trivy run live). Not yet tried: ClamAV and OWASP ZAP (not installed here), hosting with real accounts |
 | 7 – Sync between computers (up to 5) | ✅ All 5 steps done (2026-12-20), full smoke suite passed (stand-in computers on 127.0.0.1). Not yet tried between two real computers |
-| 5–6, 9–11, 13–17 | ⬜ Not started |
+| 16 – Backup and recovery | 🔄 In progress: step 1 of 5 done (2026-12-22) |
+| 5–6, 9–11, 13–15, 17 | ⬜ Not started |
 | 18 – Digital Marketing & Promotion Centre (added by the user 2026-12-20; to be done after the security steps) | ⬜ Planned |
+
+### Phase 16 steps (small pieces) – backup and recovery
+Nothing is deleted automatically; a backup is reported as made only after the whole file was read back and checked; a restore always makes a safety backup first.
+| # | Step | Status |
+|---|---|---|
+| 1 | Backup of DDCC's own data (encrypted file in a chosen folder, checked after writing; Backups tab) and an automatic safety backup before database updates (no update without it) | ✅ Done – smoke test "BACKUP" |
+| 2 | Project database backups (DDCC's own reader, or pg_dump when installed) | ⬜ |
+| 3 | Project file backups (zip without node_modules and build output) | ⬜ |
+| 4 | Restore: DDCC data and project databases (safety backup first); files only into a new folder | ⬜ |
+| 5 | Schedules, keep-N (only if set), alerts on failure, "Backup encryption" check in the Security centre | ⬜ |
 
 ### Phase 7 steps (small pieces) – up to five computers (raised from three at the user's request, 2026-12-20)
 Nothing is sent to another computer without pairing approved by the administrator; no network port is opened before step 2. The device limit for users is checked at sign-in once more than one computer is involved.
@@ -171,6 +182,8 @@ Rules from the user's plan: official platform APIs only, following each platform
 - **Sync between computers** (Phase 7 steps 3–5; Computers tab › Sync). The main computer is the hub: once another computer is paired it listens on port 54350 (or the next free one up to 54359), answers only addresses of your own network and only approved computers. The others send their changes and fetch the main computer's every minute (and on "Sync now"); a computer that was off catches up from where it stopped. Every message is encrypted (X25519 + AES-256-GCM, a new key each time), signed with the computer's Ed25519 key, time-stamped (2 minutes) and used once (repeats refused). Shared: users with their permissions and password hashes, plans, payments (the records; bank-slip files stay on the computer that received them), user devices, websites (not their hosting-account links or projects). Not shared: project folders and files, hosting tokens, encrypted secrets, settings, audit history. Every change gets a number from a database sequence (migration 20261231000000_computer_sync), deletions leave a marker so they travel too. If a record changed on two computers before they synced, the newer change wins and the other version is listed under Conflicts ("Keep" or "Use the other version", audit-logged); a record that cannot be saved (e.g. a user name already used here) is listed too and never overwrites anything. Pause stops sync on this computer; Remove (with confirmation) stops a computer from syncing, keeping its history. The last 20 sync runs are shown (300 kept).
 - **Device limit at sign-in**: a user whose plan (or the FREE policy) allows N devices cannot sign in from a new computer while N devices are in use; devices from all synced computers count. A limit of 0 is not applied (the default FREE policy has 0 and would lock everyone out). Refusals are audit-logged ("auth.deviceLimit").
 - **Projects in 3 parts** (user request 2026-12-20; the main buttons Projects › "Import from folders" / "Import from GitHub"): three separate sections – 1. Admin panel, 2. Backend, 3. User app – each with its own folder (Choose folder / Read) or its own repository (address, branch, new folder name, its own Download button; one download at a time stays the rule). Any section may stay empty (at least one part). "One folder" / "One repository" remain for projects that keep every part in one place. Saved as one project without a master folder: one app per part with its role, the backend starts first, owns the database migrations and gives the database plan; admin and user are recorded as needing the backend ("needs … running" on the project card). Refused: one part, a role twice, the same or nested folders, a folder that already belongs to a project. Nothing is changed, installed or run; scripts stay unapproved. Smoke test "PARTS" (user part downloaded from a stand-in repository).
+- **Backups of DDCC's own data** (Phase 16 step 1; Backups tab, administrators only): "Back up now" writes every DDCC table from one consistent database snapshot (users, plans, payments, projects, websites, settings, activity log …; sign-in sessions left out) plus the bank-slip files into one `.ddccbak` file in a folder the administrator chooses (not inside DDCC's own data folder; a warning when it is on the same drive). The file is gzip-compressed and encrypted with AES-256-GCM; its readable header (date, computer, DDCC version, list of database updates) is covered by the same check, so any change to the file is detected. Encryption either with a backup password (12+ characters, scrypt; opens on any computer; the password is kept Windows-protected so scheduled backups can use it) or with Windows protection (this computer and Windows account only). Every new file is read back completely and counted against its own end record before it is reported; "Check" re-reads any listed file (only by name within the backup folders). Wrong password, a changed byte, a changed header and a cut-off file are all told apart in plain words. History in table `DataBackup` (migration `20270103000000_data_backups`); audit-logged. Saved logins inside the backup stay protected by Windows, so after a restore on another computer they must be entered again.
+- **Safety backup before database updates**: when DDCC starts with updates waiting for a database that already holds data, it first writes a Windows-protected backup to `%LOCALAPPDATA%\DDCC\backups\before-update`; if that fails, no update is applied and the database shows the error. Safety backups are never deleted automatically.
 - Project code errors with fix buttons: built in Phase 4 step 5 (project Details › Code problems).
 - Limits: `limitDenied()` checks a limit before something is created (tested with projects). The features that create projects, devices, builds and stored files arrive in later phases; each will call it, so limits apply as those features appear. Storage and build counters do not exist yet.
 
@@ -182,7 +195,7 @@ Rules from the user's plan: official platform APIs only, following each platform
 
 ## Incomplete features
 - Everything from Phase 2 onwards.
-- Automatic backup before applying new migrations to an existing database (Phase 16; required before any further migration ships to real installations).
+- Restore from a backup (Phase 16 step 4). Until then a backup can be checked but not restored from inside DDCC.
 - Installer must unpack the PostgreSQL binaries outside `app.asar` (Phase 2).
 - Login lockout is in memory: restarting DDCC clears it. Locking is per username, so someone at the keyboard could lock an account for 15 minutes.
 
@@ -238,4 +251,4 @@ Rules from the user's plan: official platform APIs only, following each platform
 - Fixed: two garbled characters in the setup wizard ("·" and "…"), caused by a PowerShell edit. Source files must be edited with UTF-8-safe tools only.
 
 ## Next step
-Phase 4 is done. Next candidates: Phase 16 (backup and recovery), Phase 6 (local hosting: run approved apps), Phase 11, Phase 13. Phase 7 still needs a real test with a second computer. Phases waiting: Phase 4 steps 4–5, Phase 16, Phase 11, Phase 13; Phase 2 when the internet connection is stable (`npm install -D --save-exact electron-builder@26.18.0` with the retry flags).
+Phase 16 step 2: project database backups. Other candidates: Phase 6 (local hosting: run approved apps), Phase 11, Phase 13. Phase 7 still needs a real test with a second computer. Phases waiting: Phase 11, Phase 13; Phase 2 when the internet connection is stable (`npm install -D --save-exact electron-builder@26.18.0` with the retry flags).
