@@ -1,5 +1,5 @@
 import { app, BrowserWindow, session, shell, type IpcMainInvokeEvent } from 'electron'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { handle, registerIpcRouter } from './core/ipc-router'
 import { ensureDataFolders } from './core/paths'
 import { getDbStatus, startDatabase, stopDatabase } from './database/postgres-manager'
@@ -36,6 +36,7 @@ import { applyFix, codeCheck, undoFix } from './projects/code-fixes'
 import { backupsView, pickBackupFolder, inspectBackup, restoreBackup, runBackupNow, saveSchedule, startBackupScheduler, stopBackupScheduler, runProjectBackup, runProjectFilesBackup, saveBackupSettings, verifyBackup } from './backup/ddcc-backup'
 import { resourcesView, startResourceMonitor, stopResourceMonitor } from './resources/monitor'
 import { saveResourceLimits } from './resources/resource-alerts'
+import { exportStorageReport, startStorageScan, storageState } from './resources/storage'
 import { appOutput, appStatus, installApp, installPlan, openApp, projectRunStatus, runningOverview, saveRunSettings, startApp, startProject, stopAllApps, stopApp, stopEverything, stopProject } from './runner/app-runner'
 import { detectRuntimes, getFixPlan, listInstallJobs, openDownloadPage, startInstall } from './system/runtimes'
 import { inspectDatabases } from './database/inspector'
@@ -4012,6 +4013,139 @@ async function smokeTestResourceAlerts(win: BrowserWindow): Promise<string[]> {
   return failures
 }
 
+/** Phase 11 step 3: project storage report – kinds, largest, duplicates, made-again items, export. */
+async function smokeTestStorage(win: BrowserWindow): Promise<string[]> {
+  const failures: string[] = []
+  const call = (channel: string, req?: unknown): Promise<any> =>
+    win.webContents.executeJavaScript(`window.ddcc.invoke(${JSON.stringify(channel)}, ${JSON.stringify(req ?? null)})`)
+  const expect = (cond: boolean, msg: string): void => {
+    if (!cond) failures.push(msg)
+  }
+  const fs = await import('node:fs')
+  const { randomBytes } = await import('node:crypto')
+  const { tmpdir } = await import('node:os')
+  const prisma = (await import('./database/client')).getPrisma()
+  const storage = await import('./resources/storage')
+  const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms))
+  const base = join(tmpdir(), `ddcc-storage-${process.pid}`)
+  fs.rmSync(base, { recursive: true, force: true })
+  const root = join(base, 'store-app')
+  const put = (rel: string, data: string | Buffer): void => {
+    fs.mkdirSync(dirname(join(root, rel)), { recursive: true })
+    fs.writeFileSync(join(root, rel), data)
+  }
+  const same = randomBytes(100 * 1024)
+  put('package.json', JSON.stringify({ name: 'store-app', version: '1.0.0', scripts: { build: 'echo build' } }))
+  put('.gitignore', 'node_modules\n/dist\ncoverage/\n# build is NOT ignored\n')
+  put('src/a.js', 'export const a = 1\n')
+  put('src/big.bin', randomBytes(6 * 1024 * 1024))
+  put('src/copy1.dat', same)
+  put('src/sub/copy2.dat', same)
+  put('src/notdup.dat', randomBytes(100 * 1024))
+  put('.env', same)
+  put('build/keep.js', 'real source in a folder called build\n')
+  put('node_modules/pkg/index.js', 'module.exports = 1\n')
+  put('node_modules/.cache/x', 'cache')
+  put('dist/bundle.js', 'bundle')
+  put('.next/cache/x', 'next cache')
+  put('coverage/lcov.info', 'coverage')
+  put('.git/HEAD', 'ref: refs/heads/main\n')
+  put('npm-debug.log', 'debug')
+  put('Thumbs.db', 'thumbs')
+  put('=cmd.tmp', 'formula-looking name')
+  fs.mkdirSync(join(base, 'outside'), { recursive: true })
+  fs.writeFileSync(join(base, 'outside', 'secret.txt'), 'outside the project')
+  fs.symlinkSync(join(base, 'outside'), join(root, 'link-out'), 'junction')
+  const listAll = (): string[] => {
+    const out: string[] = []
+    const walk = (d: string): void => {
+      for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+        const f = join(d, e.name)
+        if (e.isSymbolicLink()) out.push(`link:${f}`)
+        else if (e.isDirectory()) walk(f)
+        else out.push(`${f}:${fs.statSync(f).size}:${fs.statSync(f).mtimeMs}`)
+      }
+    }
+    walk(root)
+    return out.sort()
+  }
+  const before = listAll()
+
+  await call('auth:logout')
+  await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+  const added = (await call('projects:add', { path: root, name: 'Storage Test' })).data
+  const id = added?.id as string
+  await call('auth:logout')
+  await call('auth:login', { mode: 'user', login: 'expiring', password: 'Us3r-Passw0rd!' })
+  expect(!(await call('storage:scan', { projectId: id })).ok && !(await call('storage:state', { projectId: id })).ok, 'a user reached storage reports')
+  await call('auth:logout')
+  await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+
+  expect((await call('storage:export', { projectId: id, format: 'csv' })).data?.error === 'Scan the project first.', 'export before a scan')
+  expect((await call('storage:scan', { projectId: id })).data?.ok, 'scan did not start')
+  let st: any = null
+  for (let i = 0; i < 240 && st?.state !== 'done' && st?.state !== 'failed'; i++) {
+    await sleep(250)
+    st = (await call('storage:state', { projectId: id })).data
+  }
+  const r = st?.report
+  const k = r?.byKind ?? {}
+  expect(st?.state === 'done' && k.dependencies.files === 1 && k.build.files === 2 && k.cache.files === 2 && k.temp.files === 3 && k.git.files === 1 && k.source.files === 9,
+    `kinds wrong: ${JSON.stringify(k)} ${st?.error ?? ''}`)
+  expect(r?.largest[0]?.relative === join('src', 'big.bin') && r.largest.length === 1, `largest wrong: ${JSON.stringify(r?.largest)}`)
+  expect(r?.duplicates.length === 1 && r.duplicates[0].paths.slice().sort().join() === [join('src', 'copy1.dat'), join('src', 'sub', 'copy2.dat')].sort().join() && r.duplicateWaste === 100 * 1024, `duplicates wrong: ${JSON.stringify(r?.duplicates)}`)
+  const items = (r?.cleanup ?? []).map((c: any) => c.relative).sort()
+  const want = ['.next', '=cmd.tmp', 'Thumbs.db', 'coverage', 'dist', 'node_modules', join('node_modules', '.cache'), 'npm-debug.log'].sort()
+  expect(items.join('|') === want.join('|') && r.cleanup.find((c: any) => c.relative === 'node_modules')?.needsReinstall === true && !items.includes('build'), `cleanup list wrong: ${items.join('|')}`)
+  expect(r?.skippedLinks >= 1 && !JSON.stringify(r).includes('secret.txt'), 'the link outside the project was followed')
+  expect(JSON.stringify(listAll()) === JSON.stringify(before), 'the scan changed files')
+
+  // Export: CSV (formula-safe) and HTML; never into the project folder.
+  const out = join(base, 'reports')
+  fs.mkdirSync(out, { recursive: true })
+  storage.setStorageTestDir(root)
+  expect((await call('storage:export', { projectId: id, format: 'html' })).data?.error === 'Save the report outside the project folder.', 'report saved inside the project')
+  storage.setStorageTestDir(out)
+  const csv = (await call('storage:export', { projectId: id, format: 'csv' })).data
+  const html = (await call('storage:export', { projectId: id, format: 'html' })).data
+  const csvText = csv?.path ? fs.readFileSync(csv.path, 'utf8') : ''
+  const htmlText = html?.path ? fs.readFileSync(html.path, 'utf8') : ''
+  expect(csv?.ok && /can be made again/.test(csvText) && csvText.includes("'=cmd.tmp") && !/,=cmd/.test(csvText), `CSV wrong: ${csvText.slice(0, 300)}`)
+  expect(html?.ok && /Storage report: Storage Test/.test(htmlText) && /Nothing was removed/.test(htmlText), 'HTML wrong')
+  storage.setStorageTestDir(null)
+  const audits = await Promise.all(['storage.scanned', 'storage.exported'].map((action) => prisma.auditLog.count({ where: { action, targetId: id } })))
+  expect(audits.join() === '1,2', `storage audit wrong: ${audits.join()}`)
+
+  // UI: choose the project, Scan again, the report shows.
+  await win.webContents.reload()
+  let ui: any = null
+  for (let i = 0; i < 360 && !ui; i++) {
+    await sleep(250)
+    ui = await win.webContents.executeJavaScript(`(() => {
+      const tab = [...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'Resources');
+      if (tab && !document.querySelector('[data-testid=resources-panel]')) tab.click();
+      const sel = document.querySelector('[data-testid=storage-project]');
+      if (!sel || ![...sel.options].some(o => o.value === ${JSON.stringify(id)})) return null;
+      if (sel.value !== ${JSON.stringify(id)}) {
+        Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(sel, ${JSON.stringify(id)});
+        sel.dispatchEvent(new Event('change', { bubbles: true }));
+        return null;
+      }
+      const rep = document.querySelector('[data-testid=storage-report]');
+      if (!rep) return null;
+      return { total: document.querySelector('[data-testid=storage-total]').textContent, build: !!document.querySelector('[data-testid=storage-kind-build]'), cleanup: document.querySelectorAll('[data-testid=storage-cleanup] tr').length };
+    })()`)
+  }
+  expect(!!ui && /MB/.test(ui.total) && ui.build && ui.cleanup === 8, `storage UI wrong: ${JSON.stringify(ui)}`)
+  await win.webContents.executeJavaScript(`document.querySelector('[data-testid=storage-scan]')?.click()`)
+  await sleep(1500)
+  await screenshot(win, 'storage')
+  await call('auth:logout')
+  fs.rmSync(base, { recursive: true, force: true })
+  console.log(`SMOKE_STORAGE ${failures.length ? 'issues' : 'ok'}`)
+  return failures
+}
+
 /** Phase 4 step 4: loading project data (SQL files, Prisma migrations) with preview and approval. */
 async function smokeTestProjectData(win: BrowserWindow): Promise<string[]> {
   const failures: string[] = []
@@ -6203,6 +6337,7 @@ async function smokeTestDatabase(win: BrowserWindow): Promise<string[]> {
   if (restarted.state === 'running' && want('RunningApps')) failures.push(...(await smokeTestRunningApps(win)).map((f) => `running apps: ${f}`))
   if (restarted.state === 'running' && want('Resources')) failures.push(...(await smokeTestResources(win)).map((f) => `resources: ${f}`))
   if (restarted.state === 'running' && want('ResourceAlerts')) failures.push(...(await smokeTestResourceAlerts(win)).map((f) => `resource alerts: ${f}`))
+  if (restarted.state === 'running' && want('Storage')) failures.push(...(await smokeTestStorage(win)).map((f) => `storage: ${f}`))
 
   const stoppedAgain = await stopDatabase()
   if (stoppedAgain.state !== 'stopped') failures.push('database did not stop after restart')
@@ -6351,6 +6486,9 @@ function registerHandlers(): void {
   handle('runner:overview', (_req, { actor }) => runningOverview(actor!))
   handle('resources:view', (_req, { actor }) => resourcesView(actor!))
   handle('resources:saveLimits', (req, { actor }) => saveResourceLimits(actor!, req))
+  handle('storage:scan', (req, { actor }) => startStorageScan(actor!, req))
+  handle('storage:state', (req, { actor }) => storageState(actor!, req))
+  handle('storage:export', (req, { actor }) => exportStorageReport(actor!, req))
   handle('runner:stopAll', (_req, { actor }) => stopEverything(actor!))
   handle('security:report', (_req, { actor }) => securityReport(actor!))
   handle('security:audit', (req) => auditLog(req))

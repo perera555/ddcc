@@ -76,3 +76,58 @@ export interface ResourcesView {
   /** builds come with the build centre (Phase 10) */
   builds: { running: number; note: string }
 }
+
+// ---------------------------------------------------------------- Project storage (Phase 11 step 3)
+
+export type StorageKind = 'source' | 'dependencies' | 'build' | 'cache' | 'temp' | 'git'
+export const STORAGE_KIND_LABELS: Record<StorageKind, string> = {
+  source: 'Project files',
+  dependencies: 'Installed packages (node_modules)',
+  build: 'Build output',
+  cache: 'Caches',
+  temp: 'Temporary files',
+  git: 'Git history (.git)'
+}
+
+/** Something that can be made again (step 4 offers it for cleanup; nothing is removed in step 3). */
+export interface CleanupItem {
+  path: string
+  relative: string
+  kind: StorageKind
+  bytes: number
+  files: number
+  /** why it is safe to remove, and how it comes back */
+  reason: string
+  /** the app will not run until its packages are installed again */
+  needsReinstall: boolean
+}
+
+export interface StorageReport {
+  projectId: string
+  projectName: string
+  scannedAt: string
+  durationMs: number
+  roots: string[]
+  totalBytes: number
+  files: number
+  byKind: Record<StorageKind, { bytes: number; files: number }>
+  largest: Array<{ path: string; relative: string; bytes: number; kind: StorageKind }>
+  duplicates: Array<{ bytes: number; wasted: number; paths: string[] }>
+  duplicateWaste: number
+  /** duplicates are looked for among project files of 64 KB or more */
+  duplicatesNote: string
+  cleanup: CleanupItem[]
+  cleanupBytes: number
+  /** stopped early (very large project) */
+  truncated: boolean
+  unreadable: number
+  skippedLinks: number
+}
+
+export interface StorageScanState {
+  projectId: string
+  state: 'idle' | 'scanning' | 'done' | 'failed'
+  files: number
+  error: string | null
+  report: StorageReport | null
+}

@@ -14,7 +14,7 @@ _Last updated: 2026-12-20_
 | 7 – Sync between computers (up to 5) | ✅ All 5 steps done (2026-12-20), full smoke suite passed (stand-in computers on 127.0.0.1). Not yet tried between two real computers |
 | 16 – Backup and recovery | ✅ All steps done (2026-12-22). Not yet tried on the real installation (only in the automated tests) |
 | 6 – Local hosting | ✅ All 4 steps done (2026-12-22). Not yet tried with a real project |
-| 11 – Capacity and resource manager | 🔄 Steps 1–2 of 4 done (2026-12-22) |
+| 11 – Capacity and resource manager | 🔄 Steps 1–3 of 4 done (2026-12-22) |
 | 5, 9–10, 13–15, 17 | ⬜ Not started |
 | 18 – Digital Marketing & Promotion Centre (added by the user 2026-12-20; to be done after the security steps) | ⬜ Planned |
 
@@ -24,7 +24,7 @@ Read-only figures; never deletes user files automatically; deletion only after c
 |---|---|---|
 | 1 | Resources tab: CPU, memory, network (netstat -e) every 10 s with 30 min history charts; drives; database sizes with their project; busiest programs; DDCC's apps; builds noted for Phase 10 | ✅ Done – smoke test "RESOURCES" |
 | 2 | Resource alerts through the Alerts system (rules "CPU or memory high for a while", "Low disk space"): once per high period and once when back to normal; drives DDCC uses (data, projects, backups) checked every 10 min, once a day per drive; limits editable in Resources | ✅ Done – smoke test "RESALERTS" |
-| 3 | Storage report per project: size, large files, duplicate files, temporary/cache files, build output; CSV/HTML report | ⬜ |
+| 3 | Storage report per project (Resources tab): project files / packages / build output / caches / temporary files / Git history; 25 largest files; duplicates by full SHA-256 (64 KB+, .env never opened); items that can be made again (dist/build/out/coverage only when .gitignore lists them); links never followed; HTML / CSV (formula-safe) export | ✅ Done – smoke test "STORAGE" |
 | 4 | Safe cleanup: recommendations for re-creatable items only, chosen by the administrator, confirmation, moved to the Recycle Bin, audit log | ⬜ |
 
 ### Phase 6 steps (small pieces) – local hosting
@@ -276,4 +276,4 @@ Rules from the user's plan: official platform APIs only, following each platform
 - Fixed: two garbled characters in the setup wizard ("·" and "…"), caused by a PowerShell edit. Source files must be edited with UTF-8-safe tools only.
 
 ## Next step
-Phase 11 step 3: storage report per project. Then step 4 (safe cleanup). Still to try on the real installation: backup/restore, local hosting; Phase 7 with a second real computer. Later: Phases 5, 9, 10, 13–15, 17, 18.
+Phase 11 step 4: safe cleanup (Recycle Bin, confirmation). Then the full smoke suite for Phase 11 and push. Still to try on the real installation: backup/restore, local hosting; Phase 7 with a second real computer. Later: Phases 5, 9, 10, 13–15, 17, 18.

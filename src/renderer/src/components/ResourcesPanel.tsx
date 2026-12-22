@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { formatBytes } from '../../../shared/overview'
-import { RESOURCE_LIMIT_RANGES, type ResourceLimits, type ResourcePoint, type ResourcesView } from '../../../shared/resources'
+import { RESOURCE_LIMIT_RANGES, STORAGE_KIND_LABELS, type ResourceLimits, type ResourcePoint, type ResourcesView, type StorageKind, type StorageScanState } from '../../../shared/resources'
 import { callBackend } from '../lib/backend'
 
 /** Phase 11 step 1: CPU, memory, disks, network, databases and programs on this computer (read-only). */
@@ -96,9 +96,10 @@ function LineChart(props: { points: ResourcePoint[]; series: Series[]; max?: num
   )
 }
 
-function Meter(props: { used: number; total: number; warnAt?: number }) {
+/** A bar; neutral = a share (always blue), otherwise a fill level (amber from 75%, red from warnAt). */
+function Meter(props: { used: number; total: number; warnAt?: number; neutral?: boolean }) {
   const f = props.total ? props.used / props.total : 0
-  const cls = f >= (props.warnAt ?? 0.9) ? 'bg-red-500' : f >= 0.75 ? 'bg-amber-500' : 'bg-sky-500'
+  const cls = props.neutral ? 'bg-sky-500' : f >= (props.warnAt ?? 0.9) ? 'bg-red-500' : f >= 0.75 ? 'bg-amber-500' : 'bg-sky-500'
   return (
     <div className="h-2 w-full overflow-hidden rounded-full bg-slate-900 shadow-inner">
       <div className={`h-full rounded-full ${cls}`} style={{ width: `${Math.min(100, f * 100).toFixed(1)}%` }} />
@@ -240,6 +241,8 @@ export default function ResourcesPanel() {
 
       {v && <LimitsCard limits={v.limits} onSaved={load} />}
 
+      <StorageSection />
+
       <div className={card} data-testid="res-processes">
         <div className="mb-2 flex flex-wrap items-baseline gap-2">
           <h3 className="text-sm font-semibold">Busiest programs on this computer</h3>
@@ -322,6 +325,168 @@ function LimitsCard(props: { limits: ResourceLimits; onSaved: () => Promise<void
         </button>
         {msg && <span className={msg.error ? 'text-red-300' : 'text-emerald-300'}>{msg.text}</span>}
       </div>
+    </div>
+  )
+}
+
+/** Phase 11 step 3: what takes the space in a project (read-only). */
+function StorageSection() {
+  const [projects, setProjects] = useState<Array<{ id: string; name: string }>>([])
+  const [projectId, setProjectId] = useState('')
+  const [st, setSt] = useState<StorageScanState | null>(null)
+  const [msg, setMsg] = useState<{ text: string; error: boolean } | null>(null)
+  useEffect(() => {
+    void callBackend('projects:brief').then((r) => {
+      if (r.ok) {
+        setProjects(r.data)
+        if (r.data[0]) setProjectId((cur) => cur || r.data[0]!.id)
+      }
+    })
+  }, [])
+  const refresh = useCallback(async () => {
+    if (!projectId) return
+    const r = await callBackend('storage:state', { projectId })
+    if (r.ok) setSt(r.data)
+  }, [projectId])
+  const scanning = st?.state === 'scanning'
+  useEffect(() => {
+    void refresh()
+    if (!scanning) return
+    const t = setInterval(() => void refresh(), 700)
+    return () => clearInterval(t)
+  }, [refresh, scanning])
+
+  async function scan(): Promise<void> {
+    setMsg(null)
+    const r = await callBackend('storage:scan', { projectId })
+    if (!r.ok || !r.data.ok) setMsg({ text: r.ok ? (r.data as { error: string }).error : r.error, error: true })
+    await refresh()
+  }
+  async function exportAs(format: 'csv' | 'html'): Promise<void> {
+    const r = await callBackend('storage:export', { projectId, format })
+    if (r.ok && r.data.ok) setMsg({ text: `Saved: ${r.data.path}`, error: false })
+    else if (!(r.ok && r.data.cancelled)) setMsg({ text: r.ok ? (r.data as { error: string }).error : r.error, error: true })
+  }
+
+  const rep = st?.report ?? null
+  const kinds = rep ? (Object.keys(rep.byKind) as StorageKind[]).filter((k) => rep.byKind[k].files) : []
+  return (
+    <div className="rounded-lg border border-slate-700 bg-slate-800/60 p-4" data-testid="storage">
+      <div className="flex flex-wrap items-center gap-2">
+        <h3 className="text-sm font-semibold">Project storage</h3>
+        <span className="text-xs text-slate-400">What takes the space, the largest and duplicate files, and what could be made again. Reading only – nothing is removed here.</span>
+        <span className="ml-auto flex items-center gap-2">
+          <select className="rounded border border-slate-600 bg-slate-900 px-2 py-1 text-xs" value={projectId} onChange={(e) => setProjectId(e.target.value)} data-testid="storage-project">
+            {projects.length === 0 && <option value="">No projects yet</option>}
+            {projects.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.name}
+              </option>
+            ))}
+          </select>
+          <button className="btn-primary text-xs" onClick={() => void scan()} disabled={!projectId || scanning} data-testid="storage-scan">
+            {scanning ? `Reading… ${st?.files.toLocaleString() ?? 0} files` : rep ? 'Scan again' : 'Scan'}
+          </button>
+        </span>
+      </div>
+      {msg && <p className={`mt-2 text-xs break-all ${msg.error ? 'text-red-300' : 'text-emerald-300'}`}>{msg.text}</p>}
+      {st?.state === 'failed' && <p className="mt-2 text-xs text-red-300">The scan failed: {st.error}</p>}
+      {rep && (
+        <div className="mt-3 space-y-4 text-xs" data-testid="storage-report">
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-slate-300">
+            <span>
+              <span className="text-lg font-semibold text-slate-100" data-testid="storage-total">
+                {formatBytes(rep.totalBytes)}
+              </span>{' '}
+              in {rep.files.toLocaleString()} files
+            </span>
+            <span className="text-slate-400">scanned {new Date(rep.scannedAt).toLocaleString()} in {(rep.durationMs / 1000).toFixed(1)} s</span>
+            {rep.truncated && <span className="text-amber-300">stopped early (very large project): figures are partial</span>}
+            {rep.unreadable > 0 && <span className="text-amber-300">{rep.unreadable} folder(s) could not be read</span>}
+            <span className="ml-auto flex gap-2">
+              <button className="btn-secondary text-xs" onClick={() => void exportAs('html')} data-testid="storage-export-html">
+                Save report (HTML)
+              </button>
+              <button className="btn-secondary text-xs" onClick={() => void exportAs('csv')} data-testid="storage-export-csv">
+                CSV
+              </button>
+            </span>
+          </div>
+
+          <table className="w-full">
+            <tbody>
+              {kinds.map((k) => (
+                <tr key={k} className="border-t border-slate-700/60" data-testid={`storage-kind-${k}`}>
+                  <td className="w-56 py-1.5 text-slate-200">{STORAGE_KIND_LABELS[k]}</td>
+                  <td className="py-1.5">
+                    <Meter used={rep.byKind[k].bytes} total={rep.totalBytes} neutral />
+                  </td>
+                  <td className="w-24 py-1.5 text-right font-mono">{formatBytes(rep.byKind[k].bytes)}</td>
+                  <td className="w-24 py-1.5 text-right text-slate-400">{rep.byKind[k].files.toLocaleString()} files</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+
+          <div className="grid gap-4 lg:grid-cols-2">
+            <div>
+              <h4 className="mb-1 font-semibold text-slate-200">Largest files</h4>
+              {rep.largest.length === 0 ? (
+                <p className="text-slate-500">No file of 5 MB or more.</p>
+              ) : (
+                <ul className="space-y-0.5" data-testid="storage-largest">
+                  {rep.largest.slice(0, 10).map((f) => (
+                    <li key={f.path} className="flex gap-2">
+                      <span className="truncate font-mono text-slate-300" title={f.path}>
+                        {f.relative}
+                      </span>
+                      <span className="ml-auto shrink-0 font-mono">{formatBytes(f.bytes)}</span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+            <div>
+              <h4 className="mb-1 font-semibold text-slate-200">
+                Duplicate files {rep.duplicateWaste > 0 && <span className="font-normal text-amber-300">({formatBytes(rep.duplicateWaste)} in extra copies)</span>}
+              </h4>
+              <p className="mb-1 text-[11px] text-slate-500">{rep.duplicatesNote}</p>
+              {rep.duplicates.length === 0 ? (
+                <p className="text-slate-500">None found.</p>
+              ) : (
+                <ul className="space-y-1" data-testid="storage-duplicates">
+                  {rep.duplicates.slice(0, 8).map((d) => (
+                    <li key={d.paths.join('|')}>
+                      <span className="font-mono text-slate-300">{d.paths.join('  =  ')}</span> <span className="text-slate-400">({formatBytes(d.bytes)} each)</span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          </div>
+
+          <div>
+            <h4 className="mb-1 font-semibold text-slate-200">
+              Can be made again <span className="font-normal text-slate-400">({formatBytes(rep.cleanupBytes)})</span>
+            </h4>
+            {rep.cleanup.length === 0 ? (
+              <p className="text-slate-500">Nothing found.</p>
+            ) : (
+              <table className="w-full" data-testid="storage-cleanup">
+                <tbody>
+                  {rep.cleanup.slice(0, 30).map((c) => (
+                    <tr key={c.path} className="border-t border-slate-700/60">
+                      <td className="py-1 font-mono text-slate-300">{c.relative}</td>
+                      <td className="py-1 text-slate-400">{c.reason}</td>
+                      <td className="py-1 text-right font-mono">{formatBytes(c.bytes)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+          </div>
+        </div>
+      )}
     </div>
   )
 }
