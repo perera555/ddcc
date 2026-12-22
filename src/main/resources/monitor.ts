@@ -10,6 +10,7 @@ import { getPrisma } from '../database/client'
 import { APP_DATABASE, getDbStatus } from '../database/postgres-manager'
 import { runningOverview } from '../runner/app-runner'
 import { sampleProcesses, type Sample } from '../runner/resources'
+import { afterReading, getResourceLimits, watchedDrives } from './resource-alerts'
 
 /**
  * Capacity and resource manager, step 1 (Phase 11): read-only figures about this computer.
@@ -89,6 +90,8 @@ export function onReading(l: Listener): void {
 
 export function startResourceMonitor(): void {
   if (timer || process.env['DDCC_SMOKE_TEST'] === '1') return
+  // Alerts (step 2) look at every reading.
+  onReading(() => void afterReading([...history]).catch(() => undefined))
   void sampleSystem().catch(() => undefined)
   timer = setInterval(() => void sampleSystem().catch(() => undefined), EVERY_MS)
   timer.unref()
@@ -135,7 +138,10 @@ async function databases(): Promise<{ list: DatabaseUse[]; error: string | null 
 }
 
 const lastProc = new Map<number, { at: number; cpuTime: number }>()
+let lastGroups: { at: number; groups: ProcessGroup[] } | null = null
+/** Programs grouped by name; the same reading again gives the same answer (CPU needs two different readings). */
 function processGroups(sample: Sample): ProcessGroup[] {
+  if (lastGroups && lastGroups.at === sample.at) return lastGroups.groups
   const groups = new Map<string, ProcessGroup>()
   const n = Math.max(1, cpus().length)
   for (const p of sample.procs.values()) {
@@ -154,10 +160,12 @@ function processGroups(sample: Sample): ProcessGroup[] {
     lastProc.clear()
     for (const p of sample.procs.values()) lastProc.set(p.pid, { at: sample.at, cpuTime: p.cpuTime })
   }
-  return [...groups.values()]
+  const list = [...groups.values()]
     .map((g) => ({ ...g, cpu: g.cpu === null ? null : Math.round(Math.min(100, g.cpu) * 10) / 10 }))
     .sort((a, b) => (b.cpu ?? 0) - (a.cpu ?? 0) || b.memory - a.memory)
     .slice(0, 12)
+  lastGroups = { at: sample.at, groups: list }
+  return list
 }
 
 export async function resourcesView(actor: Actor): Promise<ResourcesView | null> {
@@ -165,8 +173,10 @@ export async function resourcesView(actor: Actor): Promise<ResourcesView | null>
   // A fresh reading when the last one is older than 3 seconds (the first view after start-up has no CPU yet).
   const last = history.at(-1)
   const now = last && Date.now() - Date.parse(last.at) < 3000 ? last : await sampleSystem()
-  const [driveList, dbs, sample, apps] = await Promise.all([drives(), databases(), sampleProcesses(), runningOverview(actor)])
+  const [driveList, dbs, sample, apps, limits, watched] = await Promise.all([drives(), databases(), sampleProcesses(), runningOverview(actor), getResourceLimits(), watchedDrives()])
   return {
+    limits,
+    watchedDrives: watched,
     now,
     history: [...history],
     memoryTotal: totalmem(),

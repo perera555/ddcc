@@ -72,6 +72,7 @@ export const ACTION_LABELS: Record<string, string> = {
   'project.startFailed': 'Some apps of a project did not start',
   'project.stopped': 'Stopped a whole project',
   'app.stoppedAll': 'Stopped all running apps',
+  'resources.limits': 'Changed resource alert limits',
   'backup.restoreFailed': 'A restore failed (nothing was changed)',
   'backup.failed': 'A backup failed',
   'backup.verified': 'Checked a backup file',

@@ -114,7 +114,7 @@ export default function App() {
                     if (t === 'users') setUsersView((v) => ({ n: v.n + 1 }))
                     setTab(t)
                   }}
-                  className={`-mb-px border-b-2 px-4 py-2 text-sm ${tab === t ? 'border-sky-500 text-white' : 'border-transparent text-slate-400 hover:text-slate-200'}`}
+                  className={`-mb-px border-b-2 px-3 py-2 text-sm ${tab === t ? 'border-sky-500 text-white' : 'border-transparent text-slate-400 hover:text-slate-200'}`}
                 >
                   {{ overview: 'Overview', projects: 'Projects', users: 'Users', plans: 'Plans', payments: 'Payments', system: 'System', databases: 'Databases', websites: 'Websites', security: 'Security', computers: 'Computers', backups: 'Backups', running: 'Running apps', resources: 'Resources' }[t]}
                 </button>

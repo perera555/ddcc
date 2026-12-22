@@ -35,7 +35,32 @@ export interface ProcessGroup {
   cpu: number | null
 }
 
+/** Limits for resource alerts (Phase 11 step 2). */
+export interface ResourceLimits {
+  /** alert when CPU stays above this % … */
+  cpuPercent: number
+  /** … or memory stays above this % … */
+  memoryPercent: number
+  /** … for this many minutes in a row */
+  minutes: number
+  /** alert when a drive DDCC uses has less free space than this % … */
+  diskFreePercent: number
+  /** … or less than this many GB */
+  diskFreeGB: number
+}
+export const DEFAULT_RESOURCE_LIMITS: ResourceLimits = { cpuPercent: 90, memoryPercent: 90, minutes: 5, diskFreePercent: 10, diskFreeGB: 5 }
+export const RESOURCE_LIMIT_RANGES: Record<keyof ResourceLimits, [number, number]> = {
+  cpuPercent: [50, 100],
+  memoryPercent: [50, 100],
+  minutes: [1, 60],
+  diskFreePercent: [1, 50],
+  diskFreeGB: [1, 1000]
+}
+
 export interface ResourcesView {
+  limits: ResourceLimits
+  /** drives DDCC uses (its data, projects, backups): watched for low space */
+  watchedDrives: string[]
   now: ResourcePoint
   history: ResourcePoint[]
   memoryTotal: number

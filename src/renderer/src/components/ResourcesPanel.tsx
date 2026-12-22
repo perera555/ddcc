@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { formatBytes } from '../../../shared/overview'
-import type { ResourcePoint, ResourcesView } from '../../../shared/resources'
+import { RESOURCE_LIMIT_RANGES, type ResourceLimits, type ResourcePoint, type ResourcesView } from '../../../shared/resources'
 import { callBackend } from '../lib/backend'
 
 /** Phase 11 step 1: CPU, memory, disks, network, databases and programs on this computer (read-only). */
@@ -208,6 +208,7 @@ export default function ResourcesPanel() {
                   <span>
                     <span className="font-medium text-slate-200">{d.drive}</span>
                     {d.ddccData && <span className="ml-2 text-slate-400">DDCC data</span>}
+                    {v.watchedDrives.includes(d.drive) && <span className="ml-2 text-sky-300" title="Low-space alerts are on for this drive">· watched</span>}
                   </span>
                   <span className="text-slate-400">
                     {formatBytes(d.free)} free of {formatBytes(d.total)}
@@ -226,7 +227,9 @@ export default function ResourcesPanel() {
               {v?.databases.map((d) => (
                 <tr key={d.name} className="border-t border-slate-700/60">
                   <td className="py-1 font-mono">{d.name}</td>
-                  <td className="py-1 text-slate-400">{d.system ? (d.name === 'postgres' ? 'PostgreSQL' : 'DDCC itself') : (d.project ?? 'not linked to a project')}</td>
+                  <td className="py-1 text-slate-400">
+                    {d.system ? (d.name === 'postgres' ? 'PostgreSQL' : 'DDCC itself') : (d.project ?? (/_before_\d{14}$/.test(d.name) ? 'earlier copy kept by a restore' : 'not linked to a project'))}
+                  </td>
                   <td className="py-1 text-right font-mono">{formatBytes(d.sizeBytes)}</td>
                 </tr>
               ))}
@@ -234,6 +237,8 @@ export default function ResourcesPanel() {
           </table>
         </div>
       </div>
+
+      {v && <LimitsCard limits={v.limits} onSaved={load} />}
 
       <div className={card} data-testid="res-processes">
         <div className="mb-2 flex flex-wrap items-baseline gap-2">
@@ -266,5 +271,57 @@ export default function ResourcesPanel() {
         <p className="mt-1 text-[11px] text-slate-500">Read-only. DDCC does not stop programs it did not start.</p>
       </div>
     </section>
+  )
+}
+
+const LIMIT_FIELDS: Array<{ key: keyof ResourceLimits; label: string; unit: string }> = [
+  { key: 'cpuPercent', label: 'CPU above', unit: '%' },
+  { key: 'memoryPercent', label: 'Memory above', unit: '%' },
+  { key: 'minutes', label: 'for', unit: 'minutes in a row' },
+  { key: 'diskFreePercent', label: 'Disk free below', unit: '%' },
+  { key: 'diskFreeGB', label: 'or below', unit: 'GB' }
+]
+
+/** Limits for resource alerts (Phase 11 step 2); the alerts themselves are switched on/off in Security → Alerts. */
+function LimitsCard(props: { limits: ResourceLimits; onSaved: () => Promise<void> }) {
+  const [form, setForm] = useState<Record<keyof ResourceLimits, string>>(() => Object.fromEntries(LIMIT_FIELDS.map((f) => [f.key, String(props.limits[f.key])])) as Record<keyof ResourceLimits, string>)
+  const [msg, setMsg] = useState<{ text: string; error: boolean } | null>(null)
+  const [busy, setBusy] = useState(false)
+  const dirty = LIMIT_FIELDS.some((f) => form[f.key] !== String(props.limits[f.key]))
+  async function save(): Promise<void> {
+    setBusy(true)
+    const r = await callBackend('resources:saveLimits', Object.fromEntries(LIMIT_FIELDS.map((f) => [f.key, Number(form[f.key])])) as unknown as ResourceLimits)
+    setBusy(false)
+    const ok = r.ok && r.data.ok
+    setMsg({ text: ok ? 'Limits saved.' : r.ok ? (r.data as { error: string }).error : r.error, error: !ok })
+    if (ok) await props.onSaved()
+  }
+  return (
+    <div className="rounded-lg border border-slate-700 bg-slate-800/60 p-4" data-testid="res-limits">
+      <h3 className="text-sm font-semibold">Resource alerts</h3>
+      <p className="mb-2 text-xs text-slate-400">
+        An alert is raised once when CPU or memory stays above its limit for the whole time, and once when it is back to normal; drives marked "watched" are checked every 10 minutes (one alert per drive per day). Switch these alerts on or off in Security → Alerts.
+      </p>
+      <div className="flex flex-wrap items-end gap-3 text-xs text-slate-300">
+        {LIMIT_FIELDS.map((f) => (
+          <label key={f.key} className="flex items-center gap-1">
+            {f.label}
+            <input
+              className="w-16 rounded border border-slate-600 bg-slate-900 px-2 py-1 text-right font-mono text-slate-100"
+              inputMode="numeric"
+              value={form[f.key]}
+              title={`${RESOURCE_LIMIT_RANGES[f.key][0]}–${RESOURCE_LIMIT_RANGES[f.key][1]}`}
+              onChange={(e) => setForm({ ...form, [f.key]: e.target.value.replace(/\D/g, '').slice(0, 4) })}
+              data-testid={`limit-${f.key}`}
+            />
+            {f.unit}
+          </label>
+        ))}
+        <button className="btn-secondary text-xs" onClick={() => void save()} disabled={!dirty || busy} data-testid="limits-save">
+          Save limits
+        </button>
+        {msg && <span className={msg.error ? 'text-red-300' : 'text-emerald-300'}>{msg.text}</span>}
+      </div>
+    </div>
   )
 }

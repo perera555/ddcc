@@ -35,6 +35,7 @@ import { dataLoad, dataPreview, dataSources } from './projects/project-data'
 import { applyFix, codeCheck, undoFix } from './projects/code-fixes'
 import { backupsView, pickBackupFolder, inspectBackup, restoreBackup, runBackupNow, saveSchedule, startBackupScheduler, stopBackupScheduler, runProjectBackup, runProjectFilesBackup, saveBackupSettings, verifyBackup } from './backup/ddcc-backup'
 import { resourcesView, startResourceMonitor, stopResourceMonitor } from './resources/monitor'
+import { saveResourceLimits } from './resources/resource-alerts'
 import { appOutput, appStatus, installApp, installPlan, openApp, projectRunStatus, runningOverview, saveRunSettings, startApp, startProject, stopAllApps, stopApp, stopEverything, stopProject } from './runner/app-runner'
 import { detectRuntimes, getFixPlan, listInstallJobs, openDownloadPage, startInstall } from './system/runtimes'
 import { inspectDatabases } from './database/inspector'
@@ -3907,6 +3908,9 @@ async function smokeTestResources(win: BrowserWindow): Promise<string[]> {
   // Projects' own databases show their project.
   expect(v?.databases.some((d: any) => !d.system && d.project), `no database linked to a project: ${JSON.stringify(v?.databases)}`)
   expect(v?.processes.length > 0 && !v.processesError && v.processes.every((p: any) => p.count >= 1 && p.memory >= 0), `processes wrong: ${JSON.stringify(v?.processes?.slice(0, 3))} ${v?.processesError}`)
+  // CPU per program needs two different readings (one reading is reused for 4 s).
+  await sleep(4500)
+  await call('resources:view')
   const v2 = (await call('resources:view')).data
   expect(v2?.processes.some((p: any) => p.cpu !== null), 'process CPU never measured')
 
@@ -3927,6 +3931,84 @@ async function smokeTestResources(win: BrowserWindow): Promise<string[]> {
   await screenshot(win, 'resources')
   await call('auth:logout')
   console.log(`SMOKE_RESOURCES ${failures.length ? 'issues' : 'ok'}`)
+  return failures
+}
+
+/** Phase 11 step 2: resource alerts – CPU/memory high for a while, low disk space, limits. */
+async function smokeTestResourceAlerts(win: BrowserWindow): Promise<string[]> {
+  const failures: string[] = []
+  const call = (channel: string, req?: unknown): Promise<any> =>
+    win.webContents.executeJavaScript(`window.ddcc.invoke(${JSON.stringify(channel)}, ${JSON.stringify(req ?? null)})`)
+  const expect = (cond: boolean, msg: string): void => {
+    if (!cond) failures.push(msg)
+  }
+  const ra = await import('./resources/resource-alerts')
+  const { paths: dataPaths } = await import('./core/paths')
+  const prisma = (await import('./database/client')).getPrisma()
+  const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms))
+  const limits = { cpuPercent: 80, memoryPercent: 85, minutes: 2, diskFreePercent: 10, diskFreeGB: 5 }
+
+  await call('auth:logout')
+  await call('auth:login', { mode: 'user', login: 'expiring', password: 'Us3r-Passw0rd!' })
+  expect(!(await call('resources:saveLimits', limits)).ok, 'a user changed alert limits')
+  await call('auth:logout')
+  await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+  for (const bad of [{ cpuPercent: 101 }, { minutes: 0 }, { diskFreeGB: 1.5 }, { memoryPercent: 'x' }]) expect((await call('resources:saveLimits', { ...limits, ...bad })).data?.ok === false, `bad limits accepted: ${JSON.stringify(bad)}`)
+  expect((await call('resources:saveLimits', limits)).data?.ok, 'limits not saved')
+  expect(JSON.stringify((await call('resources:view')).data?.limits) === JSON.stringify(limits), 'limits not shown')
+
+  // CPU/memory: readings every 10 s (memory total 1000 bytes in these made-up readings).
+  const t0 = Date.parse('2026-12-20T10:00:00Z')
+  const pts = (n: number, cpu: (i: number) => number, mem: (i: number) => number, start = 0): any[] =>
+    Array.from({ length: n }, (_, i) => ({ at: new Date(t0 + (start + i) * 10000).toISOString(), cpu: cpu(i), memoryUsed: mem(i), netIn: 0, netOut: 0 }))
+  ra.resetResourceAlertState()
+  expect((await ra.evaluateResources(pts(5, () => 95, () => 500), limits, 1000)).length === 0, 'alert before the whole time was covered')
+  const peak = pts(13, (i) => (i === 6 ? 40 : 95), () => 500)
+  expect((await ra.evaluateResources(peak, limits, 1000)).length === 0, 'a dip inside the window still alerted')
+  const high = pts(13, () => 95, () => 900)
+  const r1 = await ra.evaluateResources(high, limits, 1000)
+  expect(r1.join() === 'cpu-high,memory-high', `sustained high not alerted: ${r1.join()}`)
+  expect((await ra.evaluateResources([...high, ...pts(1, () => 96, () => 900, 13)], limits, 1000)).length === 0, 'alerted twice for one period')
+  const r2 = await ra.evaluateResources([...high, ...pts(1, () => 70, () => 820, 13)], limits, 1000)
+  expect(r2.join() === 'cpu-normal', `back to normal wrong: ${r2.join()}`)
+  const cpuAlerts = await prisma.notification.findMany({ where: { source: 'resources:cpu' }, orderBy: { createdAt: 'asc' } })
+  expect(cpuAlerts.length === 2 && cpuAlerts[0]!.level === 'WARNING' && /CPU above 80% for 2 minutes/.test(cpuAlerts[0]!.title) && cpuAlerts[1]!.level === 'INFO', `cpu alerts wrong: ${JSON.stringify(cpuAlerts.map((a) => [a.level, a.title]))}`)
+  // Switched off in Security → Alerts: nothing.
+  await call('alerts:saveSettings', { rules: { resourceHigh: false } })
+  ra.resetResourceAlertState()
+  expect((await ra.evaluateResources(pts(13, () => 99, () => 100, 100), limits, 1000)).length === 0, 'alert raised while switched off')
+  await call('alerts:saveSettings', { rules: { resourceHigh: true } })
+
+  // Disk: the drive of DDCC's data is watched; with a limit above its free space: one alert a day.
+  const drives = await ra.watchedDrives()
+  const dataDrive = dataPaths.root.slice(0, 2).toUpperCase()
+  expect(drives.includes(dataDrive), `data drive not watched: ${drives.join()}`)
+  const d1 = await ra.checkDiskSpace({ ...limits, diskFreeGB: 1000, diskFreePercent: 50 }, '2026-12-20')
+  const d2 = await ra.checkDiskSpace({ ...limits, diskFreeGB: 1000, diskFreePercent: 50 }, '2026-12-20')
+  const d3 = await ra.checkDiskSpace({ ...limits, diskFreeGB: 1, diskFreePercent: 1 }, '2026-12-21')
+  const diskAlert = await prisma.notification.findFirst({ where: { source: `resources:disk:${dataDrive}` } })
+  expect(d1.includes(dataDrive) && d2.length === 0 && !d3.includes(dataDrive) && /Low disk space on/.test(diskAlert?.title ?? '') && /its own data/.test(diskAlert?.message ?? ''), `disk alerts wrong: ${JSON.stringify([d1, d2, d3, diskAlert?.title])}`)
+
+  // UI: limits card and watched drives.
+  await win.webContents.reload()
+  let ui: any = null
+  for (let i = 0; i < 360 && !ui; i++) {
+    await sleep(250)
+    ui = await win.webContents.executeJavaScript(`(() => {
+      const tab = [...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'Resources');
+      if (tab && !document.querySelector('[data-testid=resources-panel]')) tab.click();
+      const c = document.querySelector('[data-testid=res-limits]');
+      const d = document.querySelector('[data-testid=res-drive-${dataDrive[0]}]');
+      if (!c || !d) return null;
+      return { cpu: c.querySelector('[data-testid=limit-cpuPercent]').value, minutes: c.querySelector('[data-testid=limit-minutes]').value, drive: d.textContent };
+    })()`)
+  }
+  expect(ui?.cpu === '80' && ui.minutes === '2' && /watched/.test(ui.drive), `limits UI wrong: ${JSON.stringify(ui)}`)
+  await screenshot(win, 'resource-alerts')
+  expect((await call('resources:saveLimits', { cpuPercent: 90, memoryPercent: 90, minutes: 5, diskFreePercent: 10, diskFreeGB: 5 })).data?.ok, 'limits not reset')
+  ra.resetResourceAlertState()
+  await call('auth:logout')
+  console.log(`SMOKE_RESALERTS ${failures.length ? 'issues' : 'ok'}`)
   return failures
 }
 
@@ -6074,6 +6156,9 @@ async function smokeTestDatabase(win: BrowserWindow): Promise<string[]> {
     const users = await getPrisma().user.count()
     console.log(`SMOKE_PRISMA marker ok, users=${users}, schema=${restarted.schemaVersion}`)
   }
+  // DDCC_SMOKE_ONLY=ResourceAlerts,Storage runs only those groups (plus the set-up groups that create the test users).
+  const only = (process.env['DDCC_SMOKE_ONLY'] ?? '').split(',').map((x) => x.trim()).filter(Boolean)
+  const want = (name: string): boolean => !only.length || only.includes(name)
   if (restarted.state === 'running') failures.push(...(await smokeTestSetup(win)))
   if (restarted.state === 'running') failures.push(...(await smokeTestAuth(win)))
   if (restarted.state === 'running') failures.push(...(await smokeTestUsers(win)))
@@ -6081,42 +6166,43 @@ async function smokeTestDatabase(win: BrowserWindow): Promise<string[]> {
   if (restarted.state === 'running') failures.push(...(await smokeTestPlans(win)))
   if (restarted.state === 'running') failures.push(...(await smokeTestPayments(win)))
   if (restarted.state === 'running') failures.push(...(await smokeTestAccess(win)))
-  if (restarted.state === 'running') failures.push(...(await smokeTestUserDetail(win)))
-  if (restarted.state === 'running') failures.push(...(await smokeTestOverview(win)))
-  if (restarted.state === 'running') failures.push(...(await smokeTestRuntimes(win)))
-  if (restarted.state === 'running') failures.push(...(await smokeTestDatabaseCentre(win)))
-  if (restarted.state === 'running') failures.push(...(await smokeTestProjectDatabases(win)))
-  if (restarted.state === 'running') failures.push(...(await smokeTestProjects(win)))
-  if (restarted.state === 'running') failures.push(...(await smokeTestSecurity(win)))
-  if (restarted.state === 'running') failures.push(...(await smokeTestSecretScan(win)))
-  if (restarted.state === 'running') failures.push(...(await smokeTestPackageScan(win)).map((f) => `packages: ${f}`))
-  if (restarted.state === 'running') failures.push(...(await smokeTestWebsites(win)).map((f) => `websites: ${f}`))
-  if (restarted.state === 'running') failures.push(...(await smokeTestSiteChecks(win)).map((f) => `site checks: ${f}`))
-  if (restarted.state === 'running') failures.push(...(await smokeTestSslDns(win)).map((f) => `ssl/dns: ${f}`))
-  if (restarted.state === 'running') failures.push(...(await smokeTestAlerts(win)).map((f) => `alerts: ${f}`))
-  if (restarted.state === 'running') failures.push(...(await smokeTestReports(win)).map((f) => `reports: ${f}`))
-  if (restarted.state === 'running') failures.push(...(await smokeTestModes(win)).map((f) => `modes: ${f}`))
-  if (restarted.state === 'running') failures.push(...(await smokeTestTools(win)).map((f) => `tools: ${f}`))
-  if (restarted.state === 'running') failures.push(...(await smokeTestHosting(win)).map((f) => `hosting: ${f}`))
-  if (restarted.state === 'running') failures.push(...(await smokeTestIntegrity(win)).map((f) => `integrity: ${f}`))
-  if (restarted.state === 'running') failures.push(...(await smokeTestComputers(win)).map((f) => `computers: ${f}`))
-  if (restarted.state === 'running') failures.push(...(await smokeTestPairing(win)).map((f) => `pairing: ${f}`))
-  if (restarted.state === 'running') failures.push(...(await smokeTestParts(win)).map((f) => `parts: ${f}`))
-  if (restarted.state === 'running') failures.push(...(await smokeTestSync(win)).map((f) => `sync: ${f}`))
-  if (restarted.state === 'running') failures.push(...(await smokeTestProjectDetails(win)).map((f) => `details: ${f}`))
-  if (restarted.state === 'running') failures.push(...(await smokeTestProjectData(win)).map((f) => `data: ${f}`))
-  if (restarted.state === 'running') failures.push(...(await smokeTestCodeFixes(win)).map((f) => `code: ${f}`))
-  if (restarted.state === 'running') failures.push(...(await smokeTestBackup(win)).map((f) => `backup: ${f}`))
-  if (restarted.state === 'running') failures.push(...(await smokeTestProjectBackup(win)).map((f) => `backup db: ${f}`))
-  if (restarted.state === 'running') failures.push(...(await smokeTestFileBackup(win)).map((f) => `backup files: ${f}`))
-  if (restarted.state === 'running') failures.push(...(await smokeTestRestore(win)).map((f) => `restore: ${f}`))
-  if (restarted.state === 'running') failures.push(...(await smokeTestRestoreDdcc(win)).map((f) => `restore ddcc: ${f}`))
-  if (restarted.state === 'running') failures.push(...(await smokeTestBackupSchedule(win)).map((f) => `schedule: ${f}`))
-  if (restarted.state === 'running') failures.push(...(await smokeTestRunApp(win)).map((f) => `run app: ${f}`))
-  if (restarted.state === 'running') failures.push(...(await smokeTestInstall(win)).map((f) => `install: ${f}`))
-  if (restarted.state === 'running') failures.push(...(await smokeTestProjectRun(win)).map((f) => `project run: ${f}`))
-  if (restarted.state === 'running') failures.push(...(await smokeTestRunningApps(win)).map((f) => `running apps: ${f}`))
-  if (restarted.state === 'running') failures.push(...(await smokeTestResources(win)).map((f) => `resources: ${f}`))
+  if (restarted.state === 'running' && want('UserDetail')) failures.push(...(await smokeTestUserDetail(win)))
+  if (restarted.state === 'running' && want('Overview')) failures.push(...(await smokeTestOverview(win)))
+  if (restarted.state === 'running' && want('Runtimes')) failures.push(...(await smokeTestRuntimes(win)))
+  if (restarted.state === 'running' && want('DatabaseCentre')) failures.push(...(await smokeTestDatabaseCentre(win)))
+  if (restarted.state === 'running' && want('ProjectDatabases')) failures.push(...(await smokeTestProjectDatabases(win)))
+  if (restarted.state === 'running' && want('Projects')) failures.push(...(await smokeTestProjects(win)))
+  if (restarted.state === 'running' && want('Security')) failures.push(...(await smokeTestSecurity(win)))
+  if (restarted.state === 'running' && want('SecretScan')) failures.push(...(await smokeTestSecretScan(win)))
+  if (restarted.state === 'running' && want('PackageScan')) failures.push(...(await smokeTestPackageScan(win)).map((f) => `packages: ${f}`))
+  if (restarted.state === 'running' && want('Websites')) failures.push(...(await smokeTestWebsites(win)).map((f) => `websites: ${f}`))
+  if (restarted.state === 'running' && want('SiteChecks')) failures.push(...(await smokeTestSiteChecks(win)).map((f) => `site checks: ${f}`))
+  if (restarted.state === 'running' && want('SslDns')) failures.push(...(await smokeTestSslDns(win)).map((f) => `ssl/dns: ${f}`))
+  if (restarted.state === 'running' && want('Alerts')) failures.push(...(await smokeTestAlerts(win)).map((f) => `alerts: ${f}`))
+  if (restarted.state === 'running' && want('Reports')) failures.push(...(await smokeTestReports(win)).map((f) => `reports: ${f}`))
+  if (restarted.state === 'running' && want('Modes')) failures.push(...(await smokeTestModes(win)).map((f) => `modes: ${f}`))
+  if (restarted.state === 'running' && want('Tools')) failures.push(...(await smokeTestTools(win)).map((f) => `tools: ${f}`))
+  if (restarted.state === 'running' && want('Hosting')) failures.push(...(await smokeTestHosting(win)).map((f) => `hosting: ${f}`))
+  if (restarted.state === 'running' && want('Integrity')) failures.push(...(await smokeTestIntegrity(win)).map((f) => `integrity: ${f}`))
+  if (restarted.state === 'running' && want('Computers')) failures.push(...(await smokeTestComputers(win)).map((f) => `computers: ${f}`))
+  if (restarted.state === 'running' && want('Pairing')) failures.push(...(await smokeTestPairing(win)).map((f) => `pairing: ${f}`))
+  if (restarted.state === 'running' && want('Parts')) failures.push(...(await smokeTestParts(win)).map((f) => `parts: ${f}`))
+  if (restarted.state === 'running' && want('Sync')) failures.push(...(await smokeTestSync(win)).map((f) => `sync: ${f}`))
+  if (restarted.state === 'running' && want('ProjectDetails')) failures.push(...(await smokeTestProjectDetails(win)).map((f) => `details: ${f}`))
+  if (restarted.state === 'running' && want('ProjectData')) failures.push(...(await smokeTestProjectData(win)).map((f) => `data: ${f}`))
+  if (restarted.state === 'running' && want('CodeFixes')) failures.push(...(await smokeTestCodeFixes(win)).map((f) => `code: ${f}`))
+  if (restarted.state === 'running' && want('Backup')) failures.push(...(await smokeTestBackup(win)).map((f) => `backup: ${f}`))
+  if (restarted.state === 'running' && want('ProjectBackup')) failures.push(...(await smokeTestProjectBackup(win)).map((f) => `backup db: ${f}`))
+  if (restarted.state === 'running' && want('FileBackup')) failures.push(...(await smokeTestFileBackup(win)).map((f) => `backup files: ${f}`))
+  if (restarted.state === 'running' && want('Restore')) failures.push(...(await smokeTestRestore(win)).map((f) => `restore: ${f}`))
+  if (restarted.state === 'running' && want('RestoreDdcc')) failures.push(...(await smokeTestRestoreDdcc(win)).map((f) => `restore ddcc: ${f}`))
+  if (restarted.state === 'running' && want('BackupSchedule')) failures.push(...(await smokeTestBackupSchedule(win)).map((f) => `schedule: ${f}`))
+  if (restarted.state === 'running' && want('RunApp')) failures.push(...(await smokeTestRunApp(win)).map((f) => `run app: ${f}`))
+  if (restarted.state === 'running' && want('Install')) failures.push(...(await smokeTestInstall(win)).map((f) => `install: ${f}`))
+  if (restarted.state === 'running' && want('ProjectRun')) failures.push(...(await smokeTestProjectRun(win)).map((f) => `project run: ${f}`))
+  if (restarted.state === 'running' && want('RunningApps')) failures.push(...(await smokeTestRunningApps(win)).map((f) => `running apps: ${f}`))
+  if (restarted.state === 'running' && want('Resources')) failures.push(...(await smokeTestResources(win)).map((f) => `resources: ${f}`))
+  if (restarted.state === 'running' && want('ResourceAlerts')) failures.push(...(await smokeTestResourceAlerts(win)).map((f) => `resource alerts: ${f}`))
 
   const stoppedAgain = await stopDatabase()
   if (stoppedAgain.state !== 'stopped') failures.push('database did not stop after restart')
@@ -6264,6 +6350,7 @@ function registerHandlers(): void {
   handle('runner:projectStatus', (req, { actor }) => projectRunStatus(actor!, req))
   handle('runner:overview', (_req, { actor }) => runningOverview(actor!))
   handle('resources:view', (_req, { actor }) => resourcesView(actor!))
+  handle('resources:saveLimits', (req, { actor }) => saveResourceLimits(actor!, req))
   handle('runner:stopAll', (_req, { actor }) => stopEverything(actor!))
   handle('security:report', (_req, { actor }) => securityReport(actor!))
   handle('security:audit', (req) => auditLog(req))
