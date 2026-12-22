@@ -10,7 +10,7 @@ import type { AuditPage, AuditQuery, FindingRow, ProjectScanRow, ScanRunResult, 
 import type { AddPartsInput, AddProjectInput, AddProjectResult, CloneJob, ApplyFixInput, CloneRequest, CodeCheckView, DataLoadInput, DataLoadResult, DataPreview, DataSourcesView, ProjectDetail, ProjectRow, RescanResult, ScanResult, StartCloneResult, UpdateAppInput, UpdateProjectInput } from './projects'
 import type { DatabaseCentreResult } from './databases'
 import type { BackupInspect, BackupRunResult, BackupSchedule, BackupSettingsInput, BackupsView, RestoreInput, RestoreResult } from './backups'
-import type { InstallInput, InstallPlan, RunningApp } from './runner'
+import type { InstallInput, InstallPlan, ProjectRun, RunningApp, RunSettingsInput } from './runner'
 import type { AlertCentre, AlertSettings } from './alerts'
 import type { ReportRequest, ReportResult } from './reports'
 import type { ToolKey, ToolsReport, ToolVerifyResult } from './tools'
@@ -248,6 +248,10 @@ export interface IpcContract {
   'runner:open': { request: { appId: string }; response: ActionResult }
   'runner:installPlan': { request: { appId: string }; response: InstallPlan }
   'runner:install': { request: InstallInput; response: ActionResult }
+  'runner:settings': { request: RunSettingsInput; response: ActionResult }
+  'runner:startProject': { request: { projectId: string }; response: ActionResult }
+  'runner:stopProject': { request: { projectId: string }; response: ActionResult }
+  'runner:projectStatus': { request: { projectId: string }; response: ProjectRun | null }
   'backups:verify': { request: { name: string; folder: 'backups' | 'safety'; password?: string }; response: ActionResult & { tables?: number; rows?: number } }
   'security:report': { request: void; response: SecurityReport }
   'security:audit': { request: AuditQuery; response: AuditPage }
@@ -397,6 +401,10 @@ export const IPC_ACCESS: Readonly<Record<IpcChannel, Access>> = {
   'runner:open': 'admin',
   'runner:installPlan': 'admin',
   'runner:install': 'admin',
+  'runner:settings': 'admin',
+  'runner:startProject': 'admin',
+  'runner:stopProject': 'admin',
+  'runner:projectStatus': 'admin',
   'security:report': 'admin',
   'security:audit': 'admin',
   'security:endSession': 'admin',

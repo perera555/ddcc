@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { formatBytes } from '../../../shared/overview'
 import { APP_ROLES, APP_ROLE_LABELS, type AppRoleKey, type CodeCheckView, type CodeProblem, type DataPreview, type DataSourcesView, type ProjectAppDetail, type ProjectDetail } from '../../../shared/projects'
-import type { InstallPlan, RunningApp } from '../../../shared/runner'
+import type { InstallPlan, ProjectRun, ProjectStepState, RunningApp } from '../../../shared/runner'
 import { callBackend } from '../lib/backend'
 
 const input = 'w-full rounded-md border border-slate-600 bg-slate-900 px-2 py-1.5 text-sm outline-none focus:border-sky-500'
@@ -142,6 +142,7 @@ export default function ProjectDetailsDialog(props: { id: string; onClose: () =>
                 Start and build can only be set to the app's own scripts. DDCC runs nothing until an administrator approves the scripts, and a changed script
                 needs approving again.
               </p>
+              {d.canApprove && <ProjectRunBar projectId={props.id} />}
               <div className="space-y-3">
                 {d.apps.map((a) => (
                   <AppEditor key={`${a.id}-${a.startCommand}-${a.buildCommand}-${a.commandsApproved}-${a.needsIds.join()}-${a.port}-${a.name}-${a.role}-${a.startOrder}-${a.ownsMigrations}`} app={a} all={d.apps} canApprove={d.canApprove} busy={busy} act={act} />
@@ -843,6 +844,12 @@ function RunPanel(props: { app: ProjectAppDetail }) {
           </button>
         )}
         {run?.status === 'running' && run.exposure === 'local' && <span className="text-slate-500">only this computer can reach it</span>}
+        {run?.task === 'run' && run.status === 'running' && run.health !== 'unknown' && (
+          <span className={`rounded-full border px-2 py-0.5 text-[11px] ${run.health === 'ok' ? 'border-emerald-500/40 text-emerald-300' : 'border-red-500/40 bg-red-500/10 text-red-300'}`} data-testid="app-health" data-health={run.health} title={run.healthNote ?? ''}>
+            {run.health === 'ok' ? 'Healthy' : 'Health check failing'}
+          </span>
+        )}
+        {run && run.restarts > 0 && <span className="text-amber-300">restarted {run.restarts}× in 10 min</span>}
         <span className="ml-auto flex items-center gap-2">
           {lines.length > 0 && (
             <button className="btn-secondary text-xs" onClick={() => setShowOutput(!showOutput)} data-testid="app-run-toggle">
@@ -873,6 +880,7 @@ function RunPanel(props: { app: ProjectAppDetail }) {
         </p>
       )}
       {!canRun && !active && <p className="mt-2 text-xs text-slate-500">To run this app, choose its start script and approve it above.</p>}
+      {run && <RunSettings app={a} run={run} onSaved={refresh} />}
       {plan && !active && (
         <div className="mt-2 rounded-md border border-amber-500/40 bg-amber-500/5 p-3 text-xs text-slate-300" data-testid="app-install-confirm">
           <p className="font-medium text-amber-200">Install the packages of {a.name}?</p>
@@ -913,6 +921,116 @@ function RunPanel(props: { app: ProjectAppDetail }) {
           {lines.join('\n') || 'No output yet.'}
         </pre>
       )}
+    </div>
+  )
+}
+
+/** Health address and restart-after-crash for one app (Phase 6 step 3). */
+function RunSettings(props: { app: ProjectAppDetail; run: RunningApp; onSaved: () => Promise<void> }) {
+  const [path, setPath] = useState(props.run.healthPath ?? '')
+  const [restart, setRestart] = useState(props.run.restartOnCrash)
+  const [msg, setMsg] = useState<{ text: string; error: boolean } | null>(null)
+  const [busy, setBusy] = useState(false)
+  const dirty = path !== (props.run.healthPath ?? '') || restart !== props.run.restartOnCrash
+  async function save(): Promise<void> {
+    setBusy(true)
+    const r = await callBackend('runner:settings', { appId: props.app.id, healthPath: path, restartOnCrash: restart })
+    setBusy(false)
+    const ok = r.ok && r.data.ok
+    setMsg({ text: ok ? 'Saved.' : r.ok ? (r.data as { error: string }).error : r.error, error: !ok })
+    if (ok) await props.onSaved()
+  }
+  return (
+    <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-400" data-testid="app-run-settings">
+      <label className="flex items-center gap-1">
+        Health address
+        <input className="w-40 rounded border border-slate-600 bg-slate-900 px-2 py-0.5 font-mono text-slate-200" placeholder={props.app.port ? '/health (optional)' : 'needs a port'} value={path} onChange={(e) => setPath(e.target.value)} disabled={!props.app.port} data-testid="app-health-path" />
+      </label>
+      <label className="flex items-center gap-1" title="At most 3 times in 10 minutes">
+        <input type="checkbox" checked={restart} onChange={(e) => setRestart(e.target.checked)} data-testid="app-restart" />
+        Start again if it stops by itself
+      </label>
+      {dirty && (
+        <button className="btn-secondary text-xs" onClick={() => void save()} disabled={busy} data-testid="app-run-settings-save">
+          Save
+        </button>
+      )}
+      {msg && <span className={msg.error ? 'text-red-300' : 'text-emerald-300'}>{msg.text}</span>}
+    </div>
+  )
+}
+
+const STEP_LABEL: Record<ProjectStepState, string> = {
+  waiting: 'Waiting',
+  starting: 'Starting…',
+  running: 'Running',
+  already: 'Already running',
+  failed: 'Did not start',
+  skipped: 'Skipped',
+  stopped: 'Stopped'
+}
+const STEP_CLS: Record<ProjectStepState, string> = {
+  waiting: 'text-slate-400',
+  starting: 'text-sky-300',
+  running: 'text-emerald-300',
+  already: 'text-emerald-300',
+  failed: 'text-red-300',
+  skipped: 'text-amber-300',
+  stopped: 'text-slate-400'
+}
+
+/** Start / stop the whole project in order (Phase 6 step 3). */
+function ProjectRunBar(props: { projectId: string }) {
+  const [pr, setPr] = useState<ProjectRun | null>(null)
+  const [msg, setMsg] = useState<string | null>(null)
+  const [busy, setBusy] = useState(false)
+  const refresh = useCallback(async () => {
+    const r = await callBackend('runner:projectStatus', { projectId: props.projectId })
+    if (r.ok) setPr(r.data)
+  }, [props.projectId])
+  const moving = pr?.state === 'starting' || pr?.state === 'stopping'
+  useEffect(() => {
+    void refresh()
+    const t = setInterval(() => void refresh(), moving ? 800 : 4000)
+    return () => clearInterval(t)
+  }, [refresh, moving])
+  async function go(kind: 'runner:startProject' | 'runner:stopProject'): Promise<void> {
+    setBusy(true)
+    setMsg(null)
+    const r = await callBackend(kind, { projectId: props.projectId })
+    setBusy(false)
+    if (!r.ok || !r.data.ok) setMsg(r.ok ? (r.data as { error: string }).error : r.error)
+    await refresh()
+  }
+  return (
+    <div className="mb-3 rounded-md border border-slate-700 bg-slate-900/40 p-3 text-xs" data-testid="project-run" data-state={pr?.state ?? 'idle'}>
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="text-slate-300">Whole project on this computer: apps it needs first, each checked before the next starts.</span>
+        <span className="ml-auto flex gap-2">
+          <button className="btn-primary text-xs" onClick={() => void go('runner:startProject')} disabled={busy || moving} data-testid="project-start">
+            {pr?.state === 'starting' ? 'Starting…' : 'Start whole project'}
+          </button>
+          <button className="btn-secondary text-xs" onClick={() => void go('runner:stopProject')} disabled={busy || moving} data-testid="project-stop">
+            {pr?.state === 'stopping' ? 'Stopping…' : 'Stop whole project'}
+          </button>
+        </span>
+      </div>
+      {pr && pr.steps.length > 0 && (
+        <ol className="mt-2 space-y-0.5" data-testid="project-run-steps">
+          {pr.steps.map((s, i) => (
+            <li key={s.appId} data-state={s.state}>
+              <span className="text-slate-500">{i + 1}.</span> <span className="text-slate-200">{s.name}</span> – <span className={STEP_CLS[s.state]}>{STEP_LABEL[s.state]}</span>
+              {s.note && <span className="text-slate-500"> ({s.note})</span>}
+            </li>
+          ))}
+        </ol>
+      )}
+      {pr?.message && (
+        <p className={`mt-1 ${pr.state === 'failed' ? 'text-amber-300' : 'text-slate-400'}`} data-testid="project-run-message">
+          {pr.message}
+        </p>
+      )}
+      {msg && <p className="mt-1 text-red-300">{msg}</p>}
     </div>
   )
 }

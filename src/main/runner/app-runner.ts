@@ -3,7 +3,8 @@ import { existsSync, readFileSync } from 'node:fs'
 import { connect } from 'node:net'
 import { extname, join } from 'node:path'
 import type { ActionResult } from '../../shared/ipc'
-import type { InstallInput, InstallPlan, RunningApp, RunStatus } from '../../shared/runner'
+import { request as httpRequest } from 'node:http'
+import type { InstallInput, InstallPlan, ProjectRun, ProjectRunStep, RunningApp, RunSettingsInput, RunStatus } from '../../shared/runner'
 import type { Actor } from '../auth/auth-service'
 import { findOnPath } from '../core/safe-exec'
 import { getPrisma } from '../database/client'
@@ -42,6 +43,10 @@ interface Run {
   lineCount: number
   exposure: RunningApp['exposure']
   actorId: string | null
+  ready: boolean
+  health: RunningApp['health']
+  healthNote: string | null
+  healthFails: number
 }
 
 const runs = new Map<string, Run>()
@@ -132,15 +137,20 @@ function killTree(pid: number): Promise<void> {
   })
 }
 
-async function audit(actorId: string | null, action: string, appId: string, details: Record<string, unknown>): Promise<void> {
+async function audit(actorId: string | null, action: string, targetId: string, details: Record<string, unknown>): Promise<void> {
+  const targetType = action.startsWith('project.') ? 'Project' : 'AppUnit'
   await getPrisma()
-    .auditLog.create({ data: { actorId, action, targetType: 'AppUnit', targetId: appId, details: details as never } })
+    .auditLog.create({ data: { actorId, action, targetType, targetId, details: details as never } })
     .catch(() => undefined)
 }
 
 export async function startApp(actor: Actor, req: { appId?: unknown } | undefined): Promise<ActionResult> {
   if (!isAdmin(actor)) return { ok: false, error: 'Only administrators run apps.' }
-  const appId = String(req?.appId ?? '')
+  return startAppAs(String(req?.appId ?? ''), actor.id, false)
+}
+
+/** Starts an app for an administrator (actorId); every check is made again, also for automatic restarts. */
+async function startAppAs(appId: string, actorId: string, restart: boolean): Promise<ActionResult> {
   const app = await getPrisma().appUnit.findUnique({ where: { id: appId }, include: { project: { select: { name: true } } } })
   if (!app) return { ok: false, error: 'App not found.' }
   const current = runs.get(appId)
@@ -165,10 +175,14 @@ export async function startApp(actor: Actor, req: { appId?: unknown } | undefine
   const exe = findOnPath(cmd.manager)
   if (!exe) return { ok: false, error: `${cmd.manager} is not installed (see the System tab).` }
 
-  const run = launch({ appId, name: app.name, project: app.project.name, path: app.path }, 'run', exe, ['run', cmd.script], app.startCommand!, app.port, actor.id)
+  const run = launch({ appId, name: app.name, project: app.project.name, path: app.path }, 'run', exe, ['run', cmd.script], app.startCommand!, app.port, actorId)
   if (typeof run === 'string') return { ok: false, error: run }
-  pushLine(run, `[DDCC] Starting ${app.name}: ${run.command}${app.port ? ` (port ${app.port}, this computer only)` : ''}`)
-  await audit(actor.id, 'app.started', appId, { app: app.name, project: app.project.name, command: run.command, port: app.port })
+  pushLine(run, `[DDCC] ${restart ? 'Starting again after it stopped by itself' : 'Starting'} ${app.name}: ${run.command}${app.port ? ` (port ${app.port}, this computer only)` : ''}`)
+  await audit(restart ? null : actorId, restart ? 'app.restarted' : 'app.started', appId, { app: app.name, project: app.project.name, command: run.command, port: app.port })
+  run.child.once('exit', () => {
+    if (run.status === 'crashed') void maybeRestart(appId, actorId)
+  })
+  startHealthTimer()
   void watchReady(run)
   return { ok: true }
 }
@@ -204,7 +218,7 @@ function launch(app: AppRef, task: Run['task'], exe: string, args: string[], com
     return `${app.name} could not be started: ${(err as Error).message}`
   }
   if (!child.pid) return `${app.name} could not be started.`
-  const run: Run = { appId: app.appId, task, child, pid: child.pid, status: task === 'install' ? 'running' : 'starting', command, port: task === 'install' ? null : port, startedAt: new Date(), endedAt: null, exitCode: null, stopRequested: false, lines: [], lineCount: 0, exposure: 'unknown', actorId }
+  const run: Run = { appId: app.appId, task, child, pid: child.pid, status: task === 'install' ? 'running' : 'starting', command, port: task === 'install' ? null : port, startedAt: new Date(), endedAt: null, exitCode: null, stopRequested: false, lines: [], lineCount: 0, exposure: 'unknown', actorId, ready: false, health: 'unknown', healthNote: null, healthFails: 0 }
   runs.set(app.appId, run)
   const out = { text: '' }
   const err = { text: '' }
@@ -233,7 +247,10 @@ function launch(app: AppRef, task: Run['task'], exe: string, args: string[], com
 /** "starting" until the port answers (or right away when the app has no port), then checks who can reach it. */
 async function watchReady(run: Run): Promise<void> {
   if (!run.port) {
-    if (run.status === 'starting') run.status = 'running'
+    if (run.status === 'starting') {
+      run.status = 'running'
+      run.ready = true
+    }
     return
   }
   const until = Date.now() + READY_TIMEOUT_MS
@@ -244,6 +261,7 @@ async function watchReady(run: Run): Promise<void> {
       if (run.status !== 'starting') return
       run.exposure = exposureOf(addrs)
       run.status = 'running'
+      run.ready = true
       pushLine(run, run.exposure === 'network' ? `[DDCC] Warning: port ${run.port} listens on ${addrs.join(', ')} – other devices on your network may reach it if Windows Firewall allows. Set the app to listen on 127.0.0.1.` : `[DDCC] Ready on http://127.0.0.1:${run.port} (this computer only).`)
       return
     }
@@ -257,11 +275,15 @@ async function watchReady(run: Run): Promise<void> {
 
 export async function stopApp(actor: Actor, req: { appId?: unknown } | undefined): Promise<ActionResult> {
   if (!isAdmin(actor)) return { ok: false, error: 'Only administrators stop apps.' }
-  const run = runs.get(String(req?.appId ?? ''))
+  return stopAppAs(String(req?.appId ?? ''), actor.id)
+}
+
+async function stopAppAs(appId: string, actorId: string): Promise<ActionResult> {
+  const run = runs.get(appId)
   if (!run || (run.status !== 'starting' && run.status !== 'running')) return { ok: false, error: 'This app is not running.' }
   if (run.task === 'install') pushLine(run, '[DDCC] Stopping the install…')
   run.stopRequested = true
-  run.actorId = actor.id
+  run.actorId = actorId
   run.status = 'stopping'
   await killTree(run.pid)
   // Wait (briefly) until it is really gone, so "Stopped" on screen is true.
@@ -281,9 +303,15 @@ export async function stopAllApps(): Promise<void> {
   )
 }
 
-function view(run: Run | undefined, appId: string): RunningApp {
-  if (!run) return { appId, task: 'run', status: 'stopped', pid: null, command: null, port: null, startedAt: null, endedAt: null, exitCode: null, exposure: 'unknown', url: null, lineCount: 0 }
+function view(run: Run | undefined, appId: string, settings?: { healthPath: string | null; restartOnCrash: boolean }): RunningApp {
+  const extra = { healthPath: settings?.healthPath ?? null, restartOnCrash: settings?.restartOnCrash ?? false, restarts: recentRestarts(appId).length }
+  if (!run) return { appId, task: 'run', status: 'stopped', pid: null, command: null, port: null, startedAt: null, endedAt: null, exitCode: null, exposure: 'unknown', url: null, lineCount: 0, ready: false, health: 'unknown', healthNote: null, ...extra }
+  const live = run.status === 'running' && run.task === 'run'
   return {
+    ...extra,
+    ready: run.ready,
+    health: live ? run.health : 'unknown',
+    healthNote: live ? run.healthNote : null,
     appId,
     task: run.task,
     status: run.status,
@@ -302,7 +330,9 @@ function view(run: Run | undefined, appId: string): RunningApp {
 export async function appStatus(actor: Actor, req: { appIds?: unknown } | undefined): Promise<RunningApp[] | null> {
   if (!isAdmin(actor)) return null
   const ids = Array.isArray(req?.appIds) ? req!.appIds.map(String).slice(0, 50) : [...runs.keys()]
-  return ids.map((id) => view(runs.get(id), id))
+  const rows = await getPrisma().appUnit.findMany({ where: { id: { in: ids } }, select: { id: true, healthPath: true, restartOnCrash: true } })
+  const byId = new Map(rows.map((r) => [r.id, r]))
+  return ids.map((id) => view(runs.get(id), id, byId.get(id)))
 }
 
 /** Output lines after `after` (a line number the screen already has). */
@@ -442,4 +472,290 @@ export async function installApp(actor: Actor, req: Partial<InstallInput> | unde
   pushLine(run, `[DDCC] Installing the packages of ${app.name}: ${command} (in ${app.path})`)
   await audit(actor.id, 'app.installStarted', appId, { app: app.name, project: app.project.name, command, scripts })
   return { ok: true }
+}
+
+// ---------------------------------------------------------------- Health checks, restarts, whole projects (Phase 6 step 3)
+
+const HEALTH_EVERY_MS = 15000
+const FAILS_BEFORE_FAILING = 3
+const RESTART_LIMIT = 3
+const RESTART_WINDOW_MS = 10 * 60 * 1000
+const restartLog = new Map<string, number[]>()
+let healthTimer: NodeJS.Timeout | null = null
+
+function recentRestarts(appId: string): number[] {
+  const list = (restartLog.get(appId) ?? []).filter((t) => Date.now() - t < RESTART_WINDOW_MS)
+  restartLog.set(appId, list)
+  return list
+}
+
+/** A path like "/health" or "/api/status?full=1": starts with /, no spaces, no address of another host. */
+export function cleanHealthPath(v: unknown): string | null | false {
+  const t = String(v ?? '').trim()
+  if (!t) return null
+  return t.length <= 200 && /^\/(?!\/)[\w\-./~%?=&+:]*$/.test(t) ? t : false
+}
+
+export async function saveRunSettings(actor: Actor, req: Partial<RunSettingsInput> | undefined): Promise<ActionResult> {
+  if (!isAdmin(actor)) return { ok: false, error: 'Only administrators change how apps run.' }
+  const appId = String(req?.appId ?? '')
+  const healthPath = cleanHealthPath(req?.healthPath)
+  if (healthPath === false) return { ok: false, error: 'The health address must be a path on the app itself, starting with / (for example /health).' }
+  const app = await getPrisma().appUnit.findUnique({ where: { id: appId }, select: { id: true, name: true, port: true } })
+  if (!app) return { ok: false, error: 'App not found.' }
+  if (healthPath && !app.port) return { ok: false, error: `${app.name} has no port, so DDCC cannot ask it a health address. Set its port first.` }
+  const restartOnCrash = req?.restartOnCrash === true
+  await getPrisma().appUnit.update({ where: { id: appId }, data: { healthPath, restartOnCrash } })
+  await audit(actor.id, 'app.runSettings', appId, { app: app.name, healthPath, restartOnCrash })
+  const run = runs.get(appId)
+  if (run) {
+    run.healthFails = 0
+    run.health = 'unknown'
+    run.healthNote = null
+  }
+  return { ok: true }
+}
+
+/** One health check: the port must answer; with a health path, http://127.0.0.1:<port><path> must answer below 500. */
+async function checkOnce(port: number, path: string | null): Promise<{ ok: boolean; note: string }> {
+  if (!path) return (await portAnswers(port)) ? { ok: true, note: `port ${port} answers` } : { ok: false, note: `port ${port} does not answer` }
+  return new Promise((resolve) => {
+    const r = httpRequest({ host: '127.0.0.1', port, path, method: 'GET', timeout: 5000, headers: { 'user-agent': 'DDCC-health-check' } }, (res) => {
+      res.resume()
+      const code = res.statusCode ?? 0
+      resolve(code > 0 && code < 500 ? { ok: true, note: `${path} answered ${code}` } : { ok: false, note: `${path} answered ${code}` })
+    })
+    r.on('timeout', () => r.destroy(new Error('no answer within 5 s')))
+    r.on('error', (e) => resolve({ ok: false, note: `${path}: ${e.message}` }))
+    r.end()
+  })
+}
+
+/** Checks every running app once (also called directly by the tests). */
+export async function runHealthChecks(): Promise<void> {
+  const live = [...runs.values()].filter((r) => r.task === 'run' && r.status === 'running' && r.ready && r.port)
+  if (!live.length) return
+  const rows = await getPrisma().appUnit.findMany({ where: { id: { in: live.map((r) => r.appId) } }, select: { id: true, name: true, healthPath: true } })
+  for (const run of live) {
+    const row = rows.find((x) => x.id === run.appId)
+    const res = await checkOnce(run.port!, row?.healthPath ?? null)
+    if (run.status !== 'running') continue
+    run.healthNote = res.note
+    if (res.ok) {
+      if (run.health === 'failing') pushLine(run, `[DDCC] Health check passes again (${res.note}).`)
+      run.health = 'ok'
+      run.healthFails = 0
+    } else {
+      run.healthFails++
+      if (run.healthFails >= FAILS_BEFORE_FAILING && run.health !== 'failing') {
+        run.health = 'failing'
+        pushLine(run, `[DDCC] Health check failing ${run.healthFails} times in a row: ${res.note}.`)
+        await audit(null, 'app.unhealthy', run.appId, { app: row?.name, note: res.note })
+      } else if (run.health === 'unknown' && run.healthFails < FAILS_BEFORE_FAILING) {
+        // keep "unknown" until it either passes or fails three times
+      }
+    }
+  }
+}
+
+function startHealthTimer(): void {
+  if (healthTimer || process.env['DDCC_SMOKE_TEST'] === '1') return
+  healthTimer = setInterval(() => {
+    if (![...runs.values()].some((r) => r.status === 'running' || r.status === 'starting')) {
+      clearInterval(healthTimer!)
+      healthTimer = null
+      return
+    }
+    void runHealthChecks().catch(() => undefined)
+  }, HEALTH_EVERY_MS)
+  healthTimer.unref()
+}
+
+/** After a crash: start again when the administrator turned that on, at most 3 times in 10 minutes. */
+async function maybeRestart(appId: string, actorId: string): Promise<void> {
+  const app = await getPrisma().appUnit.findUnique({ where: { id: appId }, select: { name: true, restartOnCrash: true } }).catch(() => null)
+  const run = runs.get(appId)
+  if (!app?.restartOnCrash || !run || run.status !== 'crashed') return
+  const recent = recentRestarts(appId)
+  if (recent.length >= RESTART_LIMIT) {
+    pushLine(run, `[DDCC] Not starting ${app.name} again: it already stopped by itself ${RESTART_LIMIT} times in 10 minutes. Check its output.`)
+    await audit(null, 'app.restartGaveUp', appId, { app: app.name, restarts: recent.length })
+    return
+  }
+  pushLine(run, `[DDCC] ${app.name} will be started again in 3 seconds (restart ${recent.length + 1} of ${RESTART_LIMIT}).`)
+  await new Promise((r) => setTimeout(r, process.env['DDCC_SMOKE_TEST'] === '1' ? 500 : 3000))
+  // Stopped, started or changed meanwhile: leave it alone.
+  if (runs.get(appId) !== run || run.status !== 'crashed') return
+  recent.push(Date.now())
+  restartLog.set(appId, recent)
+  const previous = run.lines.slice(-50)
+  const r = await startAppAs(appId, actorId, true)
+  if (!r.ok) {
+    pushLine(run, `[DDCC] Could not start ${app.name} again: ${r.error}`)
+    return
+  }
+  // Keep the last lines of the crashed run above the new output.
+  const next = runs.get(appId)
+  if (next && next !== run) {
+    next.lines.unshift(...previous, '[DDCC] ---- started again ----')
+    next.lineCount += previous.length + 1
+  }
+}
+
+// Whole projects: one sequence per project.
+const projectRuns = new Map<string, ProjectRun>()
+
+/** The project's apps in start order: apps they need first, then by start order and name. Null when they need each other. */
+async function startOrderOf(projectId: string) {
+  const apps = await getPrisma().appUnit.findMany({ where: { projectId }, include: { dependsOn: true }, orderBy: [{ startOrder: 'asc' }, { name: 'asc' }] })
+  const ids = new Set(apps.map((a) => a.id))
+  const done = new Set<string>()
+  const order: typeof apps = []
+  let left = [...apps]
+  while (left.length) {
+    const next = left.find((a) => a.dependsOn.every((d) => done.has(d.dependsOnId) || !ids.has(d.dependsOnId)))
+    if (!next) return null
+    order.push(next)
+    done.add(next.id)
+    left = left.filter((a) => a !== next)
+  }
+  return order
+}
+
+const isActive = (r: Run | undefined): boolean => !!r && (r.status === 'starting' || r.status === 'running' || r.status === 'stopping')
+
+export async function startProject(actor: Actor, req: { projectId?: unknown } | undefined): Promise<ActionResult> {
+  if (!isAdmin(actor)) return { ok: false, error: 'Only administrators start projects.' }
+  const projectId = String(req?.projectId ?? '')
+  const project = await getPrisma().project.findUnique({ where: { id: projectId }, select: { id: true, name: true } })
+  if (!project) return { ok: false, error: 'Project not found.' }
+  const current = projectRuns.get(projectId)
+  if (current && (current.state === 'starting' || current.state === 'stopping')) return { ok: false, error: `${project.name} is already ${current.state === 'starting' ? 'starting' : 'stopping'}.` }
+  const order = await startOrderOf(projectId)
+  if (!order) return { ok: false, error: 'Some apps need each other, so there is no start order. Fix "Needs running first" in the Details.' }
+  if (!order.length) return { ok: false, error: `${project.name} has no apps.` }
+  const pr: ProjectRun = {
+    projectId,
+    state: 'starting',
+    steps: order.map((a) => ({ appId: a.id, name: a.name, state: 'waiting', note: null })),
+    message: null,
+    startedAt: new Date().toISOString(),
+    endedAt: null
+  }
+  projectRuns.set(projectId, pr)
+  await audit(actor.id, 'project.startAll', projectId, { project: project.name, order: order.map((a) => a.name) })
+  void runSequence(pr, order, actor.id, project.name)
+  return { ok: true }
+}
+
+async function runSequence(pr: ProjectRun, order: NonNullable<Awaited<ReturnType<typeof startOrderOf>>>, actorId: string, projectName: string): Promise<void> {
+  const stepOf = (id: string): ProjectRunStep | undefined => pr.steps.find((s) => s.appId === id)
+  const up = (s: ProjectRunStep | undefined): boolean => !!s && (s.state === 'running' || s.state === 'already')
+  for (const app of order) {
+    if (pr.state !== 'starting') return
+    const step = stepOf(app.id)!
+    const blocker = app.dependsOn.map((d) => stepOf(d.dependsOnId)).find((s) => s && !up(s))
+    if (blocker) {
+      step.state = 'skipped'
+      step.note = `needs ${blocker.name}, which is not running`
+      continue
+    }
+    if (!app.startCommand) {
+      step.state = 'skipped'
+      step.note = 'has no start script'
+      continue
+    }
+    if (!app.commandsApproved) {
+      step.state = 'skipped'
+      step.note = 'its start script is not approved'
+      continue
+    }
+    if (isActive(runs.get(app.id)) && runs.get(app.id)!.task === 'run') {
+      step.state = 'already'
+      step.note = 'was already running'
+      continue
+    }
+    step.state = 'starting'
+    const r = await startAppAs(app.id, actorId, false)
+    if (!r.ok) {
+      step.state = 'failed'
+      step.note = r.error ?? 'could not start'
+      continue
+    }
+    // Ready: the port answers (or, without a port, it keeps running for 3 seconds); then the health path, if set.
+    const until = Date.now() + READY_TIMEOUT_MS + 5000
+    let run = runs.get(app.id)!
+    if (!app.port) await new Promise((res) => setTimeout(res, 3000))
+    while (pr.state === 'starting' && !run.ready && run.status === 'starting' && Date.now() < until) {
+      await new Promise((res) => setTimeout(res, 300))
+      run = runs.get(app.id)!
+    }
+    if (run.status === 'crashed' || run.status === 'stopped') {
+      step.state = 'failed'
+      step.note = `stopped by itself (exit code ${run.exitCode ?? 'none'})`
+      continue
+    }
+    if (!run.ready) {
+      step.state = 'failed'
+      step.note = `port ${app.port} did not answer within ${READY_TIMEOUT_MS / 1000} s`
+      continue
+    }
+    if (app.healthPath && app.port) {
+      let res = await checkOnce(app.port, app.healthPath)
+      const healthUntil = Date.now() + 60000
+      while (!res.ok && pr.state === 'starting' && run.status === 'running' && Date.now() < healthUntil) {
+        await new Promise((r2) => setTimeout(r2, 1000))
+        res = await checkOnce(app.port, app.healthPath)
+      }
+      run.healthNote = res.note
+      run.health = res.ok ? 'ok' : 'failing'
+      if (!res.ok) {
+        step.state = 'failed'
+        step.note = `health check failing: ${res.note}`
+        continue
+      }
+    }
+    step.state = 'running'
+    step.note = app.healthPath ? `healthy (${run.healthNote})` : app.port ? `answers on port ${app.port}` : 'running (no port to check)'
+  }
+  if (pr.state !== 'starting') return
+  const failed = pr.steps.filter((s) => s.state === 'failed')
+  const skipped = pr.steps.filter((s) => s.state === 'skipped')
+  const running = pr.steps.filter((s) => s.state === 'running' || s.state === 'already')
+  pr.state = failed.length ? 'failed' : 'started'
+  pr.endedAt = new Date().toISOString()
+  pr.message = `${running.length} of ${pr.steps.length} running.${failed.length ? ` Did not start: ${failed.map((s) => s.name).join(', ')}.` : ''}${skipped.length ? ` Skipped: ${skipped.map((s) => s.name).join(', ')}.` : ''}`
+  await audit(actorId, failed.length ? 'project.startFailed' : 'project.started', pr.projectId, { project: projectName, message: pr.message })
+}
+
+/** Stops the project's apps, last started first. */
+export async function stopProject(actor: Actor, req: { projectId?: unknown } | undefined): Promise<ActionResult> {
+  if (!isAdmin(actor)) return { ok: false, error: 'Only administrators stop projects.' }
+  const projectId = String(req?.projectId ?? '')
+  const order = (await startOrderOf(projectId)) ?? (await getPrisma().appUnit.findMany({ where: { projectId }, include: { dependsOn: true } }))
+  const pr: ProjectRun = projectRuns.get(projectId) ?? { projectId, state: 'idle', steps: order.map((a) => ({ appId: a.id, name: a.name, state: 'waiting', note: null })), message: null, startedAt: null, endedAt: null }
+  pr.state = 'stopping'
+  projectRuns.set(projectId, pr)
+  const errors: string[] = []
+  for (const app of [...order].reverse()) {
+    const step = pr.steps.find((s) => s.appId === app.id)
+    if (!isActive(runs.get(app.id))) continue
+    const r = await stopAppAs(app.id, actor.id)
+    if (!r.ok) errors.push(`${app.name}: ${r.error}`)
+    else if (step) {
+      step.state = 'stopped'
+      step.note = null
+    }
+  }
+  pr.state = 'stopped'
+  pr.endedAt = new Date().toISOString()
+  pr.message = errors.length ? `Some apps did not stop: ${errors.join('; ')}` : 'All apps of the project are stopped.'
+  await audit(actor.id, 'project.stopped', projectId, { errors })
+  return errors.length ? { ok: false, error: pr.message } : { ok: true }
+}
+
+export async function projectRunStatus(actor: Actor, req: { projectId?: unknown } | undefined): Promise<ProjectRun | null> {
+  if (!isAdmin(actor)) return null
+  const projectId = String(req?.projectId ?? '')
+  return projectRuns.get(projectId) ?? { projectId, state: 'idle', steps: [], message: null, startedAt: null, endedAt: null }
 }

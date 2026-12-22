@@ -34,7 +34,7 @@ import { approveCommands, projectDetail, rescanProject, updateApp, updateProject
 import { dataLoad, dataPreview, dataSources } from './projects/project-data'
 import { applyFix, codeCheck, undoFix } from './projects/code-fixes'
 import { backupsView, pickBackupFolder, inspectBackup, restoreBackup, runBackupNow, saveSchedule, startBackupScheduler, stopBackupScheduler, runProjectBackup, runProjectFilesBackup, saveBackupSettings, verifyBackup } from './backup/ddcc-backup'
-import { appOutput, appStatus, installApp, installPlan, openApp, startApp, stopAllApps, stopApp } from './runner/app-runner'
+import { appOutput, appStatus, installApp, installPlan, openApp, projectRunStatus, saveRunSettings, startApp, startProject, stopAllApps, stopApp, stopProject } from './runner/app-runner'
 import { detectRuntimes, getFixPlan, listInstallJobs, openDownloadPage, startInstall } from './system/runtimes'
 import { inspectDatabases } from './database/inspector'
 import {
@@ -3609,6 +3609,187 @@ async function smokeTestInstall(win: BrowserWindow): Promise<string[]> {
   return failures
 }
 
+/** Phase 6 step 3: whole project in order, health checks, restart after a crash. */
+async function smokeTestProjectRun(win: BrowserWindow): Promise<string[]> {
+  const failures: string[] = []
+  const call = (channel: string, req?: unknown): Promise<any> =>
+    win.webContents.executeJavaScript(`window.ddcc.invoke(${JSON.stringify(channel)}, ${JSON.stringify(req ?? null)})`)
+  const expect = (cond: boolean, msg: string): void => {
+    if (!cond) failures.push(msg)
+  }
+  const fs = await import('node:fs')
+  const net = await import('node:net')
+  const http = await import('node:http')
+  const { tmpdir } = await import('node:os')
+  const prisma = (await import('./database/client')).getPrisma()
+  const runner = await import('./runner/app-runner')
+  const base = join(tmpdir(), `ddcc-projectrun-${process.pid}`)
+  fs.rmSync(base, { recursive: true, force: true })
+  const root = join(base, 'shop')
+  const server = [
+    "const http = require('http'), fs = require('fs'), started = Date.now()",
+    'http.createServer((q, s) => {',
+    "  if (q.url === '/health') { const sick = Date.now() - started < 2000 || fs.existsSync(__dirname + '/sick'); s.statusCode = sick ? 503 : 200; return s.end(sick ? 'no' : 'ok') }",
+    "  if (q.url === '/crash') { s.end('bye'); setTimeout(() => process.exit(5), 50); return }",
+    "  s.end('hi from ' + process.env.npm_package_name)",
+    "}).listen(Number(process.env.PORT), process.env.HOST, () => console.log('listening'))"
+  ].join('\n')
+  for (const n of ['api', 'web', 'worker', 'extra']) {
+    fs.mkdirSync(join(root, n), { recursive: true })
+    fs.writeFileSync(join(root, n, 'package.json'), JSON.stringify({ name: `shop-${n}`, version: '1.0.0', scripts: { start: 'node server.js' } }, null, 2))
+    fs.writeFileSync(join(root, n, 'server.js'), server)
+  }
+  const freePort = (): Promise<number> =>
+    new Promise((resolve) => {
+      const sv = net.createServer().listen(0, '127.0.0.1', () => {
+        const p = (sv.address() as { port: number }).port
+        sv.close(() => resolve(p))
+      })
+    })
+  const [pApi, pWeb, pExtra] = [await freePort(), await freePort(), await freePort()]
+  const get = (port: number, path = '/'): Promise<string | null> =>
+    new Promise((resolve) => {
+      const r = http.get({ host: '127.0.0.1', port, path, timeout: 3000 }, (res) => {
+        let b = ''
+        res.on('data', (c) => (b += c))
+        res.on('end', () => resolve(b))
+      })
+      r.on('error', () => resolve(null))
+      r.on('timeout', () => r.destroy())
+    })
+  const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms))
+  const projectState = async (id: string, not: string, ms = 150000): Promise<any> => {
+    let pr: any = null
+    for (let i = 0; i < ms / 300; i++) {
+      pr = (await call('runner:projectStatus', { projectId: id })).data
+      if (pr && pr.state !== not) return pr
+      await sleep(300)
+    }
+    return pr
+  }
+  const status = async (appId: string): Promise<any> => (await call('runner:status', { appIds: [appId] })).data?.[0]
+
+  await call('auth:logout')
+  await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+  const added = (await call('projects:add', { path: root, name: 'Shop Run' })).data
+  expect(added?.ok && added.apps === 4, `project not added: ${JSON.stringify(added)}`)
+  const id = added?.id as string
+  const apps = (await call('projects:detail', { id })).data?.apps ?? []
+  const app = (n: string): any => apps.find((a: any) => a.name === `shop-${n}`)
+  const [api, web, worker, extra] = ['api', 'web', 'worker', 'extra'].map(app)
+  const edit = (a: any, port: number | null, needs: string[]): Promise<any> =>
+    call('projects:updateApp', { id: a.id, name: a.name, role: a.role, port, startOrder: 0, startScript: 'start', buildScript: null, ownsMigrations: false, needs }).then((r) => r.data)
+  expect((await edit(api, pApi, []))?.ok && (await edit(web, pWeb, [api.id]))?.ok && (await edit(worker, null, []))?.ok && (await edit(extra, pExtra, [worker.id]))?.ok, 'app edits failed')
+  for (const a of [api, web, extra]) await call('projects:approveCommands', { id: a.id, approve: true })
+
+  // Settings: only a path on the app itself; a health path needs a port.
+  for (const bad of ['http://evil.example/x', '//evil.example', 'health', '/a b']) expect((await call('runner:settings', { appId: api.id, healthPath: bad, restartOnCrash: false })).data?.ok === false, `bad health path accepted: ${bad}`)
+  expect((await call('runner:settings', { appId: worker.id, healthPath: '/health', restartOnCrash: false })).data?.ok === false, 'health path without a port accepted')
+  expect((await call('runner:settings', { appId: api.id, healthPath: '/health', restartOnCrash: false })).data?.ok && (await call('runner:settings', { appId: web.id, healthPath: '', restartOnCrash: true })).data?.ok, 'settings not saved')
+  const sv = await status(api.id)
+  expect(sv?.healthPath === '/health' && !sv.restartOnCrash && (await status(web.id))?.restartOnCrash === true, `settings not shown: ${JSON.stringify(sv)}`)
+
+  await call('auth:logout')
+  await call('auth:login', { mode: 'user', login: 'expiring', password: 'Us3r-Passw0rd!' })
+  expect(!(await call('runner:startProject', { projectId: id })).ok && !(await call('runner:settings', { appId: api.id, healthPath: '', restartOnCrash: false })).ok, 'a user reached project start')
+  await call('auth:logout')
+  await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+
+  // Start in order: api (waits for /health, which says 503 for its first 2 s), then web; worker not approved, extra needs worker.
+  expect((await call('runner:startProject', { projectId: id })).data?.ok, 'project start refused')
+  expect((await call('runner:startProject', { projectId: id })).data?.ok === false, 'project started twice at once')
+  const pr = await projectState(id, 'starting')
+  const steps = (pr?.steps ?? []).map((x: any) => `${x.name}:${x.state}`).join(',')
+  expect(pr?.state === 'started' && steps === 'shop-api:running,shop-web:running,shop-worker:skipped,shop-extra:skipped' && /healthy/.test(pr.steps[0].note) && /not approved/.test(pr.steps[2].note) && /needs shop-worker/.test(pr.steps[3].note) && /2 of 4 running/.test(pr.message),
+    `project start wrong: ${JSON.stringify(pr)}`)
+  expect((await get(pApi)) === 'hi from shop-api' && (await get(pWeb)) === 'hi from shop-web' && (await get(pExtra)) === null, 'apps do not answer as expected')
+  const apiStart = (await status(api.id))?.startedAt
+  const webStart = (await status(web.id))?.startedAt
+  expect(!!apiStart && !!webStart && apiStart < webStart, 'web started before api')
+
+  // Health checks: three failures in a row → failing; then passing again.
+  await runner.runHealthChecks()
+  expect((await status(api.id))?.health === 'ok' && (await status(web.id))?.health === 'ok', 'health not ok')
+  fs.writeFileSync(join(root, 'api', 'sick'), '1')
+  for (let i = 0; i < 3; i++) await runner.runHealthChecks()
+  const sick = await status(api.id)
+  expect(sick?.health === 'failing' && /answered 503/.test(sick.healthNote) && (await prisma.auditLog.count({ where: { action: 'app.unhealthy', targetId: api.id } })) === 1, `failing health not reported: ${JSON.stringify(sick)}`)
+  fs.rmSync(join(root, 'api', 'sick'))
+  await runner.runHealthChecks()
+  expect((await status(api.id))?.health === 'ok', 'health did not recover')
+
+  // Restart after a crash: up to 3 times, then DDCC gives up.
+  const waitUp = async (appId: string): Promise<any> => {
+    let st: any = null
+    for (let i = 0; i < 200; i++) {
+      st = await status(appId)
+      if (st?.status === 'running' && st.ready) return st
+      await sleep(250)
+    }
+    return st
+  }
+  for (let n = 1; n <= 3; n++) {
+    await get(pWeb, '/crash')
+    await sleep(800)
+    const st = await waitUp(web.id)
+    expect(st?.status === 'running' && st.restarts === n && (await get(pWeb)) === 'hi from shop-web', `restart ${n} failed: ${JSON.stringify(st)}`)
+  }
+  await get(pWeb, '/crash')
+  await sleep(2500)
+  const gaveUp = await status(web.id)
+  const out = ((await call('runner:output', { appId: web.id, after: 0 })).data?.lines ?? []).join('\n')
+  expect(gaveUp?.status === 'crashed' && gaveUp.exitCode !== 0 && /Not starting shop-web again/.test(out) && /started again/.test(out) &&
+    (await prisma.auditLog.count({ where: { action: 'app.restarted', targetId: web.id } })) === 3 && (await prisma.auditLog.count({ where: { action: 'app.restartGaveUp', targetId: web.id } })) === 1,
+    `restart limit wrong: ${JSON.stringify(gaveUp)} ${out.slice(-300)}`)
+
+  // Stop the whole project.
+  expect((await call('runner:stopProject', { projectId: id })).data?.ok, 'project stop failed')
+  const stopped = (await call('runner:projectStatus', { projectId: id })).data
+  expect(stopped?.state === 'stopped' && (await get(pApi)) === null && (await status(api.id))?.status === 'stopped', `project not stopped: ${JSON.stringify(stopped)}`)
+
+  // UI: Start whole project → steps shown → Stop whole project.
+  const slug = (await prisma.project.findUniqueOrThrow({ where: { id } })).slug
+  await win.webContents.reload()
+  let clicked: any = null
+  for (let i = 0; i < 360 && !clicked; i++) {
+    await sleep(250)
+    clicked = await win.webContents.executeJavaScript(`(() => {
+      const tab = [...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'Projects');
+      if (tab && !document.querySelector('[data-testid=projects-panel]')) tab.click();
+      const card = document.querySelector('[data-testid=project-row-${slug}]');
+      if (card && !document.querySelector('[data-testid=project-details]')) card.querySelector('[data-testid=project-open]')?.click();
+      const b = document.querySelector('[data-testid=project-details] [data-testid=project-start]:not([disabled])');
+      if (!b) return null;
+      b.click();
+      return true;
+    })()`)
+  }
+  let ui: any = null
+  for (let i = 0; clicked && i < 600 && ui?.state !== 'started' && ui?.state !== 'failed'; i++) {
+    await sleep(250)
+    ui = await win.webContents.executeJavaScript(`(() => {
+      const bar = document.querySelector('[data-testid=project-details] [data-testid=project-run]');
+      return bar ? { state: bar.dataset.state, text: bar.textContent, health: document.querySelector('[data-testid=project-details] [data-testid=app-run-settings]') !== null } : null;
+    })()`)
+  }
+  expect(ui?.state === 'started' && /shop-api – Running/.test(ui.text) && /shop-worker – Skipped/.test(ui.text) && ui.health, `project bar wrong: ${JSON.stringify(ui).slice(0, 500)}`)
+  await screenshot(win, 'project-run')
+  await win.webContents.executeJavaScript(`document.querySelector('[data-testid=project-details] [data-testid=project-stop]')?.click()`)
+  let uiStopped = false
+  for (let i = 0; i < 160 && !uiStopped; i++) {
+    await sleep(250)
+    uiStopped = await win.webContents.executeJavaScript(`document.querySelector('[data-testid=project-details] [data-testid=project-run]')?.dataset.state === 'stopped'`)
+  }
+  expect(uiStopped && (await get(pApi)) === null && (await get(pWeb)) === null, 'Stop whole project button did not work')
+
+  const audits = await Promise.all(['project.startAll', 'project.started', 'project.stopped'].map((action) => prisma.auditLog.count({ where: { action, targetId: id } })))
+  expect(audits.join() === '2,2,2', `project audit wrong: ${audits.join()}`)
+  await call('auth:logout')
+  fs.rmSync(base, { recursive: true, force: true })
+  console.log(`SMOKE_PROJECTRUN ${failures.length ? 'issues' : 'ok'}`)
+  return failures
+}
+
 /** Phase 4 step 4: loading project data (SQL files, Prisma migrations) with preview and approval. */
 async function smokeTestProjectData(win: BrowserWindow): Promise<string[]> {
   const failures: string[] = []
@@ -5793,6 +5974,7 @@ async function smokeTestDatabase(win: BrowserWindow): Promise<string[]> {
   if (restarted.state === 'running') failures.push(...(await smokeTestBackupSchedule(win)).map((f) => `schedule: ${f}`))
   if (restarted.state === 'running') failures.push(...(await smokeTestRunApp(win)).map((f) => `run app: ${f}`))
   if (restarted.state === 'running') failures.push(...(await smokeTestInstall(win)).map((f) => `install: ${f}`))
+  if (restarted.state === 'running') failures.push(...(await smokeTestProjectRun(win)).map((f) => `project run: ${f}`))
 
   const stoppedAgain = await stopDatabase()
   if (stoppedAgain.state !== 'stopped') failures.push('database did not stop after restart')
@@ -5934,6 +6116,10 @@ function registerHandlers(): void {
   handle('runner:open', (req, { actor }) => openApp(actor!, req))
   handle('runner:installPlan', (req, { actor }) => installPlan(actor!, req))
   handle('runner:install', (req, { actor }) => installApp(actor!, req))
+  handle('runner:settings', (req, { actor }) => saveRunSettings(actor!, req))
+  handle('runner:startProject', (req, { actor }) => startProject(actor!, req))
+  handle('runner:stopProject', (req, { actor }) => stopProject(actor!, req))
+  handle('runner:projectStatus', (req, { actor }) => projectRunStatus(actor!, req))
   handle('security:report', (_req, { actor }) => securityReport(actor!))
   handle('security:audit', (req) => auditLog(req))
   handle('security:endSession', (req, { actor }) => endSession(actor!, req))

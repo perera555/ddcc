@@ -433,6 +433,10 @@ model AppUnit {
   commandsApprovedById String?
   /// Exactly what was approved (commands, script texts, install scripts); a change withdraws the approval.
   approvedCommands     Json?
+  /// Phase 6 step 3: path DDCC asks for ("/health"); null = the port answering is enough.
+  healthPath       String?
+  /// Start again (up to 3 times in 10 minutes) when it stops by itself.
+  restartOnCrash   Boolean    @default(false)
   analysis         Json? // last analysis report
   lastAnalyzedAt   DateTime?
   createdAt        DateTime   @default(now())

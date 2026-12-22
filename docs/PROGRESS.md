@@ -13,7 +13,7 @@ _Last updated: 2026-12-20_
 | 12 – Security centre (extended with the user's "Website protection & cybersecurity" plan, 2026-12-20) | ✅ All 12 steps done (2026-12-20), full smoke suite passed (Gitleaks and Trivy run live). Not yet tried: ClamAV and OWASP ZAP (not installed here), hosting with real accounts |
 | 7 – Sync between computers (up to 5) | ✅ All 5 steps done (2026-12-20), full smoke suite passed (stand-in computers on 127.0.0.1). Not yet tried between two real computers |
 | 16 – Backup and recovery | ✅ All steps done (2026-12-22). Not yet tried on the real installation (only in the automated tests) |
-| 6 – Local hosting | 🔄 Steps 1–2 of 4 done (2026-12-22) |
+| 6 – Local hosting | 🔄 Steps 1–3 of 4 done (2026-12-22) |
 | 5, 9–11, 13–15, 17 | ⬜ Not started |
 | 18 – Digital Marketing & Promotion Centre (added by the user 2026-12-20; to be done after the security steps) | ⬜ Planned |
 
@@ -23,7 +23,7 @@ Only scripts the administrator approved are run, exactly as approved (the packag
 |---|---|---|
 | 1 | Run and stop one app from the project's Details: approved start script only, on 127.0.0.1, live output (passwords hidden), status, crash detection, check of who can reach it; apps are stopped when DDCC closes | ✅ Done – smoke test "RUNAPP" |
 | 2 | Install an app's packages after confirmation: the plan (exact command, lock file, notes) is shown first; install scripts off by default (`--ignore-scripts`); with scripts, the app's own install scripts must be the approved ones; a lock file is followed exactly (npm ci / --frozen-lockfile); pnpmfile / Yarn yarnPath or plugins count as project code | ✅ Done – smoke test "INSTALL" (offline, local package) |
-| 3 | Start a whole project in order (apps it needs first), health checks, optional restart after a crash | ⬜ |
+| 3 | Start / stop a whole project in order (apps it needs first; each must answer – and pass its health address, if set – before the next starts; unapproved apps and apps needing them are skipped with the reason); health checks every 15 s (failing after 3 in a row); optional restart after a crash, at most 3 times in 10 minutes | ✅ Done – smoke test "PROJECTRUN" |
 | 4 | "Running apps" overview with memory and CPU use | ⬜ |
 
 ### Phase 16 steps (small pieces) – backup and recovery
@@ -266,4 +266,4 @@ Rules from the user's plan: official platform APIs only, following each platform
 - Fixed: two garbled characters in the setup wizard ("·" and "…"), caused by a PowerShell edit. Source files must be edited with UTF-8-safe tools only.
 
 ## Next step
-Phase 6 step 3: start a whole project in order, health checks, optional restart. Then step 4. Try a backup and a restore on the real installation once (Phase 16). Phase 7 still needs a real test with a second computer. Other candidates: Phase 11 (capacity), Phase 13 (public deployment); Phase 2 when the internet connection is stable (`npm install -D --save-exact electron-builder@26.18.0` with the retry flags).
+Phase 6 step 4: "Running apps" overview with memory and CPU use. Then Phase 2 (installer: electron-builder 26.18.0 is now installed), Phase 4 leftovers (seed scripts), and the 3D style for all pages the user asked for. Try a backup and a restore on the real installation once (Phase 16). Phase 7 still needs a real test with a second computer. Other candidates: Phase 11 (capacity), Phase 13 (public deployment); Phase 2 when the internet connection is stable (`npm install -D --save-exact electron-builder@26.18.0` with the retry flags).
