@@ -7,9 +7,15 @@ import type {
   RuntimeInfo,
   RuntimeReport,
   RuntimeStatus,
+  SetupItem,
+  SetupPlan,
+  SetupRequest,
+  SetupRun,
   StartInstallResult,
+  StartSetupResult,
   WingetInfo
 } from '../../shared/runtimes'
+import { delimiter } from 'node:path'
 import type { Actor } from '../auth/auth-service'
 import { installCommandLine, INSTALLS, runAllowed, runInstall, type AllowedCommand, type AllowedInstall, type InstallResult } from '../core/safe-exec'
 import { getPrisma } from '../database/client'
@@ -125,6 +131,8 @@ function info(c: Check, found: boolean, version: string | null, path: string | n
 }
 
 async function check(c: Check): Promise<RuntimeInfo> {
+  const forced = hooks.status?.[c.key]
+  if (forced) return forced === 'ok' ? info(c, true, '99.0.0', 'C:\\test\\' + c.key, null) : info(c, forced !== 'missing', forced === 'old' ? '0.1.0' : null, forced === 'missing' ? null : 'C:\\test\\' + c.key, forced === 'missing' ? 'Not installed (or not on PATH).' : null)
   if (c.tool) {
     const t = await toolPresence(c.tool)
     return t ? info(c, !!t.version, t.version, t.path, t.version ? null : t.error) : info(c, false, null, null, 'Not installed (or not in a known folder).')
@@ -148,6 +156,7 @@ async function check(c: Check): Promise<RuntimeInfo> {
 }
 
 async function detectWinget(): Promise<WingetInfo> {
+  if (hooks.winget !== undefined) return hooks.winget ? { available: true, version: '1.0.0', note: 'test' } : { available: false, version: null, note: 'Windows Package Manager (winget) is not available (test).' }
   const r = await runAllowed('winget.version')
   const version = r.ok ? parseVersion(r.output) : null
   if (version) return { available: true, version, note: 'It can install missing tools for you, only after you confirm.' }
@@ -184,13 +193,24 @@ const tokens = new Map<string, { key: string; actorId: string; expires: number }
 const jobs: InstallJob[] = []
 
 /** Test doubles, so the smoke test never installs anything or opens a browser. Refused outside tests. */
-let hooks: { runInstall?: (id: AllowedInstall) => Promise<InstallResult>; openUrl?: (url: string) => Promise<void> } = {}
+let hooks: {
+  runInstall?: (id: AllowedInstall) => Promise<InstallResult>
+  openUrl?: (url: string) => Promise<void>
+  /** pretend a tool is in this state */
+  status?: Record<string, RuntimeStatus>
+  winget?: boolean
+  /** pretend Node.js is (not) managed by nvm */
+  nvm?: boolean
+  /** pretend Windows' saved search path */
+  savedPath?: () => { machine: string | null; user: string | null }
+} = {}
 export function setRuntimeTestHooks(h: typeof hooks): void {
   if (process.env['DDCC_SMOKE_TEST'] !== '1') throw new Error('Test hooks are only available in the smoke test.')
   hooks = h
 }
 
 function usesNvm(path: string | null): boolean {
+  if (hooks.nvm !== undefined) return hooks.nvm
   return !!process.env['NVM_HOME'] || !!process.env['NVM_SYMLINK'] || /\\nvm/i.test(path ?? '')
 }
 
@@ -283,8 +303,15 @@ export async function startInstall(actor: Actor, req: Partial<InstallRequest> | 
   const c = ALL_CHECKS().find((x) => x.key === key)
   const installId = FIXES[key]?.install
   if (!c || !installId) return { ok: false, error: 'DDCC does not install this tool automatically.' }
+  if (setupRuns[0]?.state === 'running') return { ok: false, error: 'The one-click setup is still installing programs. Wait for it to finish.' }
   tokens.delete(token)
+  const { job } = await launchJob(actor, c, installId)
+  return { ok: true, job: { ...job } }
+}
 
+/** Starts one winget install and records it; `done` settles when it has finished (never rejects). */
+async function launchJob(actor: Actor, c: Check, installId: AllowedInstall): Promise<{ job: InstallJob; done: Promise<void> }> {
+  const key = c.key
   const job: InstallJob = {
     id: randomBytes(8).toString('hex'),
     key,
@@ -300,15 +327,169 @@ export async function startInstall(actor: Actor, req: Partial<InstallRequest> | 
   jobs.splice(10)
   await audit(actor, 'runtime.installStarted', key, { packageId: job.packageId, command: installCommandLine(installId) })
 
-  void (hooks.runInstall ?? runInstall)(installId)
+  const done = (hooks.runInstall ?? runInstall)(installId)
     .catch((e: unknown): InstallResult => ({ ok: false, exitCode: null, outputTail: '', error: e instanceof Error ? e.message : String(e) }))
     .then(async (res) => {
-      const done = finishMessage(c.label, res)
+      const result = finishMessage(c.label, res)
+      // Windows keeps the new program folder in its saved search path: read it so the program is found now.
+      if (result.ok) await refreshPath().catch(() => undefined)
+      const nowFound = result.ok ? (await check(c)).status === 'ok' : false
+      const message = result.ok && nowFound ? `${c.label} was installed and is ready to use.` : result.message
       // Record first, then show as finished, so a finished job always has its audit entry.
-      await audit(actor, 'runtime.installFinished', key, { packageId: job.packageId, ok: done.ok, exitCode: res.exitCode }).catch(() => undefined)
-      Object.assign(job, { state: done.ok ? 'succeeded' : 'failed', finishedAt: new Date().toISOString(), message: done.message, outputTail: res.outputTail })
+      await audit(actor, 'runtime.installFinished', key, { packageId: job.packageId, ok: result.ok, exitCode: res.exitCode }).catch(() => undefined)
+      Object.assign(job, { state: result.ok ? 'succeeded' : 'failed', finishedAt: new Date().toISOString(), message, outputTail: res.outputTail })
     })
-  return { ok: true, job: { ...job } }
+  return { job, done }
+}
+
+// ── Program search path ──────────────────────────────────────────────────────
+
+/** Expands %NAME% with this program's environment (REG_EXPAND_SZ values). */
+function expandEnv(s: string): string {
+  return s.replace(/%([^%]+)%/g, (m, name: string) => {
+    const k = Object.keys(process.env).find((x) => x.toLowerCase() === name.toLowerCase())
+    return k ? (process.env[k] ?? m) : m
+  })
+}
+
+function regValue(output: string): string | null {
+  const m = /^\s*Path\s+REG_(?:EXPAND_)?SZ\s+(.*)$/im.exec(output)
+  return m ? m[1]!.trim() : null
+}
+
+/** Current PATH first (unchanged), then folders from Windows' saved machine and user path that are new. */
+export function mergePath(current: string, machine: string | null, user: string | null): string {
+  const norm = (d: string): string => d.trim().replace(/^"|"$/g, '').replace(/[\\/]+$/, '').toLowerCase()
+  const out = current.split(delimiter).filter(Boolean)
+  const seen = new Set(out.map(norm))
+  for (const d of [...(machine ?? '').split(delimiter), ...(user ?? '').split(delimiter)].map((x) => expandEnv(x.trim())).filter(Boolean)) {
+    if (!seen.has(norm(d))) {
+      seen.add(norm(d))
+      out.push(d)
+    }
+  }
+  return out.join(delimiter)
+}
+
+/** Adds program folders that installers saved for Windows to DDCC's own PATH (nothing is removed). */
+export async function refreshPath(): Promise<{ added: number }> {
+  const saved = hooks.savedPath
+    ? hooks.savedPath()
+    : { machine: regValue((await runAllowed('reg.pathMachine')).output), user: regValue((await runAllowed('reg.pathUser')).output) }
+  const key = Object.keys(process.env).find((k) => k.toLowerCase() === 'path') ?? 'PATH'
+  const before = process.env[key] ?? ''
+  const next = mergePath(before, saved.machine, saved.user)
+  process.env[key] = next
+  return { added: next.split(delimiter).length - before.split(delimiter).filter(Boolean).length }
+}
+
+// ── One-click setup ──────────────────────────────────────────────────────────
+
+const setupTokens = new Map<string, { actorId: string; keys: string[]; expires: number }>()
+const setupRuns: SetupRun[] = []
+
+/**
+ * What the one-click setup would install: needed programs (ticked) and optional ones that are missing or
+ * broken (not ticked). Node.js and npm are one install. Changes nothing.
+ */
+export async function setupPlan(actor: Actor): Promise<SetupPlan> {
+  const [runtimes, winget] = await Promise.all([Promise.all(CHECKS.map(check)), detectWinget()])
+  const items: SetupItem[] = []
+  const manual: SetupPlan['manual'] = []
+  const commands: Record<string, string> = {}
+  for (const r of runtimes) {
+    if (r.status === 'ok') continue
+    const fix = FIXES[r.key]
+    const nodeViaNvm = (r.key === 'node' || r.key === 'npm') && usesNvm(r.path ?? process.env['NVM_SYMLINK'] ?? null)
+    const why = !fix?.install ? (fix?.extra[0] ?? 'Install it from its download page.') : nodeViaNvm ? 'Node.js here is managed by nvm: run "nvm install lts" then "nvm use lts".' : !winget.available ? winget.note : null
+    if (why) {
+      // Optional tools nobody asked for are not listed as "to do by hand".
+      if (r.required) manual.push({ key: r.key, label: r.label, why })
+      continue
+    }
+    const install = fix!.install!
+    const existing = items.find((i) => FIXES[i.key]?.install === install)
+    if (existing) {
+      existing.required ||= r.required
+      if (!existing.label.includes(r.label)) existing.label = `${existing.label} (with ${r.label})`
+      continue
+    }
+    items.push({ key: r.key, label: r.label, packageId: INSTALLS[install], required: r.required, problem: problemText(r) })
+    commands[r.key] = installCommandLine(install)
+  }
+  items.sort((a, b) => Number(b.required) - Number(a.required))
+  let confirmToken: string | null = null
+  if (items.length) {
+    confirmToken = randomBytes(18).toString('base64url')
+    setupTokens.set(confirmToken, { actorId: actor.id, keys: items.map((i) => i.key), expires: Date.now() + TOKEN_LIFETIME_MS })
+  }
+  return { items, manual, confirmToken, commands }
+}
+
+/**
+ * Installs the chosen programs one after another after ONE confirmation (fresh one-time code from setupPlan,
+ * same administrator, only programs that plan offered, licence accepted).
+ */
+export async function startSetup(actor: Actor, req: Partial<SetupRequest> | undefined): Promise<StartSetupResult> {
+  const token = String(req?.confirmToken ?? '')
+  const grant = setupTokens.get(token)
+  if (!grant || grant.actorId !== actor.id) return { ok: false, error: 'Open the setup again and confirm: the confirmation is missing or not yours.' }
+  if (grant.expires < Date.now()) {
+    setupTokens.delete(token)
+    return { ok: false, error: 'The confirmation expired (5 minutes). Open the setup again.' }
+  }
+  const keys = Array.isArray(req?.keys) ? [...new Set(req.keys.map(String))] : []
+  if (!keys.length) return { ok: false, error: 'Tick at least one program to install.' }
+  if (keys.some((k) => !grant.keys.includes(k))) return { ok: false, error: 'That program was not in the setup you confirmed. Open the setup again.' }
+  if (req?.acceptLicence !== true) return { ok: false, error: 'Tick the box to accept the package licences first.' }
+  if (jobs.some((j) => j.state === 'running') || setupRuns[0]?.state === 'running') return { ok: false, error: 'An installation is still running. Wait for it to finish.' }
+  setupTokens.delete(token)
+  // Keep the plan's order (needed programs first).
+  const ordered = grant.keys.filter((k) => keys.includes(k))
+  const checks = ordered.map((k) => CHECKS.find((c) => c.key === k)!)
+  const run: SetupRun = {
+    id: randomBytes(8).toString('hex'),
+    state: 'running',
+    startedAt: new Date().toISOString(),
+    finishedAt: null,
+    steps: checks.map((c) => ({ key: c.key, label: c.label, state: 'waiting', message: '' })),
+    message: `Installing ${checks.length} program(s), one after another. Windows may ask for permission for each.`
+  }
+  setupRuns.unshift(run)
+  setupRuns.splice(5)
+  await audit(actor, 'runtime.setupStarted', 'setup', { programs: ordered })
+  void (async () => {
+    for (let i = 0; i < checks.length; i++) {
+      const c = checks[i]!
+      const step = run.steps[i]!
+      step.state = 'running'
+      step.message = 'Installing…'
+      const { job, done } = await launchJob(actor, c, FIXES[c.key]!.install!)
+      await done
+      step.state = job.state === 'succeeded' ? 'succeeded' : 'failed'
+      step.message = job.message
+    }
+    const ok = run.steps.filter((s) => s.state === 'succeeded').length
+    const failed = run.steps.length - ok
+    await audit(actor, 'runtime.setupFinished', 'setup', { installed: ok, failed }).catch(() => undefined)
+    Object.assign(run, {
+      state: 'finished',
+      finishedAt: new Date().toISOString(),
+      message: failed ? `${ok} of ${run.steps.length} installed. ${failed} did not install: see each line.` : `All ${ok} program(s) installed.`
+    })
+  })()
+  return { ok: true, run: { ...run, steps: run.steps.map((s) => ({ ...s })) } }
+}
+
+export function setupStatus(): SetupRun | null {
+  const r = setupRuns[0]
+  return r ? { ...r, steps: r.steps.map((s) => ({ ...s })) } : null
+}
+
+export function resetSetupForTest(): void {
+  if (process.env['DDCC_SMOKE_TEST'] !== '1') throw new Error('Only available in the smoke test.')
+  setupRuns.length = 0
+  setupTokens.clear()
 }
 
 export function listInstallJobs(): InstallJob[] {

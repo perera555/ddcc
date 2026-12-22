@@ -40,7 +40,7 @@ import { cleanupItems, exportStorageReport, startStorageScan, storageState } fro
 import { commitFiles, projectGit } from './git/git'
 import { checkComputer } from './system/computer-check'
 import { appOutput, appStatus, installApp, installPlan, openApp, projectRunStatus, runningOverview, saveRunSettings, startApp, startProject, stopAllApps, stopApp, stopEverything, stopProject } from './runner/app-runner'
-import { detectRuntimes, getFixPlan, listInstallJobs, openDownloadPage, startInstall } from './system/runtimes'
+import { detectRuntimes, getFixPlan, listInstallJobs, openDownloadPage, setupPlan, setupStatus, startInstall, startSetup } from './system/runtimes'
 import { inspectDatabases } from './database/inspector'
 import {
   addExternalDatabase,
@@ -4636,6 +4636,132 @@ async function smokeTestComputer(win: BrowserWindow): Promise<string[]> {
   return failures
 }
 
+/** Setup assistant step 2: one confirmation installs the chosen programs one after another (installs simulated). */
+async function smokeTestOneClick(win: BrowserWindow): Promise<string[]> {
+  const failures: string[] = []
+  const call = (channel: string, req?: unknown): Promise<any> =>
+    win.webContents.executeJavaScript(`window.ddcc.invoke(${JSON.stringify(channel)}, ${JSON.stringify(req ?? null)})`)
+  const expect = (cond: boolean, msg: string): void => {
+    if (!cond) failures.push(msg)
+  }
+  const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms))
+  const R = await import('./system/runtimes')
+  const { delimiter } = await import('node:path')
+  const pathKey = Object.keys(process.env).find((k) => k.toLowerCase() === 'path') ?? 'PATH'
+  const savedPath = process.env[pathKey] ?? ''
+  const order: string[] = []
+  let active = 0
+  let maxActive = 0
+  const status: Record<string, any> = {}
+  const setup = (): void => {
+    Object.assign(status, { node: 'missing', npm: 'missing', git: 'old', python: 'missing', php: 'missing', pnpm: 'ok', yarn: 'ok', java: 'ok', dotnet: 'ok', docker: 'ok' })
+    R.setRuntimeTestHooks({
+      status,
+      winget: true,
+      nvm: false,
+      savedPath: () => ({ machine: `${savedPath.split(delimiter)[0]}\\;C:\\ddcc-test-machine;%SystemRoot%\\ddcc-test-x`, user: 'C:\\DDCC-TEST-MACHINE\\;C:\\ddcc-test-user' }),
+      runInstall: async (id) => {
+        order.push(id)
+        active++
+        maxActive = Math.max(maxActive, active)
+        await sleep(400)
+        active--
+        if (id === 'install.git') return { ok: false, exitCode: 1, outputTail: 'simulated failure', error: 'winget ended with code 1.' }
+        if (id === 'install.node') Object.assign(status, { node: 'ok', npm: 'ok' })
+        if (id === 'install.python') status['python'] = 'ok'
+        return { ok: true, exitCode: 0, outputTail: 'simulated', error: null }
+      }
+    })
+  }
+  try {
+    const merged = R.mergePath('C:\\a;C:\\b\\', 'c:\\A\\;C:\\new;%SystemRoot%\\y', 'C:\\B;C:\\user')
+    expect(merged === `C:\\a;C:\\b\\;C:\\new;${process.env['SystemRoot']}\\y;C:\\user`, `mergePath wrong: ${merged}`)
+
+    R.resetSetupForTest()
+    setup()
+    await call('auth:logout')
+    await call('auth:login', { mode: 'user', login: 'expiring', password: 'Us3r-Passw0rd!' })
+    expect(!(await call('computerSetup:plan')).ok && !(await call('computerSetup:start', { confirmToken: 'x', keys: ['node'], acceptLicence: true })).ok, 'a user reached the setup')
+    await call('auth:logout')
+    await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+
+    R.setRuntimeTestHooks({ status, winget: false, nvm: false })
+    const noWinget = (await call('computerSetup:plan')).data
+    expect(noWinget?.items.length === 0 && noWinget.confirmToken === null && noWinget.manual.map((m: any) => m.key).join() === 'node,npm,git', `plan without winget wrong: ${JSON.stringify(noWinget)}`)
+    setup()
+
+    const plan = (await call('computerSetup:plan')).data
+    const items = (plan?.items ?? []).map((i: any) => `${i.key}:${i.required}`).join(',')
+    expect(items === 'node:true,git:true,python:false' && /npm/.test(plan.items[0].label) && plan.manual.length === 0 && !!plan.confirmToken, `plan wrong: ${items} ${JSON.stringify(plan?.manual)}`)
+    expect(/winget install --id OpenJS\.NodeJS\.LTS --exact --source winget/.test(plan?.commands?.node ?? ''), 'command not shown')
+    const start = async (req: any): Promise<any> => (await call('computerSetup:start', req)).data
+    expect(!(await start({ confirmToken: 'wrong', keys: ['node'], acceptLicence: true })).ok, 'wrong code accepted')
+    expect(!(await start({ confirmToken: plan.confirmToken, keys: ['node', 'docker'], acceptLicence: true })).ok, 'a program outside the plan accepted')
+    expect(!(await start({ confirmToken: plan.confirmToken, keys: ['node'], acceptLicence: false })).ok, 'started without licence acceptance')
+    expect(!(await start({ confirmToken: plan.confirmToken, keys: [], acceptLicence: true })).ok, 'started with nothing ticked')
+    const go = await start({ confirmToken: plan.confirmToken, keys: ['python', 'git', 'node'], acceptLicence: true })
+    expect(go?.ok && go.run.steps.map((x: any) => x.key).join() === 'node,git,python', `start wrong: ${JSON.stringify(go)}`)
+    expect(!(await start({ confirmToken: plan.confirmToken, keys: ['node'], acceptLicence: true })).ok, 'the confirmation code worked twice')
+    const plan2 = (await call('computerSetup:plan')).data
+    expect(!(await start({ confirmToken: plan2.confirmToken, keys: ['node'], acceptLicence: true })).ok, 'a second setup started while one was running')
+    let run: any = null
+    for (let i = 0; i < 60 && run?.state !== 'finished'; i++) {
+      await sleep(250)
+      run = (await call('computerSetup:status')).data
+    }
+    const steps = (run?.steps ?? []).map((x: any) => `${x.key}:${x.state}`).join(',')
+    expect(run?.state === 'finished' && steps === 'node:succeeded,git:failed,python:succeeded' && /2 of 3 installed/.test(run.message), `run wrong: ${steps} / ${run?.message}`)
+    expect(/ready to use/.test(run?.steps?.[0]?.message ?? ''), `node message wrong: ${run?.steps?.[0]?.message}`)
+    expect(order.join() === 'install.node,install.git,install.python' && maxActive === 1, `install order wrong: ${order.join()} max ${maxActive}`)
+    const now = (process.env[pathKey] ?? '').split(delimiter)
+    expect(now.slice(0, savedPath.split(delimiter).filter(Boolean).length).join(delimiter) === savedPath.split(delimiter).filter(Boolean).join(delimiter), 'existing PATH changed')
+    expect(now.includes('C:\\ddcc-test-machine') && now.includes('C:\\ddcc-test-user') && now.includes(`${process.env['SystemRoot']}\\ddcc-test-x`) && !now.includes('C:\\DDCC-TEST-MACHINE\\'), `PATH not refreshed: ${now.slice(-4).join(';')}`)
+    const prisma = (await import('./database/client')).getPrisma()
+    const audits = await prisma.auditLog.findMany({ where: { action: { in: ['runtime.setupStarted', 'runtime.setupFinished'] } } })
+    expect(audits.length >= 2, 'setup not in the audit log')
+
+    // UI: the System tab offers the setup; tick, accept, install.
+    process.env[pathKey] = savedPath
+    R.resetSetupForTest()
+    order.length = 0
+    setup()
+    await win.webContents.reload()
+    let shown: any = null
+    for (let i = 0; i < 240 && !shown; i++) {
+      await sleep(250)
+      shown = await win.webContents.executeJavaScript(`(() => {
+        const tab = [...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'System');
+        if (tab && !document.querySelector('[data-testid=system-panel]')) tab.click();
+        const open = document.querySelector('[data-testid=setup-open]');
+        if (open && !document.querySelector('[data-testid=setup-plan]')) { open.click(); return null; }
+        const n = document.querySelector('[data-testid=setup-item-node]');
+        if (!n) return null;
+        return { node: n.checked, python: document.querySelector('[data-testid=setup-item-python]')?.checked };
+      })()`)
+    }
+    expect(shown?.node === true && shown.python === false, `setup ticks wrong: ${JSON.stringify(shown)}`)
+    await sleep(400)
+    await win.webContents.executeJavaScript(`document.querySelector('[data-testid=setup-accept]').click()`)
+    await sleep(200)
+    await win.webContents.executeJavaScript(`document.querySelector('[data-testid=setup-start]').click()`)
+    let state = ''
+    for (let i = 0; i < 80 && state !== 'finished'; i++) {
+      await sleep(250)
+      state = await win.webContents.executeJavaScript(`document.querySelector('[data-testid=setup-run]')?.dataset.state ?? ''`)
+    }
+    const uiSteps = await win.webContents.executeJavaScript(`[...document.querySelectorAll('[data-testid^=setup-step-]')].map(e => e.dataset.testid.slice(11) + ':' + e.dataset.state).join(',')`)
+    expect(state === 'finished' && uiSteps === 'node:succeeded,git:failed' && order.join() === 'install.node,install.git', `UI setup wrong: ${state} ${uiSteps} ${order.join()}`)
+    await screenshot(win, 'one-click-setup')
+  } finally {
+    process.env[pathKey] = savedPath
+    R.setRuntimeTestHooks({})
+    R.resetSetupForTest()
+    await call('auth:logout')
+  }
+  console.log(`SMOKE_ONECLICK ${failures.length ? 'issues' : 'ok'}`)
+  return failures
+}
+
 /** Phase 4 step 4: loading project data (SQL files, Prisma migrations) with preview and approval. */
 async function smokeTestProjectData(win: BrowserWindow): Promise<string[]> {
   const failures: string[] = []
@@ -6832,6 +6958,7 @@ async function smokeTestDatabase(win: BrowserWindow): Promise<string[]> {
   if (restarted.state === 'running' && want('GitView')) failures.push(...(await smokeTestGitView(win)).map((f) => `git view: ${f}`))
   if (restarted.state === 'running' && want('GitCommit')) failures.push(...(await smokeTestGitCommit(win)).map((f) => `git commit: ${f}`))
   if (restarted.state === 'running' && want('Computer')) failures.push(...(await smokeTestComputer(win)).map((f) => `computer: ${f}`))
+  if (restarted.state === 'running' && want('OneClick')) failures.push(...(await smokeTestOneClick(win)).map((f) => `one-click setup: ${f}`))
 
   const stoppedAgain = await stopDatabase()
   if (stoppedAgain.state !== 'stopped') failures.push('database did not stop after restart')
@@ -7042,6 +7169,9 @@ function registerHandlers(): void {
   handle('runtimes:fixPlan', (req, { actor }) => getFixPlan(actor!, req))
   handle('runtimes:install', (req, { actor }) => startInstall(actor!, req))
   handle('runtimes:jobs', () => listInstallJobs())
+  handle('computerSetup:plan', (_req, { actor }) => setupPlan(actor!))
+  handle('computerSetup:start', (req, { actor }) => startSetup(actor!, req))
+  handle('computerSetup:status', () => setupStatus())
   handle('runtimes:openDownload', (req) => openDownloadPage(req))
   handle('db:centre', () => inspectDatabases())
   handle('dbs:list', () => listProjectDatabases())

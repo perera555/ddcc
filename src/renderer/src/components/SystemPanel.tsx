@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
 import { COMPUTER_OVERALL_TEXT, type ComputerCheck, type ComputerItemStatus } from '../../../shared/computer'
-import type { FixPlan, InstallJob, RuntimeInfo, RuntimeReport } from '../../../shared/runtimes'
+import type { FixPlan, InstallJob, RuntimeInfo, RuntimeReport, SetupPlan, SetupRun } from '../../../shared/runtimes'
 import { callBackend } from '../lib/backend'
 
 function StatusCell({ r }: { r: RuntimeInfo }) {
@@ -75,6 +75,141 @@ function ComputerCard(props: { refreshKey: number }) {
   )
 }
 
+/** Setup assistant step 2: one confirmation installs every chosen program, one after another. */
+function SetupCard(props: { refreshKey: number; onFinished: () => void }) {
+  const [plan, setPlan] = useState<SetupPlan | null>(null)
+  const [run, setRun] = useState<SetupRun | null>(null)
+  const [open, setOpen] = useState(false)
+  const [picked, setPicked] = useState<string[]>([])
+  const [accept, setAccept] = useState(false)
+  const [msg, setMsg] = useState<string | null>(null)
+  const [busy, setBusy] = useState(false)
+  const loadPlan = useCallback(async () => {
+    const [p, st] = await Promise.all([callBackend('computerSetup:plan'), callBackend('computerSetup:status')])
+    if (p.ok) {
+      setPlan(p.data)
+      setPicked(p.data.items.filter((i) => i.required).map((i) => i.key))
+    }
+    if (st.ok) setRun(st.data)
+  }, [])
+  useEffect(() => {
+    void loadPlan()
+  }, [loadPlan, props.refreshKey])
+  const running = run?.state === 'running'
+  const { onFinished } = props
+  useEffect(() => {
+    if (!running) return
+    const t = setInterval(() => {
+      void callBackend('computerSetup:status').then((r) => {
+        if (!r.ok) return
+        setRun(r.data)
+        if (r.data?.state === 'finished') onFinished()
+      })
+    }, 2000)
+    return () => clearInterval(t)
+  }, [running, onFinished])
+
+  const start = async (): Promise<void> => {
+    if (!plan?.confirmToken) return
+    setBusy(true)
+    setMsg(null)
+    const r = await callBackend('computerSetup:start', { confirmToken: plan.confirmToken, keys: picked, acceptLicence: accept })
+    setBusy(false)
+    if (!r.ok) return setMsg(r.error)
+    if (!r.data.ok) {
+      setMsg(r.data.error)
+      if (/expired|again/.test(r.data.error)) void loadPlan()
+      return
+    }
+    setRun(r.data.run)
+    setOpen(false)
+    setAccept(false)
+  }
+
+  const showRun = run && (running || Date.now() - new Date(run.finishedAt ?? run.startedAt).getTime() < 30 * 60 * 1000)
+  if (!plan) return null
+  if (!plan.items.length && !plan.manual.length && !showRun) return null
+  return (
+    <div className="rounded-lg border border-sky-500/40 bg-sky-500/10 p-4" data-testid="setup-card">
+      <div className="flex flex-wrap items-center gap-3">
+        <h3 className="mr-auto text-base font-semibold">Set up this computer</h3>
+        {plan.items.length > 0 && !running && !open && (
+          <button className="btn-primary text-sm" onClick={() => (setOpen(true), void loadPlan())} data-testid="setup-open">
+            Install what is missing ({plan.items.filter((i) => i.required).length || plan.items.length})
+          </button>
+        )}
+      </div>
+      {!open && !running && plan.items.length > 0 && (
+        <p className="mt-1 text-sm text-slate-300">
+          {plan.items.filter((i) => i.required).length
+            ? `Needed: ${plan.items.filter((i) => i.required).map((i) => i.label).join(', ')}. `
+            : ''}
+          One confirmation installs everything you tick, one after another; DDCC finds the new programs without a restart.
+        </p>
+      )}
+      {open && !running && (
+        <div className="mt-3 space-y-2 text-sm" data-testid="setup-plan">
+          {plan.items.map((i) => (
+            <label key={i.key} className="flex cursor-pointer items-start gap-2">
+              <input
+                type="checkbox"
+                className="mt-1"
+                checked={picked.includes(i.key)}
+                onChange={() => setPicked((p) => (p.includes(i.key) ? p.filter((x) => x !== i.key) : [...p, i.key]))}
+                data-testid={`setup-item-${i.key}`}
+              />
+              <span>
+                <span className="font-medium">{i.label}</span> {i.required ? <span className="text-amber-300">(needed)</span> : <span className="text-slate-400">(optional)</span>}
+                <span className="block text-xs text-slate-400">{i.problem}</span>
+              </span>
+            </label>
+          ))}
+          <details className="text-xs text-slate-400">
+            <summary className="cursor-pointer">Exact commands DDCC will run</summary>
+            <pre className="mt-1 overflow-auto whitespace-pre-wrap">{picked.map((k) => plan.commands[k]).join('\n')}</pre>
+          </details>
+          <label className="flex cursor-pointer items-start gap-2 text-xs">
+            <input type="checkbox" className="mt-0.5" checked={accept} onChange={(e) => setAccept(e.target.checked)} data-testid="setup-accept" />
+            I accept the licences of these packages (from the official winget source) and want DDCC to install them. Windows may ask for permission for each one.
+          </label>
+          <div className="flex gap-2">
+            <button className="btn-primary text-sm" disabled={busy || !accept || picked.length === 0} onClick={() => void start()} data-testid="setup-start">
+              {busy ? 'Starting…' : `Install ${picked.length} program(s)`}
+            </button>
+            <button className="btn-secondary text-sm" onClick={() => setOpen(false)}>
+              Cancel
+            </button>
+          </div>
+        </div>
+      )}
+      {plan.manual.length > 0 && (
+        <ul className="mt-2 space-y-1 text-xs text-amber-200" data-testid="setup-manual">
+          {plan.manual.map((m) => (
+            <li key={m.key}>
+              ! {m.label}: {m.why}
+            </li>
+          ))}
+        </ul>
+      )}
+      {showRun && run && (
+        <div className="mt-3 space-y-1 text-sm" data-testid="setup-run" data-state={run.state}>
+          <p className={run.state === 'running' ? 'text-sky-200' : run.steps.every((x) => x.state === 'succeeded') ? 'text-emerald-300' : 'text-amber-300'} data-testid="setup-run-message">
+            {run.message}
+          </p>
+          {run.steps.map((st) => (
+            <div key={st.key} className="flex gap-2" data-testid={`setup-step-${st.key}`} data-state={st.state}>
+              <span className="w-5">{st.state === 'succeeded' ? '✓' : st.state === 'failed' ? '✕' : st.state === 'running' ? '…' : '·'}</span>
+              <span className="w-28 shrink-0 font-medium">{st.label}</span>
+              <span className="text-xs text-slate-300">{st.message || 'Waiting'}</span>
+            </div>
+          ))}
+        </div>
+      )}
+      {msg && <p className="mt-2 text-sm text-red-300">{msg}</p>}
+    </div>
+  )
+}
+
 /** Tools on this computer, their health, and guided fixes that always ask first. */
 export default function SystemPanel() {
   const [report, setReport] = useState<RuntimeReport | null>(null)
@@ -99,6 +234,7 @@ export default function SystemPanel() {
   useEffect(() => {
     void scan()
   }, [scan])
+  const onSetupFinished = useCallback(() => void scan(), [scan])
 
   // While an install runs, follow its progress.
   const running = jobs.some((j) => j.state === 'running')
@@ -121,10 +257,11 @@ export default function SystemPanel() {
         </button>
       </div>
       <p className="text-sm text-slate-400">
-        DDCC reads version numbers with a fixed list of safe commands. It never installs or changes anything unless you confirm it in "How to fix".
+        DDCC reads version numbers with a fixed list of safe commands. It never installs or changes anything unless you confirm it (in "Set up this computer" or "How to fix").
         {report && ` Checked ${new Date(report.checkedAt).toLocaleTimeString()}: ${found} of ${report.runtimes.length} working.`}
       </p>
       <ComputerCard refreshKey={refreshKey} />
+      <SetupCard refreshKey={refreshKey} onFinished={onSetupFinished} />
       {error && (
         <p className="text-sm text-red-400" role="alert">
           {error}

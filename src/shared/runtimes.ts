@@ -89,3 +89,44 @@ export interface InstallJob {
 }
 
 export type StartInstallResult = { ok: true; job: InstallJob } | { ok: false; error: string }
+
+/** One program the one-click setup can install. */
+export interface SetupItem {
+  key: string
+  label: string
+  packageId: string
+  /** needed for everyday project work (ticked by default) */
+  required: boolean
+  /** why it is offered: missing, old or not working */
+  problem: string
+}
+
+export interface SetupPlan {
+  /** programs DDCC can install for you */
+  items: SetupItem[]
+  /** programs that need attention but must be installed by hand (and why) */
+  manual: Array<{ key: string; label: string; why: string }>
+  /** one-time confirmation code (5 minutes), null when there is nothing to install */
+  confirmToken: string | null
+  /** exact commands DDCC will run, one per program */
+  commands: Record<string, string>
+}
+
+export interface SetupRequest {
+  confirmToken: string
+  keys: string[]
+  acceptLicence: boolean
+}
+
+export interface SetupRun {
+  id: string
+  state: 'running' | 'finished'
+  startedAt: string
+  finishedAt: string | null
+  /** programs in install order */
+  steps: Array<{ key: string; label: string; state: 'waiting' | 'running' | 'succeeded' | 'failed'; message: string }>
+  /** summary when finished */
+  message: string
+}
+
+export type StartSetupResult = { ok: true; run: SetupRun } | { ok: false; error: string }

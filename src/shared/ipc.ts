@@ -5,7 +5,7 @@ import type { Entitlements, FreeAccessPolicy, SetPermissionsRequest } from './ac
 import type { ModuleKey, PlanErrors, PlanInput, PlanRow } from './plans'
 import type { UserDetailResult } from './user-detail'
 import type { AdminOverview, UserOverview } from './overview'
-import type { FixPlan, InstallJob, InstallRequest, RuntimeReport, StartInstallResult } from './runtimes'
+import type { FixPlan, InstallJob, InstallRequest, RuntimeReport, SetupPlan, SetupRequest, SetupRun, StartInstallResult, StartSetupResult } from './runtimes'
 import type { AuditPage, AuditQuery, FindingRow, ProjectScanRow, ScanRunResult, ScanSecretsResult, SecurityReport } from './security'
 import type { AddPartsInput, AddProjectInput, AddProjectResult, CloneJob, ApplyFixInput, CloneRequest, CodeCheckView, DataLoadInput, DataLoadResult, DataPreview, DataSourcesView, ProjectDetail, ProjectRow, RescanResult, ScanResult, StartCloneResult, UpdateAppInput, UpdateProjectInput } from './projects'
 import type { DatabaseCentreResult } from './databases'
@@ -218,6 +218,9 @@ export interface IpcContract {
   'me:markRead': { request: void; response: ActionResult }
   'system:runtimes': { request: void; response: RuntimeReport }
   'system:computer': { request: void; response: ComputerCheck }
+  'computerSetup:plan': { request: void; response: SetupPlan }
+  'computerSetup:start': { request: SetupRequest; response: StartSetupResult }
+  'computerSetup:status': { request: void; response: SetupRun | null }
   'projects:pickFolder': { request: void; response: string | null }
   'projects:scan': { request: { path: string }; response: ScanResult }
   'projects:add': { request: AddProjectInput; response: AddProjectResult }
@@ -381,6 +384,9 @@ export const IPC_ACCESS: Readonly<Record<IpcChannel, Access>> = {
   'me:markRead': 'signedIn',
   'system:runtimes': 'admin',
   'system:computer': 'admin',
+  'computerSetup:plan': 'admin',
+  'computerSetup:start': 'admin',
+  'computerSetup:status': 'admin',
   'projects:pickFolder': { module: 'projects' },
   'projects:scan': { module: 'projects' },
   'projects:add': { module: 'projects' },

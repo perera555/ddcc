@@ -21,7 +21,10 @@ const ALLOWED = {
   'java.version': { program: 'java', args: ['-version'] },
   'dotnet.version': { program: 'dotnet', args: ['--version'] },
   'docker.version': { program: 'docker', args: ['--version'] },
-  'winget.version': { program: 'winget', args: ['--version'] }
+  'winget.version': { program: 'winget', args: ['--version'] },
+  // Windows' saved program search path (read-only), so newly installed programs are found without restarting DDCC.
+  'reg.pathMachine': { program: 'reg', args: ['query', 'HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment', '/v', 'Path'] },
+  'reg.pathUser': { program: 'reg', args: ['query', 'HKCU\\Environment', '/v', 'Path'] }
 } as const
 
 /**

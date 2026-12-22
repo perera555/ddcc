@@ -134,6 +134,8 @@ export const ACTION_LABELS: Record<string, string> = {
   'database.externalAdded': 'Connected an external database',
   'runtime.installStarted': 'Started installing a tool',
   'runtime.installFinished': 'Tool installation finished',
+  'runtime.setupStarted': 'Started the one-click setup',
+  'runtime.setupFinished': 'One-click setup finished',
   'auth.login': 'Signed in',
   'auth.loginFailed': 'Failed sign-in attempt',
   'auth.registered': 'Registered',
