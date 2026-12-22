@@ -5,7 +5,7 @@ import { join, relative, resolve, sep } from 'node:path'
 import { app, BrowserWindow, dialog, safeStorage, type WebContents } from 'electron'
 import pg from 'pg'
 import type { ActionResult } from '../../shared/ipc'
-import type { BackupFileRow, BackupInspect, BackupRunResult, BackupSettingsInput, BackupsView, RestoreInput, RestoreResult } from '../../shared/backups'
+import { BACKUP_FREQUENCIES, DEFAULT_BACKUP_SCHEDULE, KEEP_MAX, type BackupFileRow, type BackupInspect, type BackupRunResult, type BackupSchedule, type BackupSettingsInput, type BackupsView, type RestoreInput, type RestoreResult } from '../../shared/backups'
 import type { Actor } from '../auth/auth-service'
 import { paths } from '../core/paths'
 import { getPrisma } from '../database/client'
@@ -64,6 +64,14 @@ async function settings(): Promise<Settings> {
   return { folder: typeof v.folder === 'string' ? v.folder : null, mode: v.mode === 'windows' ? 'windows' : 'password' }
 }
 
+/** A file name in `folder` that does not exist yet: base.ddccbak, base-2.ddccbak, … (two backups in one second). */
+function uniquePath(folder: string, base: string): string {
+  for (let i = 1; ; i++) {
+    const p = join(folder, `${base}${i === 1 ? '' : `-${i}`}.ddccbak`)
+    if (!existsSync(p) && !existsSync(`${p}.partial`)) return p
+  }
+}
+
 const stamp = (d: Date): string => d.toISOString().replace(/[-:]/g, '').replace('T', '-').slice(0, 15)
 
 /**
@@ -76,8 +84,7 @@ export async function writeDdccBackup(
 ): Promise<{ path: string; size: number; sha256: string; tables: Record<string, number>; files: number; encryption: 'password' | 'windows' }> {
   mkdirSync(opts.folder, { recursive: true })
   const now = new Date()
-  const path = join(opts.folder, `ddcc-${opts.reason === 'before-update' ? 'before-update' : 'backup'}-${stamp(now)}.ddccbak`)
-  if (existsSync(path)) throw new Error('A backup with this time already exists; try again in a moment.')
+  const path = uniquePath(opts.folder, `ddcc-${opts.reason === 'before-update' ? 'before-update' : 'backup'}-${stamp(now)}`)
   const { key, encryption } = await newKey(opts.mode, { password: opts.password, wrap })
   const client = new pg.Client({ ...config, application_name: 'DDCC backup' })
   await client.connect()
@@ -266,6 +273,8 @@ export async function backupsView(actor: Actor): Promise<BackupsView | null> {
     lastBackupAt: last?.createdAt.toISOString() ?? null,
     files: files.slice(0, 100),
     failures: history.filter((h) => !h.ok).slice(0, 5).map((h) => ({ at: h.createdAt.toISOString(), error: h.error ?? 'failed' })),
+    schedule: await getSchedule(),
+    nextRunAt: nextRun(await getSchedule(), await lastScheduled(), new Date())?.toISOString() ?? null,
     projectDatabases: await projectDatabaseRows(),
     projectFiles: await projectFileRows()
   }
@@ -359,8 +368,7 @@ async function writeProjectBackup(
 ): Promise<{ path: string; size: number; sha256: string; tables: Record<string, number>; notCovered: string[]; objects: Record<string, number>; encryption: 'password' | 'windows' }> {
   mkdirSync(opts.folder, { recursive: true })
   const now = new Date()
-  const path = join(opts.folder, `project-${db.database}-${stamp(now)}.ddccbak`)
-  if (existsSync(path)) throw new Error('A backup of this database with this time already exists; try again in a moment.')
+  const path = uniquePath(opts.folder, `project-${db.database}-${stamp(now)}`)
   const { key, encryption } = await newKey(opts.mode, { password: opts.password, wrap })
   const client = new pg.Client({ ...connectionConfig(db.database), application_name: 'DDCC backup' })
   await client.connect()
@@ -482,10 +490,9 @@ export async function runProjectFilesBackup(actor: Actor | null, req: { projectI
   const room = checkRoom(s.folder, plan.bytes)
   if (room) return { ok: false, error: room }
   const now = new Date()
-  const path = join(s.folder, `files-${project.slug}-${stamp(now)}.ddccbak`)
+  const path = uniquePath(s.folder, `files-${project.slug}-${stamp(now)}`)
   let writer: ReturnType<typeof openWriter> | null = null
   try {
-    if (existsSync(path)) throw new Error('A backup of this project with this time already exists; try again in a moment.')
     const { key, encryption } = await newKey(s.mode, { password: password ?? undefined, wrap })
     writer = openWriter(
       path,
@@ -937,4 +944,191 @@ export async function restoreDdccData(actor: Actor, path: string, password: stri
     safetyBackup: safety.path,
     keptAs
   }
+}
+
+// ── Schedules, keep-N, failure alerts, Security-centre status (Phase 16 step 5) ──
+
+const SCHEDULE_KEY = 'backup.schedule'
+
+export async function getSchedule(): Promise<BackupSchedule> {
+  const v = ((await getPrisma().setting.findUnique({ where: { key: SCHEDULE_KEY } }))?.value ?? {}) as Partial<BackupSchedule>
+  const d = DEFAULT_BACKUP_SCHEDULE
+  return {
+    frequency: (BACKUP_FREQUENCIES as readonly string[]).includes(String(v.frequency)) ? (v.frequency as BackupSchedule['frequency']) : d.frequency,
+    hour: Number.isInteger(v.hour) && Number(v.hour) >= 0 && Number(v.hour) <= 23 ? Number(v.hour) : d.hour,
+    projectDbs: typeof v.projectDbs === 'boolean' ? v.projectDbs : d.projectDbs,
+    projectFiles: typeof v.projectFiles === 'boolean' ? v.projectFiles : d.projectFiles,
+    keep: Number.isInteger(v.keep) && Number(v.keep) >= 0 && Number(v.keep) <= KEEP_MAX ? Number(v.keep) : d.keep
+  }
+}
+
+export async function saveSchedule(actor: Actor, req: Partial<BackupSchedule> | undefined): Promise<ActionResult> {
+  if (!isAdmin(actor)) return { ok: false, error: 'Only administrators manage backups.' }
+  const frequency = String(req?.frequency ?? '')
+  if (!(BACKUP_FREQUENCIES as readonly string[]).includes(frequency)) return { ok: false, error: 'Choose off, daily or weekly.' }
+  const hour = Number(req?.hour)
+  if (!Number.isInteger(hour) || hour < 0 || hour > 23) return { ok: false, error: 'Choose an hour between 0 and 23.' }
+  const keep = Number(req?.keep ?? 0)
+  if (!Number.isInteger(keep) || keep < 0 || keep > KEEP_MAX) return { ok: false, error: `Keep must be 0 (keep all) or a number up to ${KEEP_MAX}.` }
+  if (frequency !== 'off') {
+    const s = await settings()
+    if (!s.folder || (s.mode === 'password' && !savedPassword())) return { ok: false, error: 'Set up the backup folder and encryption first.' }
+  }
+  const value: BackupSchedule = { frequency: frequency as BackupSchedule['frequency'], hour, projectDbs: req?.projectDbs === true, projectFiles: req?.projectFiles === true, keep }
+  const prisma = getPrisma()
+  await prisma.$transaction([
+    prisma.setting.upsert({ where: { key: SCHEDULE_KEY }, create: { key: SCHEDULE_KEY, value: value as never }, update: { value: value as never } }),
+    prisma.auditLog.create({ data: { actorId: actor.id, action: 'backup.schedule', targetType: 'Setting', targetId: SCHEDULE_KEY, details: value as never } })
+  ])
+  return { ok: true }
+}
+
+/** The moment the current period's backup became due (daily: today at the hour, or yesterday before it). */
+function slotStart(s: BackupSchedule, now: Date): Date {
+  const slot = new Date(now)
+  slot.setHours(s.hour, 0, 0, 0)
+  if (slot > now) slot.setDate(slot.getDate() - 1)
+  return slot
+}
+
+/** Is a scheduled backup due? `last` = the last scheduled attempt for DDCC data (made or failed). */
+export function isDue(s: BackupSchedule, last: Date | null, now: Date): boolean {
+  if (s.frequency === 'off') return false
+  const slot = slotStart(s, now)
+  if (s.frequency === 'daily') return !last || last < slot
+  // Weekly: a week after the last one, from the chosen hour on.
+  return !last || (now.getTime() - last.getTime() >= 7 * 86400000 - 3600000 && now >= slot)
+}
+
+export function nextRun(s: BackupSchedule, last: Date | null, now: Date): Date | null {
+  if (s.frequency === 'off') return null
+  if (isDue(s, last, now)) return now
+  const next = slotStart(s, now)
+  next.setDate(next.getDate() + 1)
+  if (s.frequency === 'weekly' && last) {
+    const week = new Date(last.getTime() + 7 * 86400000 - 3600000)
+    if (week > next) {
+      const w = new Date(week)
+      w.setHours(s.hour, 0, 0, 0)
+      return w < week ? new Date(w.getTime() + 86400000) : w
+    }
+  }
+  return next
+}
+
+async function lastScheduled(): Promise<Date | null> {
+  return (await getPrisma().dataBackup.findFirst({ where: { kind: 'ddcc', reason: 'scheduled' }, orderBy: { createdAt: 'desc' }, select: { createdAt: true } }))?.createdAt ?? null
+}
+
+let scheduleBusy = false
+let scheduleTimer: ReturnType<typeof setInterval> | null = null
+
+/** Makes the scheduled backups that are due. One run at a time. `now` can be given by the tests. */
+export async function runDueBackups(now = new Date()): Promise<{ made: number; failed: number; pruned: number; ran: boolean }> {
+  const result = { made: 0, failed: 0, pruned: 0, ran: false }
+  if (scheduleBusy) return result
+  scheduleBusy = true
+  try {
+    const s = await getSchedule()
+    if (!isDue(s, await lastScheduled(), now)) return result
+    result.ran = true
+    const prisma = getPrisma()
+    const day = now.toISOString().slice(0, 10)
+    const { raiseAlert } = await import('../security/alerts')
+    const failed = async (kind: string, label: string, item: string, error: string, counts: Record<string, unknown>): Promise<void> => {
+      result.failed++
+      // A failure that stopped before writing anything still belongs in the history (and keeps the schedule from retrying every minute).
+      const recent = await prisma.dataBackup.findFirst({ where: { kind, reason: 'scheduled', createdAt: { gte: new Date(Date.now() - 10000) } }, orderBy: { createdAt: 'desc' } })
+      if (!recent || recent.ok) await prisma.dataBackup.create({ data: { kind, reason: 'scheduled', path: '', size: 0, sha256: '', encryption: (await settings()).mode, ok: false, error: error.slice(0, 400), counts: counts as never } })
+      await raiseAlert({ level: 'ERROR', title: `Backup failed: ${label}`, message: error, source: 'backups', dedupeKey: `backup-failed:${item}:${day}`, rule: 'backupFailed' })
+    }
+    const d = await runBackupNow(null, 'scheduled')
+    if (d.ok) result.made++
+    else await failed('ddcc', 'DDCC data', 'ddcc', d.error, {})
+    if (s.projectDbs) {
+      for (const db of await prisma.projectDatabase.findMany({ where: { kind: 'LOCAL', host: null }, orderBy: { label: 'asc' } })) {
+        const r = await runProjectBackup(null, { databaseId: db.id }, 'scheduled')
+        if (r.ok) result.made++
+        else await failed('project-db', `database ${db.database}`, `db:${db.id}`, r.error, { databaseId: db.id })
+      }
+    }
+    if (s.projectFiles) {
+      for (const p of await prisma.project.findMany({ orderBy: { name: 'asc' }, include: { apps: { select: { name: true, role: true, path: true } } } })) {
+        if (!projectRoots(p.rootPath, p.apps).length) continue
+        const r = await runProjectFilesBackup(null, { projectId: p.id }, 'scheduled')
+        if (r.ok) result.made++
+        else await failed('project-files', `files of ${p.name}`, `files:${p.id}`, r.error, { projectId: p.id })
+      }
+    }
+    if (s.keep > 0) result.pruned = await pruneScheduled(s.keep)
+    await prisma.auditLog.create({ data: { action: 'backup.scheduledRun', targetType: 'Backup', details: { made: result.made, failed: result.failed, pruned: result.pruned } } })
+    return result
+  } finally {
+    scheduleBusy = false
+  }
+}
+
+/**
+ * Keep-N (only when the administrator set it): removes the oldest SCHEDULED backup files of each item beyond
+ * the newest N. Never touches manual backups, safety backups, or files outside the backup folder.
+ */
+async function pruneScheduled(keep: number): Promise<number> {
+  const s = await settings()
+  if (!s.folder) return 0
+  const prisma = getPrisma()
+  const rows = await prisma.dataBackup.findMany({ where: { reason: 'scheduled', ok: true }, orderBy: { createdAt: 'desc' } })
+  const itemOf = (r: (typeof rows)[number]): string => {
+    const c = (r.counts ?? {}) as { databaseId?: string; projectId?: string }
+    return r.kind === 'project-db' ? `db:${c.databaseId}` : r.kind === 'project-files' ? `files:${c.projectId}` : 'ddcc'
+  }
+  const folder = resolve(s.folder).toLowerCase() + sep
+  const seen = new Map<string, number>()
+  const removed: string[] = []
+  for (const r of rows) {
+    if (!r.path || !existsSync(r.path) || !resolve(r.path).toLowerCase().startsWith(folder)) continue
+    const item = itemOf(r)
+    const n = (seen.get(item) ?? 0) + 1
+    seen.set(item, n)
+    if (n <= keep) continue
+    try {
+      unlinkSync(r.path)
+      removed.push(r.path.split(/[\\/]/).pop()!)
+      await prisma.dataBackup.update({ where: { id: r.id }, data: { error: `Removed by the keep-${keep} rule` } })
+    } catch {
+      // In use or read-only: try again next time.
+    }
+  }
+  if (removed.length) await prisma.auditLog.create({ data: { action: 'backup.pruned', targetType: 'Backup', details: { keep, files: removed } } })
+  return removed.length
+}
+
+export function startBackupScheduler(): void {
+  if (scheduleTimer || process.env['DDCC_SMOKE_TEST'] === '1') return
+  scheduleTimer = setInterval(() => void runDueBackups().catch((e) => console.error('[backup] scheduled run failed', e)), 5 * 60000)
+  scheduleTimer.unref()
+  setTimeout(() => void runDueBackups().catch(() => undefined), 90000).unref()
+}
+
+export function stopBackupScheduler(): void {
+  if (scheduleTimer) clearInterval(scheduleTimer)
+  scheduleTimer = null
+}
+
+/** The Security centre's "Backups" check, from real backups only. */
+export async function backupCheck(): Promise<{ status: 'ok' | 'warning' | 'problem' | 'info'; detail: string }> {
+  const s = await settings()
+  if (!s.folder) return { status: 'warning', detail: "Backups are not set up: DDCC's data is not backed up. Choose a folder in the Backups tab." }
+  const prisma = getPrisma()
+  const latest = await prisma.dataBackup.findFirst({ where: { kind: 'ddcc', reason: { in: ['manual', 'scheduled'] } }, orderBy: { createdAt: 'desc' } })
+  const lastOk = await prisma.dataBackup.findFirst({ where: { kind: 'ddcc', ok: true, reason: { in: ['manual', 'scheduled'] } }, orderBy: { createdAt: 'desc' } })
+  const sched = await getSchedule()
+  const enc = s.mode === 'password' ? 'encrypted with the backup password (AES-256-GCM; restorable on any computer)' : 'encrypted with Windows protection (only this computer and Windows account can open them)'
+  const plan = sched.frequency === 'off' ? 'No schedule (backups by hand).' : `Scheduled ${sched.frequency} from ${String(sched.hour).padStart(2, '0')}:00${sched.keep ? `, keeping the newest ${sched.keep}` : ''}.`
+  if (latest && !latest.ok) return { status: 'problem', detail: `The last backup of DDCC data failed (${latest.createdAt.toLocaleString()}): ${latest.error ?? 'unknown error'}` }
+  if (!existsSync(s.folder)) return { status: 'problem', detail: `The backup folder ${s.folder} cannot be found (drive removed?).` }
+  if (!lastOk) return { status: 'warning', detail: `No backup of DDCC data has been made yet. Backups are ${enc}. ${plan}` }
+  const days = Math.floor((Date.now() - lastOk.createdAt.getTime()) / 86400000)
+  if (days >= 8) return { status: 'warning', detail: `The last backup of DDCC data is ${days} days old. Backups are ${enc}. ${plan}` }
+  if (s.mode === 'windows') return { status: 'warning', detail: `Backups are ${enc}: they cannot be restored if this computer is lost. A backup password is safer. Last backup ${lastOk.createdAt.toLocaleString()}. ${plan}` }
+  return { status: 'ok', detail: `Backups are ${enc}. Last backup of DDCC data ${lastOk.createdAt.toLocaleString()}, checked after writing. ${plan}` }
 }

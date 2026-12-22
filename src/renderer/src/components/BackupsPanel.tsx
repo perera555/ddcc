@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
-import type { BackupFileRow, BackupInspect, BackupsView, RestoreTarget } from '../../../shared/backups'
+import type { BackupFileRow, BackupInspect, BackupSchedule, BackupsView, RestoreTarget } from '../../../shared/backups'
 import { callBackend } from '../lib/backend'
 
 const FIELD = 'rounded-md border border-slate-600 bg-slate-900 px-3 py-1.5 text-sm'
@@ -205,6 +205,8 @@ export default function BackupsPanel() {
           </div>
         </div>
       )}
+
+      {configured && <ScheduleCard view={view} onSaved={load} />}
 
       <div className="rounded-lg border border-slate-700 bg-slate-800" data-testid="backups-projects">
         <div className="border-b border-slate-700 px-4 py-2 font-semibold">Project databases</div>
@@ -565,6 +567,77 @@ function RestoreDialog({ file, view, onClose }: { file: BackupFileRow; view: Bac
           )}
         </div>
       </div>
+    </div>
+  )
+}
+
+/** Automatic backups: how often, from which hour, what is included, and how many scheduled ones to keep. */
+function ScheduleCard({ view, onSaved }: { view: BackupsView; onSaved: () => Promise<void> }) {
+  const [form, setForm] = useState<BackupSchedule>(view.schedule)
+  const [msg, setMsg] = useState<{ text: string; error?: boolean } | null>(null)
+  const [busy, setBusy] = useState(false)
+  useEffect(() => setForm(view.schedule), [view.schedule])
+  const dirty = JSON.stringify(form) !== JSON.stringify(view.schedule)
+  async function save(): Promise<void> {
+    setBusy(true)
+    const r = await callBackend('backups:schedule', form)
+    setBusy(false)
+    const ok = r.ok && r.data.ok
+    setMsg({ text: ok ? 'Schedule saved.' : r.ok ? (r.data as { error: string }).error : r.error, error: !ok })
+    if (ok) await onSaved()
+  }
+  return (
+    <div className="space-y-3 rounded-lg border border-slate-700 bg-slate-800 p-4" data-testid="backups-schedule">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="font-semibold">Automatic backups</span>
+        <span className="text-slate-400" data-testid="backups-next">
+          {view.nextRunAt ? `Next: ${new Date(view.nextRunAt).getTime() <= Date.now() + 60000 ? 'within a few minutes' : new Date(view.nextRunAt).toLocaleString()} (while DDCC is open)` : 'Off – backups are made by hand'}
+        </span>
+      </div>
+      <div className="flex flex-wrap items-center gap-3">
+        <select className={FIELD} value={form.frequency} onChange={(e) => setForm({ ...form, frequency: e.target.value as BackupSchedule['frequency'] })} data-testid="backups-frequency">
+          <option value="off">Off</option>
+          <option value="daily">Every day</option>
+          <option value="weekly">Every week</option>
+        </select>
+        <label className="flex items-center gap-2">
+          from
+          <select className={FIELD} value={form.hour} onChange={(e) => setForm({ ...form, hour: Number(e.target.value) })} data-testid="backups-hour">
+            {Array.from({ length: 24 }, (_, h) => (
+              <option key={h} value={h}>
+                {String(h).padStart(2, '0')}:00
+              </option>
+            ))}
+          </select>
+        </label>
+        <label className="flex items-center gap-2">
+          <input type="checkbox" checked={form.projectDbs} onChange={(e) => setForm({ ...form, projectDbs: e.target.checked })} data-testid="backups-include-dbs" />
+          project databases
+        </label>
+        <label className="flex items-center gap-2">
+          <input type="checkbox" checked={form.projectFiles} onChange={(e) => setForm({ ...form, projectFiles: e.target.checked })} data-testid="backups-include-files" />
+          project files
+        </label>
+        <label className="flex items-center gap-2">
+          keep the newest
+          <input type="number" min={0} max={365} className={`${FIELD} w-20`} value={form.keep} onChange={(e) => setForm({ ...form, keep: Math.max(0, Math.floor(Number(e.target.value) || 0)) })} data-testid="backups-keep" />
+          {form.keep === 0 ? '(0 = keep all)' : 'scheduled backups of each'}
+        </label>
+        <button className="btn-primary" disabled={busy || !dirty} onClick={() => void save()} data-testid="backups-schedule-save">
+          Save
+        </button>
+      </div>
+      {form.keep > 0 && (
+        <p className="text-xs text-amber-300">
+          Older scheduled backups beyond the newest {form.keep} of each are deleted from the backup folder. Backups made by hand and safety backups are never deleted.
+        </p>
+      )}
+      <p className="text-xs text-slate-500">DDCC must be open for a scheduled backup; if the computer was off at that hour, it runs as soon as DDCC is open again. A failed backup raises an alert (Security › Alerts).</p>
+      {msg && (
+        <p className={msg.error ? 'text-red-400' : 'text-emerald-300'} data-testid="backups-schedule-msg">
+          {msg.text}
+        </p>
+      )}
     </div>
   )
 }

@@ -9,7 +9,7 @@ import type { FixPlan, InstallJob, InstallRequest, RuntimeReport, StartInstallRe
 import type { AuditPage, AuditQuery, FindingRow, ProjectScanRow, ScanRunResult, ScanSecretsResult, SecurityReport } from './security'
 import type { AddPartsInput, AddProjectInput, AddProjectResult, CloneJob, ApplyFixInput, CloneRequest, CodeCheckView, DataLoadInput, DataLoadResult, DataPreview, DataSourcesView, ProjectDetail, ProjectRow, RescanResult, ScanResult, StartCloneResult, UpdateAppInput, UpdateProjectInput } from './projects'
 import type { DatabaseCentreResult } from './databases'
-import type { BackupInspect, BackupRunResult, BackupSettingsInput, BackupsView, RestoreInput, RestoreResult } from './backups'
+import type { BackupInspect, BackupRunResult, BackupSchedule, BackupSettingsInput, BackupsView, RestoreInput, RestoreResult } from './backups'
 import type { AlertCentre, AlertSettings } from './alerts'
 import type { ReportRequest, ReportResult } from './reports'
 import type { ToolKey, ToolsReport, ToolVerifyResult } from './tools'
@@ -239,6 +239,7 @@ export interface IpcContract {
   'backups:runFiles': { request: { projectId: string }; response: BackupRunResult }
   'backups:inspect': { request: { name: string; folder: 'backups' | 'safety'; password?: string }; response: BackupInspect }
   'backups:restore': { request: RestoreInput; response: RestoreResult }
+  'backups:schedule': { request: BackupSchedule; response: ActionResult }
   'backups:verify': { request: { name: string; folder: 'backups' | 'safety'; password?: string }; response: ActionResult & { tables?: number; rows?: number } }
   'security:report': { request: void; response: SecurityReport }
   'security:audit': { request: AuditQuery; response: AuditPage }
@@ -379,6 +380,7 @@ export const IPC_ACCESS: Readonly<Record<IpcChannel, Access>> = {
   'backups:runFiles': 'admin',
   'backups:inspect': 'admin',
   'backups:restore': 'admin',
+  'backups:schedule': 'admin',
   'backups:verify': 'admin',
   'security:report': 'admin',
   'security:audit': 'admin',

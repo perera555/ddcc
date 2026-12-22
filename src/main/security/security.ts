@@ -160,9 +160,8 @@ export async function securityReport(actor: Actor): Promise<SecurityReport> {
     },
     {
       key: 'backups',
-      label: 'Backup encryption',
-      status: 'info',
-      detail: 'Backups, and their encryption, come with Phase 16 (backup and recovery).'
+      label: 'Backups and their encryption',
+      ...(await (await import('../backup/ddcc-backup')).backupCheck())
     }
   ]
 

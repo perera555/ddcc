@@ -1,13 +1,14 @@
 // Security alerts and automatic check schedules (Phase 12 step 7).
 
-export type AlertRuleKey = 'siteDown' | 'sslExpiry' | 'domainExpiry' | 'dnsChange' | 'newSerious'
+export type AlertRuleKey = 'siteDown' | 'sslExpiry' | 'domainExpiry' | 'dnsChange' | 'newSerious' | 'backupFailed'
 
 export const ALERT_RULES: Array<{ key: AlertRuleKey; label: string; detail: string }> = [
   { key: 'siteDown', label: 'Website down / back up', detail: 'Once when a site stops answering, and once when it is back.' },
   { key: 'sslExpiry', label: 'SSL certificate problems', detail: 'Invalid certificate, or 14 / 7 days before it expires.' },
   { key: 'domainExpiry', label: 'Domain expiry', detail: '30 / 14 days before the domain expires, and when it has expired.' },
   { key: 'dnsChange', label: 'DNS changes', detail: 'Whenever DNS records differ from the previous check.' },
-  { key: 'newSerious', label: 'New critical or high findings', detail: 'Website checks, secrets in project files and package vulnerabilities.' }
+  { key: 'newSerious', label: 'New critical or high findings', detail: 'Website checks, secrets in project files and package vulnerabilities.' },
+  { key: 'backupFailed', label: 'Scheduled backup failed', detail: 'Once a day for each backup that could not be made.' }
 ]
 
 /** Minutes between automatic website checks; 0 = off. */
@@ -26,7 +27,7 @@ export interface AlertSettings {
 export const DEFAULT_ALERT_SETTINGS: AlertSettings = {
   websiteInterval: 0,
   projectInterval: 0,
-  rules: { siteDown: true, sslExpiry: true, domainExpiry: true, dnsChange: true, newSerious: true },
+  rules: { siteDown: true, sslExpiry: true, domainExpiry: true, dnsChange: true, newSerious: true, backupFailed: true },
   desktop: true
 }
 

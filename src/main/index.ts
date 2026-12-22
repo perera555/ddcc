@@ -33,7 +33,7 @@ import { addProject, addProjectFromParts, listCloneJobs, listProjects, pickFolde
 import { approveCommands, projectDetail, rescanProject, updateApp, updateProject } from './projects/project-details'
 import { dataLoad, dataPreview, dataSources } from './projects/project-data'
 import { applyFix, codeCheck, undoFix } from './projects/code-fixes'
-import { backupsView, pickBackupFolder, inspectBackup, restoreBackup, runBackupNow, runProjectBackup, runProjectFilesBackup, saveBackupSettings, verifyBackup } from './backup/ddcc-backup'
+import { backupsView, pickBackupFolder, inspectBackup, restoreBackup, runBackupNow, saveSchedule, startBackupScheduler, stopBackupScheduler, runProjectBackup, runProjectFilesBackup, saveBackupSettings, verifyBackup } from './backup/ddcc-backup'
 import { detectRuntimes, getFixPlan, listInstallJobs, openDownloadPage, startInstall } from './system/runtimes'
 import { inspectDatabases } from './database/inspector'
 import {
@@ -1576,7 +1576,8 @@ async function smokeTestSecurity(win: BrowserWindow): Promise<string[]> {
   for (const k of ['passwords', 'database', 'secrets', 'window', 'commands', 'project-scripts', 'env-files', 'roles', 'sessions']) {
     expect(check(k)?.status === 'ok', `security check ${k} not OK: ${JSON.stringify(check(k))}`)
   }
-  for (const k of ['secret-scan', 'dependencies', 'backups']) expect(check(k)?.status === 'info', `${k} should be marked as coming later`)
+  for (const k of ['secret-scan', 'dependencies']) expect(check(k)?.status === 'info', `${k} should be marked as coming later`)
+  expect(check('backups')?.status === 'warning' && /not set up/.test(check('backups').detail), `missing backups not reported: ${JSON.stringify(check('backups'))}`)
   expect(check('sign-in')?.status === 'warning' && /lockme/.test(check('sign-in').detail) && rep.failedLast24h >= 5, `sign-in lock not reported: ${JSON.stringify(check('sign-in'))}`)
   expect(rep?.locked.some((l: any) => l.login === 'lockme' && l.minutesLeft > 0), 'locked sign-in name not listed')
   const mine = rep?.sessions.find((s: any) => s.current)
@@ -3198,6 +3199,115 @@ async function smokeTestRestoreDdcc(win: BrowserWindow): Promise<string[]> {
   await call('auth:logout')
   fs.rmSync(base, { recursive: true, force: true })
   console.log(`SMOKE_RESTOREDDCC ${failures.length ? 'issues' : 'ok'}`)
+  return failures
+}
+
+/** Phase 16 step 5: scheduled backups, keep-N, failure alerts, Security-centre check. */
+async function smokeTestBackupSchedule(win: BrowserWindow): Promise<string[]> {
+  const failures: string[] = []
+  const call = (channel: string, req?: unknown): Promise<any> =>
+    win.webContents.executeJavaScript(`window.ddcc.invoke(${JSON.stringify(channel)}, ${JSON.stringify(req ?? null)})`)
+  const expect = (cond: boolean, msg: string): void => {
+    if (!cond) failures.push(msg)
+  }
+  const fs = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const prisma = (await import('./database/client')).getPrisma()
+  const bk = await import('./backup/ddcc-backup')
+  const fb = await import('./backup/file-backup')
+  const base = join(tmpdir(), `ddcc-schedule-${process.pid}`)
+  fs.rmSync(base, { recursive: true, force: true })
+  const folder = join(base, 'backups')
+  const PW = 'Backup-Passw0rd-2026'
+  const at = (days: number, h: number, m: number): Date => {
+    const d = new Date()
+    d.setDate(d.getDate() + days)
+    d.setHours(h, m, 0, 0)
+    return d
+  }
+  const ddccFiles = (): string[] => (fs.existsSync(folder) ? fs.readdirSync(folder).filter((n) => /^ddcc-backup-.*\.ddccbak$/.test(n)) : [])
+  const sec = async (): Promise<any> => (await call('security:report')).data?.checks.find((c: any) => c.key === 'backups')
+
+  await call('auth:logout')
+  await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+  expect((await call('backups:settings', { folder, mode: 'password', password: PW, confirmPassword: PW })).data?.ok === true, 'settings not saved')
+  await call('auth:logout')
+  await call('auth:login', { mode: 'user', login: 'expiring', password: 'Us3r-Passw0rd!' })
+  expect(!(await call('backups:schedule', { frequency: 'daily', hour: 0, projectDbs: false, projectFiles: false, keep: 0 })).ok, 'a user changed the backup schedule')
+  await call('auth:logout')
+  await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+  const save = async (v: Record<string, unknown>): Promise<any> => (await call('backups:schedule', { frequency: 'daily', hour: 0, projectDbs: false, projectFiles: false, keep: 0, ...v })).data
+  for (const bad of [{ frequency: 'hourly' }, { hour: 24 }, { hour: 1.5 }, { keep: -1 }, { keep: 366 }]) expect((await save(bad))?.ok === false, `bad schedule accepted: ${JSON.stringify(bad)}`)
+
+  // The schedule logic itself (local time).
+  const daily = { frequency: 'daily', hour: 2, projectDbs: false, projectFiles: false, keep: 0 } as const
+  const weekly = { ...daily, frequency: 'weekly' } as const
+  expect(!bk.isDue(daily, at(0, 2, 5), at(0, 9, 0)) && bk.isDue(daily, at(-1, 23, 0), at(0, 2, 1)) && !bk.isDue(daily, at(-1, 23, 0), at(0, 1, 59)) && bk.isDue(daily, null, at(0, 3, 0)), 'daily due logic wrong')
+  expect(!bk.isDue(weekly, at(-6, 2, 0), at(0, 9, 0)) && bk.isDue(weekly, at(-7, 2, 0), at(0, 2, 30)) && !bk.isDue({ ...daily, frequency: 'off' }, null, at(0, 9, 0)), 'weekly/off due logic wrong')
+  expect(bk.nextRun(daily, at(0, 2, 5), at(0, 9, 0))?.getTime() === at(1, 2, 0).getTime(), 'next run time wrong')
+
+  // A manual backup (never removed by keep-N).
+  const manual = (await call('backups:run')).data
+  // First scheduled run, with project databases and project files.
+  expect((await save({ projectDbs: true, projectFiles: true }))?.ok === true, 'schedule not saved')
+  const dbs = await prisma.projectDatabase.count({ where: { kind: 'LOCAL', host: null } })
+  const projects = (await prisma.project.findMany({ include: { apps: { select: { name: true, role: true, path: true } } } })).filter((p) => fb.projectRoots(p.rootPath, p.apps).length).length
+  const r1 = await bk.runDueBackups(at(0, 0, 30))
+  const alertsNow = (await prisma.notification.findMany({ where: { source: 'backups' } })).map((n) => n.message)
+  expect(r1.ran && r1.made === 1 + dbs + projects && r1.failed === 0, `first scheduled run wrong: ${JSON.stringify(r1)} expected ${1 + dbs + projects} ${JSON.stringify(alertsNow)}`)
+  expect((await prisma.dataBackup.count({ where: { reason: 'scheduled', ok: true, kind: 'project-db' } })) === dbs && (await prisma.dataBackup.count({ where: { reason: 'scheduled', ok: true, kind: 'project-files' } })) === projects, 'scheduled project backups not recorded')
+  expect(!(await bk.runDueBackups(at(0, 0, 40))).ran, 'scheduled backup ran twice in one day')
+
+  // Keep the newest 2 (DDCC data only from here on).
+  expect((await save({ keep: 2 }))?.ok === true, 'keep not saved')
+  for (const d of [1, 2, 3]) expect((await bk.runDueBackups(at(d, 0, 10))).ran, `day +${d} scheduled backup did not run`)
+  const left = ddccFiles()
+  const manualName = manual?.path ? manual.path.split(/[\\/]/).pop() : ''
+  expect(left.length === 3 && left.includes(manualName), `keep-2 wrong (2 scheduled + 1 manual expected): ${left}`)
+  expect((await prisma.auditLog.count({ where: { action: 'backup.pruned' } })) >= 1 && fs.readdirSync(folder).filter((n) => n.startsWith('project-')).length === dbs, 'pruning touched other backups or was not logged')
+
+  // A failed scheduled backup: alert once, Security centre shows a problem, no retry storm.
+  const away = join(base, 'moved-away')
+  fs.renameSync(folder, away)
+  const f1 = await bk.runDueBackups(at(4, 0, 10))
+  const f2 = await bk.runDueBackups(at(4, 0, 20))
+  const alerts = await prisma.notification.findMany({ where: { source: 'backups', title: 'Backup failed: DDCC data' } })
+  // (The test's clock jumps ahead of the real one, so the second call runs again; the alert must still come only once a day.)
+  expect(f1.ran && f1.failed === 1 && f2.failed === 1 && alerts.length === 1 && /cannot be found/.test(alerts[0]?.message ?? ''), `failure handling wrong: ${JSON.stringify([f1, f2, alerts.map((a) => a.message)])}`)
+  const bad = await sec()
+  expect(bad?.status === 'problem' && /failed/.test(bad.detail), `security check after failure wrong: ${JSON.stringify(bad)}`)
+  fs.renameSync(away, folder)
+  expect((await bk.runDueBackups(at(5, 0, 10))).made === 1, 'scheduled backup after the folder came back failed')
+  const good = await sec()
+  expect(good?.status === 'ok' && /backup password/.test(good.detail) && /Scheduled daily from 00:00, keeping the newest 2/.test(good.detail), `security check after success wrong: ${JSON.stringify(good)}`)
+
+  // UI: the schedule card shows the schedule and can turn it off.
+  await win.webContents.reload()
+  let ui: any = null
+  for (let i = 0; i < 360 && !ui?.done; i++) {
+    await new Promise((res) => setTimeout(res, 250))
+    ui = await win.webContents.executeJavaScript(`(() => {
+      const tab = [...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'Backups');
+      if (tab && !document.querySelector('[data-testid=backups-panel]')) tab.click();
+      const card = document.querySelector('[data-testid=backups-schedule]');
+      if (!card) return null;
+      const freq = card.querySelector('[data-testid=backups-frequency]');
+      const msg = card.querySelector('[data-testid=backups-schedule-msg]');
+      if (msg) return { done: true, msg: msg.textContent, next: card.querySelector('[data-testid=backups-next]')?.textContent, keep: card.querySelector('[data-testid=backups-keep]')?.value };
+      if (!window.__seen) { window.__seen = { freq: freq.value, keep: card.querySelector('[data-testid=backups-keep]').value, next: card.querySelector('[data-testid=backups-next]').textContent }; }
+      if (freq.value !== 'off') { const s = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set; s.call(freq, 'off'); freq.dispatchEvent(new Event('change', { bubbles: true })); return { step: 'off' }; }
+      const b = card.querySelector('[data-testid=backups-schedule-save]'); if (b && !b.disabled) b.click();
+      return { step: 'save' };
+    })()`)
+  }
+  const seen = await win.webContents.executeJavaScript('window.__seen')
+  expect(seen?.freq === 'daily' && seen.keep === '2' && /Next:/.test(seen.next) && /saved/.test(ui?.msg ?? '') && /Off/.test(ui.next), `schedule UI wrong: ${JSON.stringify([seen, ui])}`)
+  expect((await bk.getSchedule()).frequency === 'off', 'schedule not turned off from the screen')
+  await win.webContents.executeJavaScript(`document.querySelector('[data-testid=backups-schedule]')?.scrollIntoView({ block: 'center' })`)
+  await screenshot(win, 'backups-schedule')
+  await call('auth:logout')
+  fs.rmSync(base, { recursive: true, force: true })
+  console.log(`SMOKE_BACKUPSCHEDULE ${failures.length ? 'issues' : 'ok'}`)
   return failures
 }
 
@@ -5382,6 +5492,7 @@ async function smokeTestDatabase(win: BrowserWindow): Promise<string[]> {
   if (restarted.state === 'running') failures.push(...(await smokeTestFileBackup(win)).map((f) => `backup files: ${f}`))
   if (restarted.state === 'running') failures.push(...(await smokeTestRestore(win)).map((f) => `restore: ${f}`))
   if (restarted.state === 'running') failures.push(...(await smokeTestRestoreDdcc(win)).map((f) => `restore ddcc: ${f}`))
+  if (restarted.state === 'running') failures.push(...(await smokeTestBackupSchedule(win)).map((f) => `schedule: ${f}`))
 
   const stoppedAgain = await stopDatabase()
   if (stoppedAgain.state !== 'stopped') failures.push('database did not stop after restart')
@@ -5514,6 +5625,7 @@ function registerHandlers(): void {
   handle('backups:runFiles', (req, { actor }) => runProjectFilesBackup(actor!, req))
   handle('backups:inspect', (req, { actor }) => inspectBackup(actor!, req))
   handle('backups:restore', (req, { actor }) => restoreBackup(actor!, req))
+  handle('backups:schedule', (req, { actor }) => saveSchedule(actor!, req))
   handle('backups:verify', (req, { actor }) => verifyBackup(actor!, req))
   handle('security:report', (_req, { actor }) => securityReport(actor!))
   handle('security:audit', (req) => auditLog(req))
@@ -5586,6 +5698,7 @@ app.on('before-quit', (event) => {
   event.preventDefault()
   quitting = true
   stopScheduler()
+  stopBackupScheduler()
   stopPairing()
   stopSync()
   void stopDatabase().finally(() => app.quit())
@@ -5624,6 +5737,8 @@ if (!app.requestSingleInstanceLock()) {
     createWindow()
     // Start the database in the background: the window opens even if it fails.
     void startDatabase()
+    // Scheduled backups (only when turned on in the Backups tab).
+    startBackupScheduler()
     // Automatic website and project checks (only when turned on in Security > Alerts & schedules).
     startScheduler({
       checkWebsite: (id) => checkWebsite(null, { id }),

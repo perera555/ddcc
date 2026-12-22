@@ -47,6 +47,9 @@ export interface BackupsView {
     /** What the last backup could not include (e.g. row-level security policies). */
     notCovered: string[]
   }>
+  schedule: BackupSchedule
+  /** When the next scheduled backup is due (null = schedule off). */
+  nextRunAt: string | null
   projectFiles: Array<{
     id: string
     name: string
@@ -116,3 +119,20 @@ export interface RestoreInput {
 export type RestoreResult =
   | { ok: true; message: string; safetyBackup: string | null; keptAs: string | null; tables?: number; rows?: number; files?: number }
   | { ok: false; error: string }
+
+export const BACKUP_FREQUENCIES = ['off', 'daily', 'weekly'] as const
+/** The most scheduled backups that can be kept per item; 0 = keep all. */
+export const KEEP_MAX = 365
+
+export interface BackupSchedule {
+  frequency: (typeof BACKUP_FREQUENCIES)[number]
+  /** Hour of the day (local time, 0–23) from which the backup is due. */
+  hour: number
+  /** Also back up every project database on DDCC's server / every project's files. */
+  projectDbs: boolean
+  projectFiles: boolean
+  /** Keep only the newest N scheduled backups of each item (0 = keep all). Manual and safety backups are never removed. */
+  keep: number
+}
+
+export const DEFAULT_BACKUP_SCHEDULE: BackupSchedule = { frequency: 'off', hour: 2, projectDbs: false, projectFiles: false, keep: 0 }
