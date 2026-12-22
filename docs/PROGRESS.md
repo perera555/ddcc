@@ -266,4 +266,4 @@ Rules from the user's plan: official platform APIs only, following each platform
 - Fixed: two garbled characters in the setup wizard ("·" and "…"), caused by a PowerShell edit. Source files must be edited with UTF-8-safe tools only.
 
 ## Next step
-The 3D style for all pages – the user chose "raised cards" (layered shadows, light top edge, soft gradients, slight lift on hover). Later: try backup/restore and local hosting on the real installation; Phase 7 with a second real computer; Phases 5, 9–11, 13–15, 17, 18.
+The "raised cards" 3D style is applied to all pages (2026-12-22, `src/renderer/src/index.css`: layered shadows, light top edge, gradient buttons, pressed-in fields, small cards lift on hover; off when Windows asks for reduced motion). Next candidates: Phase 11 (capacity), Phase 13 (public deployment), Phase 9 (GitHub), Phase 10 (build centre), Phase 5 (multi-app), Phases 14–15, 17; Phase 18 later. Still to try on the real installation: backup/restore, local hosting; Phase 7 with a second real computer.
