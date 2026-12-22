@@ -10,6 +10,7 @@ import type { AuditPage, AuditQuery, FindingRow, ProjectScanRow, ScanRunResult, 
 import type { AddPartsInput, AddProjectInput, AddProjectResult, CloneJob, ApplyFixInput, CloneRequest, CodeCheckView, DataLoadInput, DataLoadResult, DataPreview, DataSourcesView, ProjectDetail, ProjectRow, RescanResult, ScanResult, StartCloneResult, UpdateAppInput, UpdateProjectInput } from './projects'
 import type { DatabaseCentreResult } from './databases'
 import type { BackupInspect, BackupRunResult, BackupSchedule, BackupSettingsInput, BackupsView, RestoreInput, RestoreResult } from './backups'
+import type { ComputerCheck } from './computer'
 import type { GitCommitRequest, GitCommitResult, GitProjectView } from './git'
 import type { CleanupRequest, CleanupResult, ResourceLimits, ResourcesView, StorageScanState } from './resources'
 import type { InstallInput, InstallPlan, ProjectRun, RunningApp, RunningOverview, RunSettingsInput } from './runner'
@@ -216,6 +217,7 @@ export interface IpcContract {
   'me:overview': { request: void; response: UserOverview }
   'me:markRead': { request: void; response: ActionResult }
   'system:runtimes': { request: void; response: RuntimeReport }
+  'system:computer': { request: void; response: ComputerCheck }
   'projects:pickFolder': { request: void; response: string | null }
   'projects:scan': { request: { path: string }; response: ScanResult }
   'projects:add': { request: AddProjectInput; response: AddProjectResult }
@@ -378,6 +380,7 @@ export const IPC_ACCESS: Readonly<Record<IpcChannel, Access>> = {
   'me:overview': 'signedIn',
   'me:markRead': 'signedIn',
   'system:runtimes': 'admin',
+  'system:computer': 'admin',
   'projects:pickFolder': { module: 'projects' },
   'projects:scan': { module: 'projects' },
   'projects:add': { module: 'projects' },

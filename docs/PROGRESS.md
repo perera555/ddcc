@@ -15,9 +15,18 @@ _Last updated: 2026-12-20_
 | 16 – Backup and recovery | ✅ All steps done (2026-12-22). Not yet tried on the real installation (only in the automated tests) |
 | 6 – Local hosting | ✅ All 4 steps done (2026-12-22). Not yet tried with a real project |
 | 11 – Capacity and resource manager | ✅ All 4 steps done (2026-12-22). Not yet tried with real projects |
-| 9 – GitHub and version control | 🟡 In progress – steps 1–2 of 5 done (2026-12-22) |
+| 9 – GitHub and version control | 🟡 In progress – steps 1–2 of 5 done (2026-12-22); paused for the setup assistant (user: "setup first") |
+| Setup assistant (user request 2026-12-22; extends Phases 2–4) | 🟡 In progress – step 1 of 4 done |
 | 5, 10, 13–15, 17 | ⬜ Not started |
 | 18 – Digital Marketing & Promotion Centre (added by the user 2026-12-20; to be done after the security steps) | ⬜ Planned |
+
+### Setup assistant steps (small pieces) – customers should not have to install anything by hand
+| # | Step | Status |
+|---|---|---|
+| 1 | Computer check (System tab): Windows version, 64-bit, memory, processor, free space on DDCC's data drive, winget, Node.js/npm/Git – minimum and recommended, verdict ready / limited / setup / not ready | ✅ Done – smoke test "COMPUTER" |
+| 2 | One-click setup: one confirmation installs every missing needed program in turn (winget, allowlisted packages); PATH re-read afterwards so no restart is needed | ⬜ |
+| 3 | Project ready-to-run: what the project needs (runtimes, database), install what is missing, database settings (DATABASE_URL etc.) given to the app automatically when it starts | ⬜ |
+| 4 | MySQL / MariaDB projects: database server installed and the project database created the same way | ⬜ |
 
 ### Phase 9 steps (small pieces) – GitHub and version control
 Uses the Git already installed on the computer (no paid GitHub account needed). Administrator only. Never overwrites local changes; never force-pushes; repository hooks and settings that would run programs are switched off or refused.
@@ -287,4 +296,4 @@ Rules from the user's plan: official platform APIs only, following each platform
 - Fixed: two garbled characters in the setup wizard ("·" and "…"), caused by a PowerShell edit. Source files must be edited with UTF-8-safe tools only.
 
 ## Next step
-Phase 9 in progress: next is step 3 (branches). Then (user request 2026-12-22): a setup assistant – computer minimum requirements, one-click install of everything missing, per-project readiness (runtimes, database, settings filled in automatically). Other candidates after it: Phase 13 (public deployment), Phase 10 (build centre), Phase 5 (multi-app), Phases 14–15, 17; Phase 18 later. Testing rule (user, 2026-12-22): full smoke suite once per finished phase, then push; per step typecheck + DDCC_SMOKE_ONLY=<groups>. Still to try on the real installation: backup/restore, local hosting, storage cleanup; Phase 7 with a second real computer.
+Setup assistant in progress (user chose it before the rest of Phase 9): next is step 2 (one-click setup). Then Phase 9 step 3 (branches). Other candidates after it: Phase 13 (public deployment), Phase 10 (build centre), Phase 5 (multi-app), Phases 14–15, 17; Phase 18 later. Testing rule (user, 2026-12-22): full smoke suite once per finished phase, then push; per step typecheck + DDCC_SMOKE_ONLY=<groups>. Still to try on the real installation: backup/restore, local hosting, storage cleanup; Phase 7 with a second real computer.

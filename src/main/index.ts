@@ -38,6 +38,7 @@ import { resourcesView, startResourceMonitor, stopResourceMonitor } from './reso
 import { saveResourceLimits } from './resources/resource-alerts'
 import { cleanupItems, exportStorageReport, startStorageScan, storageState } from './resources/storage'
 import { commitFiles, projectGit } from './git/git'
+import { checkComputer } from './system/computer-check'
 import { appOutput, appStatus, installApp, installPlan, openApp, projectRunStatus, runningOverview, saveRunSettings, startApp, startProject, stopAllApps, stopApp, stopEverything, stopProject } from './runner/app-runner'
 import { detectRuntimes, getFixPlan, listInstallJobs, openDownloadPage, startInstall } from './system/runtimes'
 import { inspectDatabases } from './database/inspector'
@@ -4575,6 +4576,66 @@ async function smokeTestGitCommit(win: BrowserWindow): Promise<string[]> {
   return failures
 }
 
+/** Setup assistant step 1: this computer against DDCC's minimum and recommended requirements. */
+async function smokeTestComputer(win: BrowserWindow): Promise<string[]> {
+  const failures: string[] = []
+  const call = (channel: string, req?: unknown): Promise<any> =>
+    win.webContents.executeJavaScript(`window.ddcc.invoke(${JSON.stringify(channel)}, ${JSON.stringify(req ?? null)})`)
+  const expect = (cond: boolean, msg: string): void => {
+    if (!cond) failures.push(msg)
+  }
+  const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms))
+  const C = await import('./system/computer-check')
+  const { totalmem } = await import('node:os')
+
+  const good: import('./system/computer-check').ComputerFacts = {
+    windowsBuild: 26200, arch: 'x64', memoryGB: 16, logicalCpus: 8, cpuModel: 'Test CPU', dataDrive: 'C:', freeGB: 100, winget: true,
+    tools: [{ label: 'Node.js', status: 'ok', version: '24.1.0' }, { label: 'Git', status: 'ok', version: '2.49.0' }]
+  }
+  const j = (f: Partial<typeof good>): string => C.judgeComputer({ ...good, ...f }).overall
+  expect(j({}) === 'ready', 'good computer not ready')
+  expect(j({ memoryGB: 6 }) === 'limited' && j({ logicalCpus: 2 }) === 'limited' && j({ freeGB: 12 }) === 'limited' && j({ winget: false }) === 'limited' && j({ windowsBuild: 19041 }) === 'limited', 'below-recommendation not "limited"')
+  expect(j({ tools: [{ label: 'Git', status: 'missing', version: null }] }) === 'setup', 'missing tool not "setup"')
+  expect(j({ memoryGB: 2 }) === 'notReady' && j({ freeGB: 3 }) === 'notReady' && j({ windowsBuild: 17134 }) === 'notReady' && j({ arch: 'ia32' }) === 'notReady' && j({ logicalCpus: 1 }) === 'notReady', 'below-minimum not "notReady"')
+  expect(j({ memoryGB: 2, tools: [{ label: 'Git', status: 'missing', version: null }] }) === 'notReady', 'minimum failure must win over setup')
+
+  await call('auth:logout')
+  await call('auth:login', { mode: 'user', login: 'expiring', password: 'Us3r-Passw0rd!' })
+  expect(!(await call('system:computer')).ok, 'a user read the computer check')
+  await call('auth:logout')
+  await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+  const real = (await call('system:computer')).data
+  const keys = (real?.items ?? []).map((i: any) => i.key).join(',')
+  expect(/^windows,arch,memory,cpu,disk,winget,tool-/.test(keys) && /tool-git/.test(keys) && /tool-nodejs/.test(keys), `items wrong: ${keys}`)
+  const mem = real?.items.find((i: any) => i.key === 'memory')
+  expect(mem && Math.abs(parseFloat(mem.value) - totalmem() / 1024 ** 3) < 1, `memory wrong: ${mem?.value}`)
+  expect(['ready', 'limited', 'setup', 'notReady'].includes(real?.overall) && !!real?.computerName, `overall wrong: ${real?.overall}`)
+
+  C.setComputerTestFacts({ memoryGB: 2 })
+  const low = (await call('system:computer')).data
+  expect(low?.overall === 'notReady' && low.items.find((i: any) => i.key === 'memory')?.status === 'fail', `low memory not refused: ${low?.overall}`)
+
+  // UI: the System tab shows the verdict and the failing line.
+  await win.webContents.reload()
+  let ui: any = null
+  for (let i = 0; i < 240 && !ui; i++) {
+    await sleep(250)
+    ui = await win.webContents.executeJavaScript(`(() => {
+      const tab = [...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'System');
+      if (tab && !document.querySelector('[data-testid=system-panel]')) tab.click();
+      const c = document.querySelector('[data-testid=computer-check]');
+      if (!c) return null;
+      return { overall: c.dataset.overall, text: c.querySelector('[data-testid=computer-overall]').textContent, mem: c.querySelector('[data-testid=computer-item-memory]')?.dataset.status };
+    })()`)
+  }
+  expect(ui?.overall === 'notReady' && /below DDCC/.test(ui.text) && ui.mem === 'fail', `UI wrong: ${JSON.stringify(ui)}`)
+  await screenshot(win, 'computer-check')
+  C.setComputerTestFacts(null)
+  await call('auth:logout')
+  console.log(`SMOKE_COMPUTER ${failures.length ? 'issues' : 'ok'}`)
+  return failures
+}
+
 /** Phase 4 step 4: loading project data (SQL files, Prisma migrations) with preview and approval. */
 async function smokeTestProjectData(win: BrowserWindow): Promise<string[]> {
   const failures: string[] = []
@@ -6770,6 +6831,7 @@ async function smokeTestDatabase(win: BrowserWindow): Promise<string[]> {
   if (restarted.state === 'running' && want('Cleanup')) failures.push(...(await smokeTestCleanup(win)).map((f) => `cleanup: ${f}`))
   if (restarted.state === 'running' && want('GitView')) failures.push(...(await smokeTestGitView(win)).map((f) => `git view: ${f}`))
   if (restarted.state === 'running' && want('GitCommit')) failures.push(...(await smokeTestGitCommit(win)).map((f) => `git commit: ${f}`))
+  if (restarted.state === 'running' && want('Computer')) failures.push(...(await smokeTestComputer(win)).map((f) => `computer: ${f}`))
 
   const stoppedAgain = await stopDatabase()
   if (stoppedAgain.state !== 'stopped') failures.push('database did not stop after restart')
@@ -6876,6 +6938,7 @@ function registerHandlers(): void {
   handle('me:overview', (_req, { actor }) => userOverview(actor!))
   handle('me:markRead', (_req, { actor }) => markNotificationsRead(actor!, false))
   handle('system:runtimes', () => detectRuntimes())
+  handle('system:computer', () => checkComputer())
   handle('projects:pickFolder', (_req, { event }) => pickFolder(event.sender))
   handle('projects:scan', (req) => scanProject(req))
   handle('projects:add', (req, { actor }) => addProject(actor!, req))

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
+import { COMPUTER_OVERALL_TEXT, type ComputerCheck, type ComputerItemStatus } from '../../../shared/computer'
 import type { FixPlan, InstallJob, RuntimeInfo, RuntimeReport } from '../../../shared/runtimes'
 import { callBackend } from '../lib/backend'
 
@@ -9,6 +10,71 @@ function StatusCell({ r }: { r: RuntimeInfo }) {
   return r.required ? <span className="text-amber-300">! Not found (needed)</span> : <span className="text-slate-400">— Not found (optional)</span>
 }
 
+const ITEM_STYLE: Record<ComputerItemStatus, [string, string]> = {
+  ok: ['✓', 'text-emerald-300'],
+  low: ['!', 'text-amber-300'],
+  todo: ['↓', 'text-sky-300'],
+  fail: ['✕', 'text-red-300']
+}
+
+/** Setup assistant step 1: this computer against DDCC's minimum and recommended requirements. */
+function ComputerCard(props: { refreshKey: number }) {
+  const [c, setC] = useState<ComputerCheck | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  useEffect(() => {
+    void callBackend('system:computer').then((r) => (r.ok ? (setC(r.data), setError(null)) : setError(r.error)))
+  }, [props.refreshKey])
+  if (error) return <p className="text-sm text-red-400">{error}</p>
+  if (!c) return <p className="text-sm text-slate-400">Checking this computer…</p>
+  const tone =
+    c.overall === 'ready'
+      ? 'border-emerald-500/40 bg-emerald-500/10'
+      : c.overall === 'notReady'
+        ? 'border-red-500/50 bg-red-500/10'
+        : c.overall === 'setup'
+          ? 'border-sky-500/40 bg-sky-500/10'
+          : 'border-amber-500/40 bg-amber-500/10'
+  return (
+    <div className={`rounded-lg border p-4 ${tone}`} data-testid="computer-check" data-overall={c.overall}>
+      <div className="flex flex-wrap items-baseline gap-2">
+        <h3 className="text-base font-semibold">This computer: {c.computerName}</h3>
+        <span className="text-sm" data-testid="computer-overall">
+          {COMPUTER_OVERALL_TEXT[c.overall]}
+        </span>
+      </div>
+      <div className="mt-3 overflow-x-auto">
+        <table className="w-full text-left text-sm">
+          <thead className="text-xs text-slate-400 uppercase">
+            <tr>
+              <th className="py-1 pr-3">Check</th>
+              <th className="py-1 pr-3">This computer</th>
+              <th className="py-1 pr-3">Minimum</th>
+              <th className="py-1 pr-3">Recommended</th>
+              <th className="py-1">What it means</th>
+            </tr>
+          </thead>
+          <tbody>
+            {c.items.map((i) => (
+              <tr key={i.key} className="border-t border-slate-700/60" data-testid={`computer-item-${i.key}`} data-status={i.status}>
+                <td className="py-1.5 pr-3 font-medium">
+                  <span className={ITEM_STYLE[i.status][1]}>{ITEM_STYLE[i.status][0]}</span> {i.label}
+                </td>
+                <td className="py-1.5 pr-3">{i.value}</td>
+                <td className="py-1.5 pr-3 text-slate-400">{i.minimum}</td>
+                <td className="py-1.5 pr-3 text-slate-400">{i.recommended}</td>
+                <td className={`py-1.5 text-xs ${i.status === 'ok' ? 'text-slate-400' : ITEM_STYLE[i.status][1]}`}>{i.note}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      <p className="mt-2 text-xs text-slate-500">
+        Customers do not install a database: PostgreSQL comes inside DDCC. Each computer that runs DDCC checks itself here.
+      </p>
+    </div>
+  )
+}
+
 /** Tools on this computer, their health, and guided fixes that always ask first. */
 export default function SystemPanel() {
   const [report, setReport] = useState<RuntimeReport | null>(null)
@@ -16,9 +82,11 @@ export default function SystemPanel() {
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [fixing, setFixing] = useState<string | null>(null)
+  const [refreshKey, setRefreshKey] = useState(0)
 
   const scan = useCallback(async () => {
     setBusy(true)
+    setRefreshKey((k) => k + 1)
     const [r, j] = await Promise.all([callBackend('system:runtimes'), callBackend('runtimes:jobs')])
     setBusy(false)
     if (r.ok) {
@@ -47,7 +115,7 @@ export default function SystemPanel() {
   return (
     <section className="w-full max-w-6xl space-y-5" data-testid="system-panel">
       <div className="flex items-center gap-3">
-        <h2 className="mr-auto text-xl font-semibold">Runtimes on this computer</h2>
+        <h2 className="mr-auto text-xl font-semibold">This computer and its programs</h2>
         <button className="btn-secondary text-xs" onClick={() => void scan()} disabled={busy}>
           {busy ? 'Checking…' : 'Check again'}
         </button>
@@ -56,6 +124,7 @@ export default function SystemPanel() {
         DDCC reads version numbers with a fixed list of safe commands. It never installs or changes anything unless you confirm it in "How to fix".
         {report && ` Checked ${new Date(report.checkedAt).toLocaleTimeString()}: ${found} of ${report.runtimes.length} working.`}
       </p>
+      <ComputerCard refreshKey={refreshKey} />
       {error && (
         <p className="text-sm text-red-400" role="alert">
           {error}
