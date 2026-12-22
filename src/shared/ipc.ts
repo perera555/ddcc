@@ -11,6 +11,7 @@ import type { AddPartsInput, AddProjectInput, AddProjectResult, CloneJob, ApplyF
 import type { DatabaseCentreResult } from './databases'
 import type { BackupInspect, BackupRunResult, BackupSchedule, BackupSettingsInput, BackupsView, RestoreInput, RestoreResult } from './backups'
 import type { ComputerCheck } from './computer'
+import type { MariaInstallPlan, MariaStatus } from './mariadb'
 import type { GitCommitRequest, GitCommitResult, GitProjectView } from './git'
 import type { CleanupRequest, CleanupResult, ResourceLimits, ResourcesView, StorageScanState } from './resources'
 import type { InstallInput, InstallPlan, ProjectRun, RunningApp, RunningOverview, RunSettingsInput } from './runner'
@@ -219,6 +220,10 @@ export interface IpcContract {
   'me:markRead': { request: void; response: ActionResult }
   'system:runtimes': { request: void; response: RuntimeReport }
   'system:computer': { request: void; response: ComputerCheck }
+  'mariadb:status': { request: void; response: MariaStatus }
+  'mariadb:plan': { request: void; response: { ok: true; plan: MariaInstallPlan } | { ok: false; error: string } }
+  'mariadb:install': { request: { confirmToken: string }; response: ActionResult }
+  'mariadb:startStop': { request: { start: boolean }; response: { ok: true; status: MariaStatus } | { ok: false; error: string } }
   'computerSetup:plan': { request: void; response: SetupPlan }
   'computerSetup:start': { request: SetupRequest; response: StartSetupResult }
   'computerSetup:status': { request: void; response: SetupRun | null }
@@ -388,6 +393,10 @@ export const IPC_ACCESS: Readonly<Record<IpcChannel, Access>> = {
   'me:markRead': 'signedIn',
   'system:runtimes': 'admin',
   'system:computer': 'admin',
+  'mariadb:status': 'admin',
+  'mariadb:plan': 'admin',
+  'mariadb:install': 'admin',
+  'mariadb:startStop': 'admin',
   'computerSetup:plan': 'admin',
   'computerSetup:start': 'admin',
   'computerSetup:status': 'admin',

@@ -39,6 +39,7 @@ import { saveResourceLimits } from './resources/resource-alerts'
 import { cleanupItems, exportStorageReport, startStorageScan, storageState } from './resources/storage'
 import { commitFiles, projectGit } from './git/git'
 import { checkComputer } from './system/computer-check'
+import { mariaInstallPlan, mariaStartStop, mariaStatus, startMaria, startMariaInstall, stopMaria } from './database/mariadb-manager'
 import { autoFillRunSettings, projectReadiness, saveProjectRunSettings } from './projects/readiness'
 import { appOutput, appStatus, installApp, installPlan, openApp, projectRunStatus, runningOverview, saveRunSettings, startApp, startProject, stopAllApps, stopApp, stopEverything, stopProject } from './runner/app-runner'
 import { detectRuntimes, getFixPlan, listInstallJobs, openDownloadPage, setupPlan, setupStatus, startInstall, startSetup } from './system/runtimes'
@@ -4917,6 +4918,115 @@ http.createServer((q, s) => s.end('ok')).listen(Number(e.PORT), e.HOST, () => co
   return failures
 }
 
+/** Setup assistant step 4a: the MariaDB server – confirmed download, fingerprint check, local only, password set. */
+async function smokeTestMariaDb(win: BrowserWindow): Promise<string[]> {
+  const failures: string[] = []
+  const call = (channel: string, req?: unknown): Promise<any> =>
+    win.webContents.executeJavaScript(`window.ddcc.invoke(${JSON.stringify(channel)}, ${JSON.stringify(req ?? null)})`)
+  const expect = (cond: boolean, msg: string): void => {
+    if (!cond) failures.push(msg)
+  }
+  const fs = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms))
+  const M = await import('./database/mariadb-manager')
+  const mysql = (await import('mysql2/promise')).default
+  const { listeningAddresses } = await import('./runner/app-runner')
+  const zip = process.env['DDCC_MARIADB_ZIP']
+  await call('auth:logout')
+  await call('auth:login', { mode: 'user', login: 'expiring', password: 'Us3r-Passw0rd!' })
+  expect(!(await call('mariadb:status')).ok && !(await call('mariadb:plan')).ok && !(await call('mariadb:install', { confirmToken: 'x' })).ok, 'a user reached the MariaDB controls')
+  await call('auth:logout')
+  await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+  const status = async (): Promise<any> => (await call('mariadb:status')).data
+  const waitDone = async (ms: number): Promise<any> => {
+    let st: any = null
+    for (let i = 0; i < ms / 500; i++) {
+      st = await status()
+      if (!['downloading', 'installing', 'starting', 'stopping'].includes(st?.state)) return st
+      await sleep(500)
+    }
+    return st
+  }
+  try {
+    expect((await status())?.state === 'notInstalled', 'MariaDB shown as installed before installing')
+    if (!zip || !fs.existsSync(zip)) {
+      console.log('SMOKE_MARIADB skipped (set DDCC_MARIADB_ZIP to the official zip to test the install)')
+      return failures
+    }
+    // A file that is not the official one is refused and deleted.
+    const fake = join(tmpdir(), `ddcc-fake-mariadb-${process.pid}.zip`)
+    fs.writeFileSync(fake, 'not mariadb')
+    M.setMariaTestSource(fake)
+    expect(!(await call('mariadb:install', { confirmToken: 'made-up' })).data?.ok, 'install without a confirmation started')
+    let plan = (await call('mariadb:plan')).data
+    expect(plan?.ok && plan.plan.version === '11.8.10' && /^https:\/\/archive\.mariadb\.org\//.test(plan.plan.url) && plan.plan.sha256.length === 64, `plan wrong: ${JSON.stringify(plan)}`)
+    expect((await call('mariadb:install', { confirmToken: plan.plan.confirmToken })).data?.ok, 'install (fake file) did not start')
+    expect(!(await call('mariadb:install', { confirmToken: plan.plan.confirmToken })).data?.ok, 'a confirmation worked twice')
+    let st = await waitDone(30000)
+    expect(st?.state === 'error' && /fingerprint/.test(st.error ?? '') && !st.installed, `fake file not refused: ${JSON.stringify(st)}`)
+    expect(!fs.readdirSync(join(process.env['DDCC_DATA_DIR'] ?? '', 'mariadb')).some((n) => /server-|\.part$/.test(n)), 'pieces of the fake file were left behind')
+    fs.rmSync(fake, { force: true })
+
+    // The official file: installed, running on 127.0.0.1 only, root password set.
+    M.setMariaTestSource(zip)
+    plan = (await call('mariadb:plan')).data
+    expect((await call('mariadb:install', { confirmToken: plan.plan.confirmToken })).data?.ok, 'install did not start')
+    st = await waitDone(300000)
+    expect(st?.state === 'running' && st.installed && st.listenAddress === '127.0.0.1' && !!st.port, `not running after install: ${JSON.stringify(st)}`)
+    const addrs = st?.port ? await listeningAddresses(st.port) : []
+    expect(addrs.length > 0 && addrs.every((a) => a === '127.0.0.1'), `listens beyond this computer: ${addrs.join(',')}`)
+    let noPw = false
+    try {
+      const c = await mysql.createConnection({ host: '127.0.0.1', port: st.port, user: 'root', password: '' })
+      await c.end()
+      noPw = true
+    } catch {
+      noPw = false
+    }
+    expect(!noPw, 'root works without a password')
+    const c = await M.mariaAdmin()
+    const [[v]] = (await c.query('SELECT VERSION() AS v')) as any
+    const [users] = (await c.query("SELECT User, Host FROM mysql.user WHERE User = 'root'")) as any
+    const [dbs] = (await c.query('SHOW DATABASES')) as any
+    await c.end()
+    expect(/^11\.8\.10-MariaDB/.test(v?.v ?? ''), `version wrong: ${v?.v}`)
+    expect(users.map((u: any) => u.Host).sort().join() === '127.0.0.1,::1,localhost', `root accounts wrong: ${users.map((u: any) => u.Host).join()}`)
+    expect(!dbs.some((d: any) => d.Database === 'test'), 'sample "test" database left')
+    expect(!(await call('mariadb:plan')).data?.ok, 'install offered again although installed')
+
+    // Stop and start.
+    const stop = (await call('mariadb:startStop', { start: false })).data
+    expect(stop?.ok && stop.status.state === 'stopped', `stop wrong: ${JSON.stringify(stop)}`)
+    const start = (await call('mariadb:startStop', { start: true })).data
+    expect(start?.ok && start.status.state === 'running', `start wrong: ${JSON.stringify(start)}`)
+    const prisma = (await import('./database/client')).getPrisma()
+    expect((await prisma.auditLog.count({ where: { action: { in: ['mariadb.installed', 'mariadb.installFailed', 'mariadb.started', 'mariadb.stopped'] } } })) >= 4, 'MariaDB actions not in the audit log')
+
+    // UI: Databases tab.
+    await win.webContents.reload()
+    let ui: any = null
+    for (let i = 0; i < 240 && !ui; i++) {
+      await sleep(250)
+      ui = await win.webContents.executeJavaScript(`(() => {
+        const tab = [...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'Databases');
+        if (tab && !document.querySelector('[data-testid=database-panel]')) tab.click();
+        const c = document.querySelector('[data-testid=mariadb-card]');
+        if (!c) return null;
+        c.scrollIntoView();
+        return { state: c.dataset.state, text: c.querySelector('[data-testid=mariadb-state]').textContent };
+      })()`)
+    }
+    expect(ui?.state === 'running' && /127\.0\.0\.1/.test(ui.text), `MariaDB card wrong: ${JSON.stringify(ui)}`)
+    await screenshot(win, 'mariadb')
+  } finally {
+    M.setMariaTestSource(null)
+    await call('auth:logout')
+  }
+  console.log(`SMOKE_MARIADB ${failures.length ? 'issues' : 'ok'}`)
+  return failures
+}
+
 /** Phase 4 step 4: loading project data (SQL files, Prisma migrations) with preview and approval. */
 async function smokeTestProjectData(win: BrowserWindow): Promise<string[]> {
   const failures: string[] = []
@@ -7115,6 +7225,7 @@ async function smokeTestDatabase(win: BrowserWindow): Promise<string[]> {
   if (restarted.state === 'running' && want('Computer')) failures.push(...(await smokeTestComputer(win)).map((f) => `computer: ${f}`))
   if (restarted.state === 'running' && want('OneClick')) failures.push(...(await smokeTestOneClick(win)).map((f) => `one-click setup: ${f}`))
   if (restarted.state === 'running' && want('Readiness')) failures.push(...(await smokeTestReadiness(win)).map((f) => `readiness: ${f}`))
+  if (restarted.state === 'running' && want('MariaDb')) failures.push(...(await smokeTestMariaDb(win)).map((f) => `mariadb: ${f}`))
 
   const stoppedAgain = await stopDatabase()
   if (stoppedAgain.state !== 'stopped') failures.push('database did not stop after restart')
@@ -7129,7 +7240,10 @@ function runSmokeTest(win: BrowserWindow): void {
     done = true
     console.log(`SMOKE_TEST ${pass ? 'PASS' : 'FAIL'} ${detail}`)
     // app.exit skips before-quit, so stop the database here first.
-    void stopDatabase().finally(() => app.exit(pass ? 0 : 1))
+    void stopMaria()
+      .catch(() => undefined)
+      .then(() => stopDatabase())
+      .finally(() => app.exit(pass ? 0 : 1))
   }
   win.webContents.on('console-message', (e) => console.log(`[renderer] ${e.message}`))
   win.webContents.on('preload-error', (_e, path, err) => console.log(`[preload-error] ${path} ${err.message}`))
@@ -7222,6 +7336,10 @@ function registerHandlers(): void {
   handle('me:markRead', (_req, { actor }) => markNotificationsRead(actor!, false))
   handle('system:runtimes', () => detectRuntimes())
   handle('system:computer', () => checkComputer())
+  handle('mariadb:status', () => mariaStatus())
+  handle('mariadb:plan', (_req, { actor }) => mariaInstallPlan(actor!))
+  handle('mariadb:install', (req, { actor }) => startMariaInstall(actor!, req))
+  handle('mariadb:startStop', (req, { actor }) => mariaStartStop(actor!, req))
   handle('projects:pickFolder', (_req, { event }) => pickFolder(event.sender))
   handle('projects:scan', (req) => scanProject(req))
   handle('projects:add', (req, { actor }) => addProject(actor!, req))
@@ -7354,6 +7472,7 @@ app.on('before-quit', (event) => {
   stopSync()
   void stopAllApps()
     .catch(() => undefined)
+    .then(() => stopMaria().catch(() => undefined))
     .then(() => stopDatabase())
     .finally(() => app.quit())
 })
@@ -7391,6 +7510,8 @@ if (!app.requestSingleInstanceLock()) {
     createWindow()
     // Start the database in the background: the window opens even if it fails.
     void startDatabase()
+    // MariaDB too, when it has been installed for MySQL projects.
+    void startMaria()
     // Scheduled backups (only when turned on in the Backups tab).
     startBackupScheduler()
     startResourceMonitor()

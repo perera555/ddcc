@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState, type ReactNode } from 'react'
 import type { CheckState, DatabaseCentre } from '../../../shared/databases'
 import { formatBytes } from '../../../shared/overview'
 import { callBackend } from '../lib/backend'
+import type { MariaInstallPlan, MariaStatus } from '../../../shared/mariadb'
 import ProjectDatabases from './ProjectDatabases'
 
 // Status: icon + word + colour, never colour alone.
@@ -9,6 +10,123 @@ const STATE: Record<CheckState, { icon: string; word: string; style: string }> =
   pass: { icon: '✓', word: 'OK', style: 'text-emerald-300' },
   warn: { icon: '!', word: 'Check', style: 'text-amber-300' },
   fail: { icon: '✕', word: 'Problem', style: 'text-red-300' }
+}
+
+/** Setup assistant step 4: the MariaDB (MySQL-compatible) server for projects that use MySQL. */
+export function MariaCard() {
+  const [st, setSt] = useState<MariaStatus | null>(null)
+  const [plan, setPlan] = useState<MariaInstallPlan | null>(null)
+  const [msg, setMsg] = useState<string | null>(null)
+  const [busy, setBusy] = useState(false)
+  const load = useCallback(async () => {
+    const r = await callBackend('mariadb:status')
+    if (r.ok) setSt(r.data)
+  }, [])
+  useEffect(() => {
+    void load()
+  }, [load])
+  const working = st && ['downloading', 'installing', 'starting', 'stopping'].includes(st.state)
+  useEffect(() => {
+    if (!working) return
+    const t = setInterval(() => void load(), 1500)
+    return () => clearInterval(t)
+  }, [working, load])
+  const openPlan = async (): Promise<void> => {
+    setMsg(null)
+    const r = await callBackend('mariadb:plan')
+    if (!r.ok) return setMsg(r.error)
+    if (!r.data.ok) return setMsg(r.data.error)
+    setPlan(r.data.plan)
+  }
+  const install = async (): Promise<void> => {
+    if (!plan) return
+    setBusy(true)
+    const r = await callBackend('mariadb:install', { confirmToken: plan.confirmToken })
+    setBusy(false)
+    setPlan(null)
+    if (!r.ok) return setMsg(r.error)
+    if (!r.data.ok) return setMsg(r.data.error)
+    void load()
+  }
+  const startStop = async (start: boolean): Promise<void> => {
+    setBusy(true)
+    const r = await callBackend('mariadb:startStop', { start })
+    setBusy(false)
+    if (!r.ok) return setMsg(r.error)
+    if (!r.data.ok) return setMsg(r.data.error)
+    setSt(r.data.status)
+  }
+  if (!st) return null
+  const label: Record<MariaStatus['state'], string> = {
+    notInstalled: 'Not installed',
+    downloading: `Downloading${st.percent !== null ? ` ${st.percent}%` : ''}…`,
+    installing: 'Installing…',
+    stopped: 'Stopped',
+    starting: 'Starting…',
+    running: 'Running',
+    stopping: 'Stopping…',
+    error: 'Problem'
+  }
+  return (
+    <div className="rounded-lg border border-slate-700 bg-slate-800 p-4" data-testid="mariadb-card" data-state={st.state}>
+      <div className="flex flex-wrap items-center gap-3">
+        <h3 className="text-base font-semibold">MariaDB for MySQL projects</h3>
+        <span className={st.state === 'running' ? 'text-emerald-300' : st.state === 'error' ? 'text-red-300' : 'text-slate-300'} data-testid="mariadb-state">
+          {st.state === 'running' ? '✓ ' : st.state === 'error' ? '✕ ' : ''}
+          {label[st.state]}
+          {st.state === 'running' && st.port ? ` on ${st.listenAddress}:${st.port} (this computer only)` : ''}
+        </span>
+        <span className="ml-auto flex gap-2">
+          {!st.installed && !working && !plan && (
+            <button className="btn-primary text-xs" onClick={() => void openPlan()} data-testid="mariadb-open-install">
+              Install MariaDB {st.version}
+            </button>
+          )}
+          {st.installed && st.state !== 'running' && !working && (
+            <button className="btn-secondary text-xs" disabled={busy} onClick={() => void startStop(true)} data-testid="mariadb-start">
+              Start
+            </button>
+          )}
+          {st.state === 'running' && (
+            <button className="btn-secondary text-xs" disabled={busy} onClick={() => void startStop(false)} data-testid="mariadb-stop">
+              Stop
+            </button>
+          )}
+        </span>
+      </div>
+      <p className="mt-1 text-xs text-slate-400">
+        Only needed for projects that use MySQL. DDCC runs its own copy (version {st.version}) inside its data folder, on this computer only, with a random administrator password stored encrypted. It starts and stops with DDCC.
+      </p>
+      {st.message && working && <p className="mt-1 text-xs text-sky-200">{st.message}</p>}
+      {st.error && (
+        <p className="mt-1 text-xs text-red-300" data-testid="mariadb-error">
+          {st.error}
+        </p>
+      )}
+      {plan && (
+        <div className="mt-3 space-y-1 rounded-md border border-sky-500/40 bg-sky-500/10 p-3 text-xs" data-testid="mariadb-plan">
+          <p>
+            DDCC will download MariaDB {plan.version} (about {plan.sizeMB} MB, free and open-source, GPL licence) from the official MariaDB site, check its fingerprint, and unpack it to:
+          </p>
+          <p className="font-mono break-all text-slate-300">{plan.folder}</p>
+          <p className="break-all text-slate-400">
+            {plan.url}
+            <br />
+            SHA-256 {plan.sha256}
+          </p>
+          <div className="flex gap-2 pt-1">
+            <button className="btn-primary text-xs" disabled={busy} onClick={() => void install()} data-testid="mariadb-install">
+              Download and install
+            </button>
+            <button className="btn-secondary text-xs" onClick={() => setPlan(null)}>
+              Cancel
+            </button>
+          </div>
+        </div>
+      )}
+      {msg && <p className="mt-1 text-xs text-red-300">{msg}</p>}
+    </div>
+  )
 }
 
 /** Database centre: read-only view of the PostgreSQL inside DDCC. */
@@ -82,6 +200,8 @@ export default function DatabasePanel() {
           </Card>
 
           <ProjectDatabases onChanged={() => void load()} />
+
+          <MariaCard />
 
           <div className="grid items-start gap-5 lg:grid-cols-2">
             <Card title="Databases">
