@@ -91,6 +91,8 @@ export type BackupInspect =
       rows: number
       files: number
       notCovered: string[]
+      /** ddcc only: can it be restored here? */
+      ddcc: { admins: number; fromNewerVersion: boolean; updatesToApply: number; readable: boolean } | null
     }
   | { ok: false; error: string; needsPassword?: boolean }
 
@@ -101,6 +103,8 @@ export type RestoreTarget =
   | { kind: 'newDatabase'; name: string; label: string; projectId?: string | null }
   /** Restore project files into a new or empty folder. */
   | { kind: 'folder'; path: string }
+  /** Replace all of DDCC's own data (confirm must be "RESTORE DDCC"). */
+  | { kind: 'ddcc'; confirm: string }
 
 export interface RestoreInput {
   name: string

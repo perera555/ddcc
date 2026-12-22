@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto'
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, rmSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { hostname } from 'node:os'
 import { join, relative, resolve, sep } from 'node:path'
 import { app, BrowserWindow, dialog, safeStorage, type WebContents } from 'electron'
@@ -9,9 +9,12 @@ import type { BackupFileRow, BackupInspect, BackupRunResult, BackupSettingsInput
 import type { Actor } from '../auth/auth-service'
 import { paths } from '../core/paths'
 import { getPrisma } from '../database/client'
-import { connectionConfig } from '../database/postgres-manager'
+import { APP_DATABASE, connectionConfig, recoverInterruptedRestore, restoreMarkerFile } from '../database/postgres-manager'
+import { disconnectPrisma } from '../database/client'
+import { migrationNames, migrationsDir, runMigrations } from '../database/migrator'
+import { thisComputer } from '../computers/identity'
 import { fileSha256, keyFor, newKey, openWriter, readHeader, readRecords, type BackupHeader } from './backup-file'
-import { dumpDatabase, dumpRows, restoreDatabase } from './pg-dump'
+import { dumpDatabase, dumpRows, insertRows, RESTORE_SETTINGS, restoreDatabase } from './pg-dump'
 import { checkRoom, fileChecker, planFiles, projectRoots, restoreFilesInto, writeFiles } from './file-backup'
 
 /**
@@ -104,6 +107,9 @@ export async function writeDdccBackup(
       await writer.record({ t: 'table', name: t, schema: 'public', table: t, columns: cols.map((c) => c.c), types: cols.map((c) => c.type) })
       counts[t] = await dumpRows(client, writer, pg.escapeIdentifier(t), cols.map((c) => c.c))
     }
+    // Sequence positions (change numbers for sync), so a restore never hands out a number twice.
+    const sequences = (await client.query<{ name: string; last_value: string | null }>(`SELECT sequencename AS name, last_value::text FROM pg_sequences WHERE schemaname = 'public' ORDER BY 1`)).rows
+    await writer.record({ t: 'sequences', list: sequences })
     await client.query('COMMIT')
     // Bank slips and other uploaded evidence.
     let files = 0
@@ -568,8 +574,14 @@ export async function inspectBackup(actor: Actor, req: { name?: unknown; folder?
     database = { id: h.database.id, name: h.database.name, label: h.database.label, project: h.database.project, existsHere: !!here && here.database === h.database.name && isOwnServer(here) }
   }
   const rec = await getPrisma().dataBackup.findFirst({ where: { path } })
+  let ddcc: Extract<BackupInspect, { ok: true }>['ddcc'] = null
+  if (h.kind === 'ddcc') {
+    const key = await keyFor(h, { password: password ?? savedPassword() ?? undefined, unwrap })
+    if (key) ddcc = await ddccFacts(path, key, h)
+  }
   return {
     ok: true,
+    ddcc,
     name: path.split(/[\\/]/).pop()!,
     folder: req?.folder === 'safety' ? 'safety' : 'backups',
     kind: h.kind,
@@ -613,7 +625,7 @@ export async function restoreBackup(actor: Actor, req: RestoreInput | undefined)
   const audit = (action: string, details: Record<string, unknown>, targetType = 'Backup', targetId: string | null = null): Promise<unknown> =>
     prisma.auditLog.create({ data: { actorId: actor.id, action, targetType, targetId, details: { file: path, ...details } as object } })
   try {
-    if (h.header.kind === 'ddcc') return { ok: false, error: "Restoring DDCC's own data comes in the next step (4b)." }
+    if (h.header.kind === 'ddcc') return await restoreDdccData(actor, path, password, t?.kind === 'ddcc' ? t.confirm : undefined)
 
     if (h.header.kind === 'project-files') {
       if (t?.kind !== 'folder') return { ok: false, error: 'Choose a new or empty folder for the files.' }
@@ -731,5 +743,198 @@ export async function restoreBackup(actor: Actor, req: RestoreInput | undefined)
     }
   } finally {
     restoring = false
+  }
+}
+
+// ── Restore DDCC's own data (Phase 16 step 4b) ──────────────────────────────
+
+export const DDCC_RESTORE_CONFIRM = 'RESTORE DDCC'
+
+/** Facts about a DDCC data backup that decide whether it can be restored here. */
+async function ddccFacts(path: string, key: Buffer, header: BackupHeader): Promise<NonNullable<Extract<BackupInspect, { ok: true }>['ddcc']>> {
+  const shipped = migrationNames()
+  const unknown = header.migrations.filter((m) => !shipped.includes(m))
+  let table = ''
+  let admins = 0
+  let hasTypes = true
+  await readRecords(path, key, (rec) => {
+    if (rec['t'] === 'table') {
+      table = String(rec['name'])
+      if (!Array.isArray(rec['types'])) hasTypes = false
+    } else if (rec['t'] === 'row' && table === 'User') {
+      const d = rec['d'] as Record<string, unknown>
+      if ((d['role'] === 'OWNER' || d['role'] === 'ADMIN') && d['status'] === 'ACTIVE') admins++
+    }
+  })
+  return { admins, fromNewerVersion: unknown.length > 0, updatesToApply: shipped.filter((m) => !header.migrations.includes(m)).length, readable: hasTypes }
+}
+
+export async function restoreDdccData(actor: Actor, path: string, password: string | undefined, confirm: unknown): Promise<RestoreResult> {
+  const h = readHeader(path)
+  if (!h || h.header.kind !== 'ddcc') return { ok: false, error: 'This is not a backup of DDCC data.' }
+  if (confirm !== DDCC_RESTORE_CONFIRM) return { ok: false, error: `Type ${DDCC_RESTORE_CONFIRM} to confirm that all of DDCC's current data is replaced.` }
+  const key = await keyFor(h.header, { password: password ?? savedPassword() ?? undefined, unwrap })
+  if (!key) return { ok: false, error: h.header.encryption.mode === 'password' ? 'The backup password does not open this backup.' : 'This backup is protected for another computer or Windows account.' }
+  const check = await verifyFile(path, { password })
+  if (!check.ok) return { ok: false, error: `The backup did not pass its check, nothing was changed: ${check.error}` }
+  const facts = await ddccFacts(path, key, h.header)
+  if (facts.fromNewerVersion) return { ok: false, error: 'This backup was made by a newer version of DDCC. Update DDCC first, then restore.' }
+  if (!facts.readable) return { ok: false, error: 'This backup was made by an early test version of DDCC and cannot be restored.' }
+  if (facts.admins === 0) return { ok: false, error: 'This backup has no active administrator, so nobody could sign in after restoring it.' }
+
+  const prisma = getPrisma()
+  const actorName = actor.username
+  const fail = async (error: string, extra: Record<string, unknown> = {}): Promise<RestoreResult> => {
+    await getPrisma().auditLog.create({ data: { actorId: actor.id, action: 'backup.restoreFailed', targetType: 'Backup', details: { file: path, kind: 'ddcc', error, ...extra } } }).catch(() => undefined)
+    return { ok: false, error }
+  }
+
+  // 1. Safety backup of DDCC's current data.
+  let safety: Awaited<ReturnType<typeof writeDdccBackup>>
+  try {
+    if (!safeStorage.isEncryptionAvailable()) throw new Error('Windows protection is not available.')
+    safety = await writeDdccBackup(connectionConfig(), { folder: safetyFolder(), mode: 'windows', reason: 'before-restore' })
+  } catch (err) {
+    return fail(`Nothing was changed: the safety backup of DDCC's current data failed (${(err as Error).message}).`)
+  }
+
+  // 2. Rebuild into a new database: the backup's database updates, its rows, then this version's newer updates.
+  const temp = `ddcc_rs${randomBytes(3).toString('hex')}`
+  const migDir = join(paths.root, `restore-migrations-${randomBytes(3).toString('hex')}`)
+  const liveSeq = new Map(((await adminQuery(APP_DATABASE, `SELECT sequencename AS name, last_value::text AS v FROM pg_sequences WHERE schemaname = 'public'`)).rows as Array<{ name: string; v: string | null }>).map((r) => [r.name, r.v]))
+  let peers = 0
+  try {
+    await adminQuery('postgres', `CREATE DATABASE ${ident(temp)} ENCODING 'UTF8' TEMPLATE template0`)
+    await adminQuery('postgres', `REVOKE CONNECT, TEMPORARY ON DATABASE ${ident(temp)} FROM PUBLIC`)
+    mkdirSync(migDir, { recursive: true })
+    for (const m of h.header.migrations) cpSync(join(migrationsDir(), m), join(migDir, m), { recursive: true })
+    await runMigrations(connectionConfig(temp), migDir)
+    const c = new pg.Client({ ...connectionConfig(temp), application_name: 'DDCC restore' })
+    await c.connect()
+    try {
+      await c.query('BEGIN')
+      // Rows go in as they were: no triggers (sync numbers stay), no foreign-key order needed.
+      await c.query('SET LOCAL session_replication_role = replica')
+      await c.query(RESTORE_SETTINGS)
+      const existing = ((await c.query(`SELECT tablename AS t FROM pg_tables WHERE schemaname = 'public' AND tablename <> '_ddcc_migrations'`)).rows as Array<{ t: string }>).map((r) => r.t)
+      if (existing.length) await c.query(`TRUNCATE ${existing.map(ident).join(', ')}`)
+      let table: { name: string; columns: string[]; types: string[] } | null = null
+      let batch: string[] = []
+      let seqs: Array<{ name: string; last_value: string | null }> | null = null
+      const flush = async (): Promise<void> => {
+        if (table && batch.length) await insertRows(c, ident(table.name), table.columns, table.types, batch)
+        batch = []
+      }
+      await readRecords(path, key, async (rec, line) => {
+        if (rec['t'] === 'table') {
+          await flush()
+          const name = String(rec['name'])
+          if (!existing.includes(name)) throw new Error(`The backup has a table (${name}) that this version of DDCC does not know.`)
+          table = { name, columns: rec['columns'] as string[], types: rec['types'] as string[] }
+        } else if (rec['t'] === 'row') {
+          batch.push(line.slice('{"t":"row","d":'.length, -1))
+          if (batch.length >= 1000) await flush()
+        } else if (rec['t'] === 'sequences') {
+          await flush()
+          table = null
+          seqs = rec['list'] as Array<{ name: string; last_value: string | null }>
+        }
+      })
+      await flush()
+      // Sequences never go back: the higher of the backup's and today's position.
+      const names = ((await c.query(`SELECT sequencename AS name FROM pg_sequences WHERE schemaname = 'public'`)).rows as Array<{ name: string }>).map((r) => r.name)
+      for (const n of names) {
+        const fromBackup = (seqs as Array<{ name: string; last_value: string | null }> | null)?.find((s) => s.name === n)?.last_value ?? null
+        const candidates = [fromBackup, liveSeq.get(n) ?? null].filter((v): v is string => v != null).map((v) => BigInt(v))
+        if (n === 'ddcc_sync_seq') {
+          const m = (await c.query(`SELECT GREATEST((SELECT max("syncVersion") FROM "User"), (SELECT max("syncVersion") FROM "Plan"), (SELECT max("syncVersion") FROM "Payment"), (SELECT max("syncVersion") FROM "UserDevice"), (SELECT max("syncVersion") FROM "Website"), (SELECT max(seq) FROM "SyncTombstone"))::text AS m`)).rows[0] as { m: string | null }
+          if (m.m) candidates.push(BigInt(m.m))
+        }
+        if (candidates.length) {
+          const top = candidates.reduce((a, b) => (b > a ? b : a))
+          if (top > 0n) await c.query(`SELECT setval($1, $2)`, [n, top.toString()])
+        }
+      }
+      // Other computers may hold newer data than this backup: pause sync until the administrator decides.
+      peers = Number(((await c.query(`SELECT count(*)::int AS n FROM "Computer" WHERE status = 'APPROVED' AND id <> $1`, [thisComputer().id])).rows[0] as { n: number }).n)
+      if (peers > 0) await c.query(`INSERT INTO "Setting" (key, value, "updatedAt") VALUES ('sync.paused', 'true'::jsonb, now()) ON CONFLICT (key) DO UPDATE SET value = 'true'::jsonb, "updatedAt" = now()`)
+      await c.query('COMMIT')
+    } catch (err) {
+      await c.query('ROLLBACK').catch(() => undefined)
+      throw err
+    } finally {
+      await c.end().catch(() => undefined)
+    }
+    await runMigrations(connectionConfig(temp))
+  } catch (err) {
+    await adminQuery('postgres', `DROP DATABASE IF EXISTS ${ident(temp)} WITH (FORCE)`).catch(() => undefined)
+    rmSync(migDir, { recursive: true, force: true })
+    return fail(`Nothing was changed: ${(err as Error).message}`, { safetyBackup: safety.path })
+  }
+  rmSync(migDir, { recursive: true, force: true })
+
+  // 3. Switch. A marker lets the next start undo a half-finished switch.
+  const keptAs = `ddcc_before_${stamp(new Date()).replace('-', '')}`
+  writeFileSync(restoreMarkerFile(), JSON.stringify({ keptAs, temp, at: new Date().toISOString() }))
+  const sync = await import('../computers/sync')
+  sync.stopSync()
+  await disconnectPrisma()
+  try {
+    await adminQuery('postgres', `ALTER DATABASE ${ident(APP_DATABASE)} WITH ALLOW_CONNECTIONS false`)
+    await adminQuery('postgres', `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = ANY($1) AND pid <> pg_backend_pid()`, [[APP_DATABASE, temp]])
+    await adminQuery('postgres', `ALTER DATABASE ${ident(APP_DATABASE)} RENAME TO ${ident(keptAs)}`)
+    await adminQuery('postgres', `ALTER DATABASE ${ident(temp)} RENAME TO ${ident(APP_DATABASE)}`)
+  } catch (err) {
+    await recoverInterruptedRestore().catch(() => undefined)
+    await adminQuery('postgres', `ALTER DATABASE ${ident(APP_DATABASE)} WITH ALLOW_CONNECTIONS true`).catch(() => undefined)
+    await adminQuery('postgres', `DROP DATABASE IF EXISTS ${ident(temp)} WITH (FORCE)`).catch(() => undefined)
+    rmSync(restoreMarkerFile(), { force: true })
+    await sync.refreshSync().catch(() => undefined)
+    return fail(`Nothing was changed: DDCC's database could not be switched (${(err as Error).message}).`, { safetyBackup: safety.path })
+  }
+  rmSync(restoreMarkerFile(), { force: true })
+  await adminQuery('postgres', `ALTER DATABASE ${ident(keptAs)} WITH ALLOW_CONNECTIONS true`).catch(() => undefined)
+
+  // 4. Bank slips: only files that are missing are written; existing files are never replaced.
+  let slips = 0
+  try {
+    await readRecords(path, key, (rec) => {
+      if (rec['t'] !== 'file') return
+      const rel = String(rec['path']).replace(/^payment-evidence\//, '')
+      const safe = rel.split('/').every((p) => p && p !== '..' && p !== '.' && !/[<>:"|?*\\]/.test(p))
+      if (!safe) return
+      const dest = join(paths.paymentEvidence, ...rel.split('/'))
+      if (existsSync(dest)) return
+      mkdirSync(join(dest, '..'), { recursive: true })
+      writeFileSync(dest, Buffer.from(String(rec['data']), 'base64'), { flag: 'wx' })
+      slips++
+    })
+  } catch (err) {
+    console.error('[backup] bank slips not restored', err)
+  }
+
+  // 5. The restored data gets its own history of what just happened.
+  const now = getPrisma()
+  const stillThere = await now.user.findUnique({ where: { id: actor.id } })
+  await now.dataBackup.create({ data: { kind: 'ddcc', reason: 'before-restore', path: safety.path, size: safety.size, sha256: safety.sha256, encryption: 'windows', ok: true, verifiedAt: new Date(), verifyOk: true, counts: { tables: safety.tables, files: safety.files } } })
+  await now.auditLog.create({
+    data: { actorId: stillThere ? actor.id : null, action: 'backup.restoredDdcc', targetType: 'Backup', details: { file: path, by: actorName, backupMadeAt: h.header.createdAt, safetyBackup: safety.path, previousKeptAs: keptAs, updatesApplied: facts.updatesToApply, bankSlipsRestored: slips, syncPaused: peers > 0 } }
+  })
+  try {
+    await (await import('../computers/computers')).registerThisComputer()
+    await sync.refreshSync()
+  } catch (err) {
+    console.error('[backup] after restore', err)
+  }
+  void prisma
+  return {
+    ok: true,
+    message:
+      `DDCC's data was restored from the backup made ${new Date(h.header.createdAt).toLocaleString()}. Everyone has been signed out: sign in with an account from that backup. ` +
+      `The previous data is kept as the database ${keptAs} and in a safety backup.` +
+      (slips ? ` ${slips} missing bank-slip files were put back.` : '') +
+      (peers > 0 ? ' Sync with the other computers is paused: they may hold newer data. Check the Computers tab before resuming.' : ''),
+    safetyBackup: safety.path,
+    keptAs
   }
 }

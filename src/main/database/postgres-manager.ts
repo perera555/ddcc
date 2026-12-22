@@ -131,6 +131,33 @@ async function query<T extends pg.QueryResultRow>(sql: string, database = 'postg
   }
 }
 
+/** Written just before a restore switches DDCC's database, removed right after (see ddcc-backup.ts). */
+export const restoreMarkerFile = (): string => join(paths.config, 'restore-in-progress.json')
+
+/**
+ * If DDCC stopped in the middle of switching its database during a restore, put the previous database
+ * back under its name before anything else (otherwise an empty database would be created).
+ */
+export async function recoverInterruptedRestore(): Promise<string | null> {
+  if (!existsSync(restoreMarkerFile())) return null
+  let note: string | null = null
+  try {
+    const m = JSON.parse(readFileSync(restoreMarkerFile(), 'utf8')) as { keptAs?: string }
+    const names = new Set((await query<{ datname: string }>('SELECT datname FROM pg_database')).map((r) => r.datname))
+    if (!names.has(APP_DATABASE) && m.keptAs && /^ddcc_before_\d{14}$/.test(m.keptAs) && names.has(m.keptAs)) {
+      await query(`ALTER DATABASE ${pg.escapeIdentifier(m.keptAs)} RENAME TO ${pg.escapeIdentifier(APP_DATABASE)}`)
+      await query(`ALTER DATABASE ${pg.escapeIdentifier(APP_DATABASE)} WITH ALLOW_CONNECTIONS true`)
+      note = `An interrupted restore was undone: DDCC's previous data (${m.keptAs}) is back in place.`
+      console.warn(`[backup] ${note}`)
+    }
+  } catch (err) {
+    console.error('[backup] could not check an interrupted restore', err)
+    return null
+  }
+  rmSync(restoreMarkerFile(), { force: true })
+  return note
+}
+
 async function ensureAppDatabase(): Promise<void> {
   const rows = await query<{ exists: boolean }>(
     `SELECT EXISTS (SELECT 1 FROM pg_database WHERE datname = '${APP_DATABASE}') AS exists`
@@ -180,6 +207,7 @@ async function doStart(): Promise<DbStatus> {
       }
     }
 
+    await recoverInterruptedRestore()
     await ensureAppDatabase()
 
     const result = await migrateWithSafetyBackup(connectionConfig())

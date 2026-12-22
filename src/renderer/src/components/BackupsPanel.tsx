@@ -354,7 +354,7 @@ export default function BackupsPanel() {
       )}
       <p className="text-xs text-slate-500">
         A DDCC data backup holds every DDCC record (users, plans, payments, projects, settings, the activity log) and the bank-slip files; sign-in sessions are left out. Saved logins inside it stay protected by Windows, so after restoring on
-        another computer they must be entered again. A project database backup holds its structure (tables, types, constraints, indexes, views, functions, triggers) and every row; anything DDCC cannot include is named above. A project files backup holds the project's folders including .env files and Git history (encrypted), without folders that installing or building re-creates (node_modules, dist, build, .next …). Restore… checks the whole backup again, makes a safety backup before replacing a database, and restores files only into a new or empty folder. Restoring DDCC's own data comes in step 4b.
+        another computer they must be entered again. A project database backup holds its structure (tables, types, constraints, indexes, views, functions, triggers) and every row; anything DDCC cannot include is named above. A project files backup holds the project's folders including .env files and Git history (encrypted), without folders that installing or building re-creates (node_modules, dist, build, .next …). Restore… checks the whole backup again, makes a safety backup before replacing a database, and restores files only into a new or empty folder. Restoring DDCC's own data signs everyone out and keeps the previous data as a renamed database.
       </p>
     </section>
   )
@@ -398,7 +398,9 @@ function RestoreDialog({ file, view, onClose }: { file: BackupFileRow; view: Bac
   async function go(): Promise<void> {
     if (!info?.ok) return
     const target: RestoreTarget =
-      info.kind === 'project-files'
+      info.kind === 'ddcc'
+        ? { kind: 'ddcc', confirm }
+        : info.kind === 'project-files'
         ? { kind: 'folder', path: folder }
         : mode === 'replace'
           ? { kind: 'replace', databaseId: dbId, confirmName: confirm }
@@ -454,7 +456,28 @@ function RestoreDialog({ file, view, onClose }: { file: BackupFileRow; view: Bac
               )}
             </dl>
 
-            {info.kind === 'ddcc' && <p className="text-slate-300">Restoring DDCC's own data comes in the next step (4b). This backup can be checked but not restored yet.</p>}
+            {info.kind === 'ddcc' && info.ddcc && (
+              <div className="space-y-2" data-testid="restore-ddcc">
+                {info.ddcc.fromNewerVersion ? (
+                  <p className="text-red-300">This backup was made by a newer version of DDCC. Update DDCC first.</p>
+                ) : !info.ddcc.readable ? (
+                  <p className="text-red-300">This backup was made by an early test version of DDCC and cannot be restored.</p>
+                ) : info.ddcc.admins === 0 ? (
+                  <p className="text-red-300">This backup has no active administrator: nobody could sign in after restoring it.</p>
+                ) : (
+                  <>
+                    <div className="rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-amber-100">
+                      All of DDCC's current data (users, plans, payments, projects, settings, activity log) is replaced by the backup. <b>Everyone will be signed out</b>, you too: sign in with an account
+                      from the backup ({info.ddcc.admins} active administrator{info.ddcc.admins === 1 ? '' : 's'} in it). A safety backup is made first and the current data is kept as a renamed
+                      database, never deleted.
+                      {info.ddcc.updatesToApply > 0 && ` The backup is from an older DDCC version; ${info.ddcc.updatesToApply} database update(s) are applied after restoring.`}
+                      {!info.sameComputer && ' It was made on another computer: saved logins (database passwords, hosting tokens) must be entered again.'} If other computers are paired, sync is paused afterwards.
+                    </div>
+                    <input className={`${FIELD} w-full`} placeholder="Type RESTORE DDCC to confirm" value={confirm} onChange={(e) => setConfirm(e.target.value)} data-testid="restore-ddcc-confirm" />
+                  </>
+                )}
+              </div>
+            )}
 
             {info.kind === 'project-db' && (
               <div className="space-y-2">
@@ -519,13 +542,21 @@ function RestoreDialog({ file, view, onClose }: { file: BackupFileRow; view: Bac
           </p>
         )}
         <div className="flex justify-end gap-2">
-          <button className="btn-secondary" onClick={() => onClose(changed)} data-testid="restore-close">
+          <button
+            className="btn-secondary"
+            onClick={() => {
+              // After DDCC's own data was replaced everyone is signed out: start again at the sign-in screen.
+              if (changed && info?.ok && info.kind === 'ddcc') window.location.reload()
+              else onClose(changed)
+            }}
+            data-testid="restore-close"
+          >
             Close
           </button>
-          {info?.ok && info.kind !== 'ddcc' && !changed && (
+          {info?.ok && (info.kind !== 'ddcc' || (info.ddcc && !info.ddcc.fromNewerVersion && info.ddcc.readable && info.ddcc.admins > 0)) && !changed && (
             <button
               className="btn-primary"
-              disabled={busy || (info.kind === 'project-files' ? !folder : mode === 'replace' ? !targetDb || confirm !== targetDb.database : !newName || !newLabel)}
+              disabled={busy || (info.kind === 'ddcc' ? confirm !== 'RESTORE DDCC' : info.kind === 'project-files' ? !folder : mode === 'replace' ? !targetDb || confirm !== targetDb.database : !newName || !newLabel)}
               onClick={() => void go()}
               data-testid="restore-go"
             >

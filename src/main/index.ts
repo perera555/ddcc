@@ -3021,10 +3021,10 @@ async function smokeTestRestore(win: BrowserWindow): Promise<string[]> {
   const f2 = (await call('backups:restore', { name: fname, folder: 'backups', target: { kind: 'folder', path: out } })).data
   expect(f2?.ok && f2.files === 2 && fs.readFileSync(join(out, 'src', 'a.ts'), 'utf8') === 'export const a = 1\n', `files restore wrong: ${JSON.stringify(f2)}`)
 
-  // DDCC's own data: not yet (step 4b), and says so.
+  // DDCC's own data needs its own confirmation (step 4b).
   const dd = (await call('backups:run')).data
   const ddName = dd?.path ? dd.path.split(/[\\/]/).pop() : ''
-  expect(/next step/.test((await call('backups:restore', { name: ddName, folder: 'backups', target: { kind: 'folder', path: join(base, 'x') } })).data?.error ?? ''), 'DDCC data restore not explained')
+  expect(/Type RESTORE DDCC/.test((await call('backups:restore', { name: ddName, folder: 'backups', target: { kind: 'folder', path: join(base, 'x') } })).data?.error ?? ''), 'DDCC data restore ran without its confirmation')
   // Refusals (wrong name, used folder, taken name) are stopped before anything starts, so they are not failed restores.
   const audits = [await prisma.auditLog.count({ where: { action: 'backup.restored' } }), await prisma.auditLog.count({ where: { action: 'backup.restoreFailed' } })]
   expect(audits[0] === 4 && audits[1] === 0, `restore audit wrong: restored ${audits[0]}, failed ${audits[1]}`)
@@ -3068,6 +3068,136 @@ async function smokeTestRestore(win: BrowserWindow): Promise<string[]> {
   fs.rmSync(base, { recursive: true, force: true })
   void bk
   console.log(`SMOKE_RESTORE ${failures.length ? 'issues' : 'ok'}`)
+  return failures
+}
+
+/** Phase 16 step 4b: restoring DDCC's own data (safety backup, previous data kept, everyone signed out, interrupted switch undone). */
+async function smokeTestRestoreDdcc(win: BrowserWindow): Promise<string[]> {
+  const failures: string[] = []
+  const call = (channel: string, req?: unknown): Promise<any> =>
+    win.webContents.executeJavaScript(`window.ddcc.invoke(${JSON.stringify(channel)}, ${JSON.stringify(req ?? null)})`)
+  const expect = (cond: boolean, msg: string): void => {
+    if (!cond) failures.push(msg)
+  }
+  const fs = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const pgm = (await import('pg')).default
+  const client = await import('./database/client')
+  const bf = await import('./backup/backup-file')
+  const pm = await import('./database/postgres-manager')
+  const { migrationNames } = await import('./database/migrator')
+  const { paths } = await import('./core/paths')
+  const base = join(tmpdir(), `ddcc-restoreddcc-${process.pid}`)
+  fs.rmSync(base, { recursive: true, force: true })
+  const folder = join(base, 'backups')
+  const PW = 'Backup-Passw0rd-2026'
+  const q = async (db: string, sql: string, params: unknown[] = []): Promise<any[]> => {
+    const c = new pgm.Client(pm.connectionConfig(db))
+    await c.connect()
+    try {
+      return (await c.query(sql, params)).rows
+    } finally {
+      await c.end()
+    }
+  }
+  const seqNow = async (): Promise<bigint> => BigInt((await q('ddcc', `SELECT COALESCE(last_value, 0)::text AS v FROM pg_sequences WHERE sequencename = 'ddcc_sync_seq'`))[0]?.v ?? '0')
+
+  await call('auth:logout')
+  await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+  expect((await call('backups:settings', { folder, mode: 'password', password: PW, confirmPassword: PW })).data?.ok === true, 'settings not saved')
+  const b = (await call('backups:run')).data
+  const name = b?.path ? b.path.split(/[\\/]/).pop() : ''
+  expect(b?.ok === true, `DDCC backup not made: ${JSON.stringify(b)}`)
+  const counts = async (db: string): Promise<string> => JSON.stringify(await q(db, `SELECT (SELECT count(*) FROM "User") u, (SELECT count(*) FROM "Plan") p, (SELECT count(*) FROM "Payment") pay, (SELECT count(*) FROM "Project") pr, (SELECT count(*) FROM "Website") w`))
+  const atBackup = await counts('ddcc')
+
+  // Changes after the backup: a setting, a renamed plan, a sync number used, a bank slip lost.
+  await client.getPrisma().setting.upsert({ where: { key: 'smoke.afterBackup' }, create: { key: 'smoke.afterBackup', value: true }, update: { value: true } })
+  await q('ddcc', `UPDATE "Plan" SET name = name || ' (changed)' WHERE id = (SELECT id FROM "Plan" ORDER BY "createdAt" LIMIT 1)`)
+  const seqBefore = await seqNow()
+  const slips: string[] = []
+  const walk = (d: string): void => {
+    if (!fs.existsSync(d)) return
+    for (const e of fs.readdirSync(d, { withFileTypes: true })) (e.isDirectory() ? walk : (p: string) => slips.push(p))(join(d, e.name))
+  }
+  walk(paths.paymentEvidence)
+  const lost = slips[0]
+  const lostBytes = lost ? fs.readFileSync(lost) : null
+  if (lost) fs.renameSync(lost, join(tmpdir(), `ddcc-lost-slip-${process.pid}`))
+
+  // Who may do what; inspect; confirmation; a backup from a newer version.
+  await call('auth:logout')
+  await call('auth:login', { mode: 'user', login: 'expiring', password: 'Us3r-Passw0rd!' })
+  expect(!(await call('backups:restore', { name, folder: 'backups', target: { kind: 'ddcc', confirm: 'RESTORE DDCC' } })).ok, 'a user restored DDCC data')
+  await call('auth:logout')
+  await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+  const info = (await call('backups:inspect', { name, folder: 'backups' })).data
+  expect(info?.ok && info.kind === 'ddcc' && info.ddcc?.admins >= 1 && !info.ddcc.fromNewerVersion && info.ddcc.updatesToApply === 0 && info.ddcc.readable, `DDCC inspect wrong: ${JSON.stringify(info?.ddcc ?? info)}`)
+  expect(/Type RESTORE DDCC/.test((await call('backups:restore', { name, folder: 'backups', target: { kind: 'ddcc', confirm: 'restore ddcc' } })).data?.error ?? ''), 'restore ran without the exact confirmation')
+  const { key, encryption } = await bf.newKey('password', { password: PW })
+  const future = bf.openWriter(join(folder, 'ddcc-backup-future.ddccbak'), { format: 'ddcc-backup', version: 1, kind: 'ddcc', createdAt: new Date().toISOString(), app: '9.9.9', computer: 'X', reason: 'manual', schemaVersion: '29990101000000_future', migrations: [...migrationNames(), '29990101000000_future'], encryption }, key)
+  await future.finish({ tables: {}, files: 0 })
+  const fi = (await call('backups:inspect', { name: 'ddcc-backup-future.ddccbak', folder: 'backups' })).data
+  const fr = (await call('backups:restore', { name: 'ddcc-backup-future.ddccbak', folder: 'backups', target: { kind: 'ddcc', confirm: 'RESTORE DDCC' } })).data
+  expect(fi?.ddcc?.fromNewerVersion === true && /newer version/.test(fr?.error ?? ''), `backup from a newer version not refused: ${JSON.stringify([fi?.ddcc, fr])}`)
+  expect((await client.getPrisma().setting.findUnique({ where: { key: 'smoke.afterBackup' } }))?.value === true, 'refused restores changed data')
+
+  // Restore.
+  const r = (await call('backups:restore', { name, folder: 'backups', target: { kind: 'ddcc', confirm: 'RESTORE DDCC' } })).data
+  expect(r?.ok && /^ddcc_before_\d{14}$/.test(r.keptAs ?? '') && !!r.safetyBackup && fs.existsSync(r.safetyBackup) && /signed out/.test(r.message), `DDCC restore wrong: ${JSON.stringify(r)}`)
+  expect(!fs.existsSync(pm.restoreMarkerFile()), 'restore marker left behind')
+  const after = await counts('ddcc')
+  expect(after === atBackup, `restored counts differ: ${after} vs ${atBackup}`)
+  const p = client.getPrisma()
+  expect(!(await p.setting.findUnique({ where: { key: 'smoke.afterBackup' } })) && !(await p.plan.findFirst({ where: { name: { endsWith: ' (changed)' } } })), 'changes after the backup still there')
+  expect((await seqNow()) >= seqBefore, 'sync numbers went back')
+  expect((await p.auditLog.count({ where: { action: 'backup.restoredDdcc' } })) === 1 && (await p.dataBackup.count({ where: { reason: 'before-restore', kind: 'ddcc' } })) === 1, 'restore not recorded in the restored data')
+  if (r?.keptAs) {
+    const old = await q(r.keptAs, `SELECT value FROM "Setting" WHERE key = 'smoke.afterBackup'`)
+    expect(old.length === 1, 'previous data not kept')
+  }
+  if (lost && lostBytes) expect(fs.existsSync(lost) && fs.readFileSync(lost).equals(lostBytes), 'missing bank slip not put back')
+  const sh = r?.safetyBackup ? bf.readHeader(r.safetyBackup) : null
+  expect(sh?.header.kind === 'ddcc' && sh.header.reason === 'before-restore', 'safety backup before DDCC restore wrong')
+  // Everyone signed out; the backup's accounts work.
+  const me = (await call('auth:me')).data
+  expect(!me, `still signed in after restore: ${JSON.stringify(me)}`)
+  const login = (await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })).data
+  expect(login?.ok !== false && !!(await call('auth:me')).data, `cannot sign in after restore: ${JSON.stringify(login)}`)
+
+  // A switch interrupted half-way (DDCC stopped) is undone at the next start.
+  await client.disconnectPrisma()
+  const fake = 'ddcc_before_29991231235959'
+  await q('postgres', `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = 'ddcc' AND pid <> pg_backend_pid()`)
+  await q('postgres', `ALTER DATABASE ddcc RENAME TO ${fake}`)
+  fs.writeFileSync(pm.restoreMarkerFile(), JSON.stringify({ keptAs: fake, temp: 'ddcc_rsxxxxxx' }))
+  const note = await pm.recoverInterruptedRestore()
+  const back = await q('postgres', `SELECT datname FROM pg_database WHERE datname IN ('ddcc', '${fake}')`)
+  expect(/undone/.test(note ?? '') && back.length === 1 && back[0].datname === 'ddcc' && !fs.existsSync(pm.restoreMarkerFile()) && (await client.getPrisma().user.count()) > 0, `interrupted restore not undone: ${note} ${JSON.stringify(back)}`)
+
+  // UI: the Restore window explains what happens and needs the typed confirmation.
+  await call('auth:logout')
+  await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+  await win.webContents.reload()
+  let ui: any = null
+  for (let i = 0; i < 480 && !ui?.text; i++) {
+    await new Promise((res) => setTimeout(res, 250))
+    ui = await win.webContents.executeJavaScript(`(() => {
+      const tab = [...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'Backups');
+      if (tab && !document.querySelector('[data-testid=backups-panel]')) tab.click();
+      const d = document.querySelector('[data-testid=restore-dialog]');
+      if (!d) { [...document.querySelectorAll('[data-testid=backups-file]')].find(r => r.querySelector('td')?.title === ${JSON.stringify(name)})?.querySelector('[data-testid=backups-restore]')?.click(); return null; }
+      const box = d.querySelector('[data-testid=restore-ddcc]');
+      if (!box) return null;
+      return { text: box.textContent, confirm: !!d.querySelector('[data-testid=restore-ddcc-confirm]'), goDisabled: d.querySelector('[data-testid=restore-go]')?.disabled };
+    })()`)
+  }
+  expect(/Everyone will be signed out/.test(ui?.text ?? '') && ui.confirm && ui.goDisabled === true, `DDCC restore UI wrong: ${JSON.stringify(ui)}`)
+  await screenshot(win, 'restore-ddcc')
+  await win.webContents.executeJavaScript(`document.querySelector('[data-testid=restore-close]')?.click()`)
+  await call('auth:logout')
+  fs.rmSync(base, { recursive: true, force: true })
+  console.log(`SMOKE_RESTOREDDCC ${failures.length ? 'issues' : 'ok'}`)
   return failures
 }
 
@@ -5251,6 +5381,7 @@ async function smokeTestDatabase(win: BrowserWindow): Promise<string[]> {
   if (restarted.state === 'running') failures.push(...(await smokeTestProjectBackup(win)).map((f) => `backup db: ${f}`))
   if (restarted.state === 'running') failures.push(...(await smokeTestFileBackup(win)).map((f) => `backup files: ${f}`))
   if (restarted.state === 'running') failures.push(...(await smokeTestRestore(win)).map((f) => `restore: ${f}`))
+  if (restarted.state === 'running') failures.push(...(await smokeTestRestoreDdcc(win)).map((f) => `restore ddcc: ${f}`))
 
   const stoppedAgain = await stopDatabase()
   if (stoppedAgain.state !== 'stopped') failures.push('database did not stop after restart')
