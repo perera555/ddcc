@@ -10,7 +10,7 @@ import type { AuditPage, AuditQuery, FindingRow, ProjectScanRow, ScanRunResult, 
 import type { AddPartsInput, AddProjectInput, AddProjectResult, CloneJob, ApplyFixInput, CloneRequest, CodeCheckView, DataLoadInput, DataLoadResult, DataPreview, DataSourcesView, ProjectDetail, ProjectRow, RescanResult, ScanResult, StartCloneResult, UpdateAppInput, UpdateProjectInput } from './projects'
 import type { DatabaseCentreResult } from './databases'
 import type { BackupInspect, BackupRunResult, BackupSchedule, BackupSettingsInput, BackupsView, RestoreInput, RestoreResult } from './backups'
-import type { RunningApp } from './runner'
+import type { InstallInput, InstallPlan, RunningApp } from './runner'
 import type { AlertCentre, AlertSettings } from './alerts'
 import type { ReportRequest, ReportResult } from './reports'
 import type { ToolKey, ToolsReport, ToolVerifyResult } from './tools'
@@ -246,6 +246,8 @@ export interface IpcContract {
   'runner:status': { request: { appIds?: string[] }; response: RunningApp[] | null }
   'runner:output': { request: { appId: string; after?: number }; response: { lines: string[]; lineCount: number } | null }
   'runner:open': { request: { appId: string }; response: ActionResult }
+  'runner:installPlan': { request: { appId: string }; response: InstallPlan }
+  'runner:install': { request: InstallInput; response: ActionResult }
   'backups:verify': { request: { name: string; folder: 'backups' | 'safety'; password?: string }; response: ActionResult & { tables?: number; rows?: number } }
   'security:report': { request: void; response: SecurityReport }
   'security:audit': { request: AuditQuery; response: AuditPage }
@@ -393,6 +395,8 @@ export const IPC_ACCESS: Readonly<Record<IpcChannel, Access>> = {
   'runner:status': 'admin',
   'runner:output': 'admin',
   'runner:open': 'admin',
+  'runner:installPlan': 'admin',
+  'runner:install': 'admin',
   'security:report': 'admin',
   'security:audit': 'admin',
   'security:endSession': 'admin',

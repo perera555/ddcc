@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { formatBytes } from '../../../shared/overview'
 import { APP_ROLES, APP_ROLE_LABELS, type AppRoleKey, type CodeCheckView, type CodeProblem, type DataPreview, type DataSourcesView, type ProjectAppDetail, type ProjectDetail } from '../../../shared/projects'
-import type { RunningApp } from '../../../shared/runner'
+import type { InstallPlan, RunningApp } from '../../../shared/runner'
 import { callBackend } from '../lib/backend'
 
 const input = 'w-full rounded-md border border-slate-600 bg-slate-900 px-2 py-1.5 text-sm outline-none focus:border-sky-500'
@@ -718,7 +718,7 @@ function AppEditor(props: {
           </span>
         )}
       </div>
-      {props.canApprove && a.commandsApproved && a.startCommand && <RunPanel app={a} />}
+      {props.canApprove && a.folderFound && <RunPanel app={a} />}
     </div>
   )
 }
@@ -731,7 +731,19 @@ const RUN_CHIP: Record<RunningApp['status'], { text: string; cls: string }> = {
   crashed: { text: 'Stopped by itself', cls: 'border-red-500/40 bg-red-500/10 text-red-300' }
 }
 
-/** Run / Stop for one app (Phase 6 step 1): only its approved start script, on 127.0.0.1, with live output. */
+function chipFor(run: RunningApp | null): { text: string; cls: string; key: string } {
+  if (run?.task === 'install') {
+    if (run.status === 'running' || run.status === 'starting') return { ...RUN_CHIP.starting, text: 'Installing packages…', key: 'installing' }
+    if (run.status === 'stopping') return { ...RUN_CHIP.stopping, key: 'stopping' }
+    if (run.status === 'crashed') return { ...RUN_CHIP.crashed, text: `Install failed${run.exitCode !== null ? ` (exit code ${run.exitCode})` : ''}`, key: 'install-failed' }
+    return run.exitCode === 0 ? { ...RUN_CHIP.running, text: 'Packages installed', key: 'installed' } : { ...RUN_CHIP.stopped, text: 'Install stopped', key: 'install-stopped' }
+  }
+  const st = run?.status ?? 'stopped'
+  const c = RUN_CHIP[st]
+  return { ...c, text: c.text + (st === 'crashed' && run?.exitCode !== null && run?.exitCode !== undefined ? ` (exit code ${run.exitCode})` : ''), key: st }
+}
+
+/** Run / Stop (Phase 6 step 1) and Install packages (step 2) for one app, with live output. */
 function RunPanel(props: { app: ProjectAppDetail }) {
   const a = props.app
   const [run, setRun] = useState<RunningApp | null>(null)
@@ -739,6 +751,8 @@ function RunPanel(props: { app: ProjectAppDetail }) {
   const [busy, setBusy] = useState(false)
   const [msg, setMsg] = useState<string | null>(null)
   const [showOutput, setShowOutput] = useState(false)
+  const [plan, setPlan] = useState<InstallPlan | null>(null)
+  const [withScripts, setWithScripts] = useState(false)
   const count = useRef(0)
   const box = useRef<HTMLPreElement | null>(null)
 
@@ -787,19 +801,41 @@ function RunPanel(props: { app: ProjectAppDetail }) {
     if (!r.ok || !r.data.ok) setMsg(r.ok ? (r.data as { error: string }).error : r.error)
     await refresh()
   }
+  async function askInstall(): Promise<void> {
+    setMsg(null)
+    setWithScripts(false)
+    const r = await callBackend('runner:installPlan', { appId: a.id })
+    if (!r.ok) return setMsg(r.error)
+    if (!r.data.ok) return setMsg(r.data.error ?? 'Cannot install.')
+    setPlan(r.data)
+  }
+  async function install(): Promise<void> {
+    setBusy(true)
+    setMsg(null)
+    count.current = 0
+    setLines([])
+    const r = await callBackend('runner:install', { appId: a.id, allowScripts: withScripts, confirm: true })
+    setBusy(false)
+    if (!r.ok || !r.data.ok) setMsg(r.ok ? (r.data as { error: string }).error : r.error)
+    else {
+      setPlan(null)
+      setShowOutput(true)
+    }
+    await refresh()
+  }
   async function open(): Promise<void> {
     const r = await callBackend('runner:open', { appId: a.id })
     if (!r.ok || !r.data.ok) setMsg(r.ok ? (r.data as { error: string }).error : r.error)
   }
 
-  const chip = RUN_CHIP[run?.status ?? 'stopped']
+  const chip = chipFor(run)
+  const canRun = a.commandsApproved && !!a.startCommand
   return (
     <div className="mt-3 rounded-md border border-slate-700/70 bg-slate-950/40 p-3" data-testid="app-run">
       <div className="flex flex-wrap items-center gap-2 text-xs">
         <span className="text-slate-400">On this computer:</span>
-        <span className={`rounded-full border px-2 py-0.5 text-[11px] ${chip.cls}`} data-testid="app-run-status" data-status={run?.status ?? 'stopped'}>
+        <span className={`rounded-full border px-2 py-0.5 text-[11px] ${chip.cls}`} data-testid="app-run-status" data-status={run?.status ?? 'stopped'} data-chip={chip.key}>
           {chip.text}
-          {run?.status === 'crashed' && run.exitCode !== null ? ` (exit code ${run.exitCode})` : ''}
         </span>
         {run?.url && (
           <button className="font-mono text-sky-300 underline" onClick={() => void open()} data-testid="app-run-url">
@@ -815,12 +851,19 @@ function RunPanel(props: { app: ProjectAppDetail }) {
           )}
           {active ? (
             <button className="btn-secondary text-xs" onClick={() => void stop()} disabled={busy || run?.status === 'stopping'} data-testid="app-stop">
-              {busy ? 'Stopping…' : 'Stop'}
+              {busy ? 'Stopping…' : run?.task === 'install' ? 'Stop install' : 'Stop'}
             </button>
           ) : (
-            <button className="btn-primary text-xs" onClick={() => void start()} disabled={busy || !a.folderFound} data-testid="app-run-start" title={`Runs ${a.startCommand} in ${a.path}`}>
-              {busy ? 'Starting…' : `Run (${a.startCommand})`}
-            </button>
+            <>
+              <button className="btn-secondary text-xs" onClick={() => void askInstall()} disabled={busy || plan !== null} data-testid="app-install">
+                Install packages…
+              </button>
+              {canRun && (
+                <button className="btn-primary text-xs" onClick={() => void start()} disabled={busy} data-testid="app-run-start" title={`Runs ${a.startCommand} in ${a.path}`}>
+                  {busy ? 'Starting…' : `Run (${a.startCommand})`}
+                </button>
+              )}
+            </>
           )}
         </span>
       </div>
@@ -828,6 +871,37 @@ function RunPanel(props: { app: ProjectAppDetail }) {
         <p className="mt-2 text-xs text-amber-300" data-testid="app-run-exposed">
           ! This app listens on a network address, so other devices may reach it if Windows Firewall allows. Set it to listen on 127.0.0.1.
         </p>
+      )}
+      {!canRun && !active && <p className="mt-2 text-xs text-slate-500">To run this app, choose its start script and approve it above.</p>}
+      {plan && !active && (
+        <div className="mt-2 rounded-md border border-amber-500/40 bg-amber-500/5 p-3 text-xs text-slate-300" data-testid="app-install-confirm">
+          <p className="font-medium text-amber-200">Install the packages of {a.name}?</p>
+          <p className="mt-1">
+            Runs: <code className="font-mono text-slate-100" data-testid="app-install-command">{withScripts ? plan.commandWithScripts : plan.command}</code> in <span className="font-mono break-all">{a.path}</span>
+          </p>
+          {!plan.managerFound && <p className="mt-1 text-red-300">{plan.manager} is not installed on this computer (see the System tab).</p>}
+          <ul className="mt-1 list-disc pl-5 text-slate-400">
+            {plan.notes.map((n) => (
+              <li key={n}>{n}</li>
+            ))}
+          </ul>
+          {plan.projectCode.length > 0 && <p className="mt-1 text-amber-300">! {plan.manager} runs code from the project even without install scripts: {plan.projectCode.join('; ')}. This needs scripts allowed.</p>}
+          <label className="mt-2 flex items-start gap-2">
+            <input type="checkbox" checked={withScripts} onChange={(e) => setWithScripts(e.target.checked)} data-testid="app-install-scripts" />
+            <span>
+              Run install scripts (the packages' own setup programs{plan.ownScripts.length ? ` and this app's: ${plan.ownScripts.join('; ')}` : ''})
+              {withScripts && plan.ownScripts.length > 0 && !plan.ownScriptsApproved && <span className="block text-red-300">This app's install scripts are not approved yet: approve its scripts above first.</span>}
+            </span>
+          </label>
+          <div className="mt-2 flex gap-2">
+            <button className="btn-primary text-xs" onClick={() => void install()} disabled={busy || !plan.managerFound || (withScripts && !plan.ownScriptsApproved) || (!withScripts && plan.projectCode.length > 0)} data-testid="app-install-go">
+              {busy ? 'Starting…' : 'Install'}
+            </button>
+            <button className="btn-secondary text-xs" onClick={() => setPlan(null)} disabled={busy}>
+              Cancel
+            </button>
+          </div>
+        </div>
       )}
       {msg && (
         <p className="mt-2 text-xs text-red-300" data-testid="app-run-error">

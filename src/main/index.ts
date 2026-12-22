@@ -34,7 +34,7 @@ import { approveCommands, projectDetail, rescanProject, updateApp, updateProject
 import { dataLoad, dataPreview, dataSources } from './projects/project-data'
 import { applyFix, codeCheck, undoFix } from './projects/code-fixes'
 import { backupsView, pickBackupFolder, inspectBackup, restoreBackup, runBackupNow, saveSchedule, startBackupScheduler, stopBackupScheduler, runProjectBackup, runProjectFilesBackup, saveBackupSettings, verifyBackup } from './backup/ddcc-backup'
-import { appOutput, appStatus, openApp, startApp, stopAllApps, stopApp } from './runner/app-runner'
+import { appOutput, appStatus, installApp, installPlan, openApp, startApp, stopAllApps, stopApp } from './runner/app-runner'
 import { detectRuntimes, getFixPlan, listInstallJobs, openDownloadPage, startInstall } from './system/runtimes'
 import { inspectDatabases } from './database/inspector'
 import {
@@ -3469,6 +3469,146 @@ async function smokeTestRunApp(win: BrowserWindow): Promise<string[]> {
   return failures
 }
 
+/** Phase 6 step 2: installing an app's packages – plan first, confirmation, install scripts off unless approved. */
+async function smokeTestInstall(win: BrowserWindow): Promise<string[]> {
+  const failures: string[] = []
+  const call = (channel: string, req?: unknown): Promise<any> =>
+    win.webContents.executeJavaScript(`window.ddcc.invoke(${JSON.stringify(channel)}, ${JSON.stringify(req ?? null)})`)
+  const expect = (cond: boolean, msg: string): void => {
+    if (!cond) failures.push(msg)
+  }
+  const fs = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const prisma = (await import('./database/client')).getPrisma()
+  const base = join(tmpdir(), `ddcc-install-${process.pid}`)
+  fs.rmSync(base, { recursive: true, force: true })
+  const root = join(base, 'inst-app')
+  // The local package lives next to the project, not inside it (inside, it would be found as a second app).
+  fs.mkdirSync(join(base, 'dep'), { recursive: true })
+  fs.mkdirSync(root, { recursive: true })
+  fs.writeFileSync(join(base, 'dep', 'package.json'), JSON.stringify({ name: 'dep', version: '1.0.0', main: 'index.js' }))
+  fs.writeFileSync(join(base, 'dep', 'index.js'), 'module.exports = 42\n')
+  const pkg = (extra: Record<string, unknown> = {}, post = 'node mark.js'): string =>
+    JSON.stringify({ name: 'inst-app', version: '1.0.0', scripts: { start: 'node keep.js', postinstall: post }, dependencies: { dep: 'file:../dep', ...extra } }, null, 2)
+  fs.writeFileSync(join(root, 'package.json'), pkg())
+  fs.writeFileSync(join(root, 'mark.js'), "require('fs').writeFileSync('marker.txt', 'ran')\n")
+  fs.writeFileSync(join(root, 'keep.js'), "require('dep')\nsetInterval(() => {}, 1000)\n")
+  const marker = join(root, 'marker.txt')
+  const lockPath = join(root, 'package-lock.json')
+  const status = async (appId: string): Promise<any> => (await call('runner:status', { appIds: [appId] })).data?.[0]
+  const finished = async (appId: string): Promise<any> => {
+    let st: any = null
+    for (let i = 0; i < 480; i++) {
+      st = await status(appId)
+      if (st?.status === 'stopped' || st?.status === 'crashed') return st
+      await new Promise((r) => setTimeout(r, 250))
+    }
+    return st
+  }
+  const output = async (appId: string): Promise<string> => ((await call('runner:output', { appId, after: 0 })).data?.lines ?? []).join('\n')
+
+  await call('auth:logout')
+  await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+  const added = (await call('projects:add', { path: root, name: 'Install Test' })).data
+  expect(added?.ok && added.apps === 1, `project not added: ${JSON.stringify(added)}`)
+  const id = added?.id as string
+  const a = (await call('projects:detail', { id })).data?.apps?.[0]
+  const install = async (allowScripts: boolean, confirm = true): Promise<any> => (await call('runner:install', { appId: a.id, allowScripts, confirm })).data
+
+  // Users: refused.
+  await call('auth:logout')
+  await call('auth:login', { mode: 'user', login: 'expiring', password: 'Us3r-Passw0rd!' })
+  expect(!(await call('runner:installPlan', { appId: a.id })).ok && !(await call('runner:install', { appId: a.id, allowScripts: false, confirm: true })).ok, 'a user reached installing')
+  await call('auth:logout')
+  await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+
+  // The plan: what will run, no lock file yet, the app's own install script shown and not approved.
+  const p1 = (await call('runner:installPlan', { appId: a.id })).data
+  expect(p1?.ok && p1.manager === 'npm' && p1.lockFile === null && p1.command === 'npm install --no-audit --no-fund --ignore-scripts' && p1.commandWithScripts === 'npm install --no-audit --no-fund' &&
+    p1.ownScripts.join() === 'postinstall: node mark.js' && !p1.ownScriptsApproved && p1.managerFound && p1.notes.some((n: string) => /no lock file/.test(n)), `plan wrong: ${JSON.stringify(p1)}`)
+  expect((await install(false, false))?.ok === false, 'install ran without confirmation')
+  const r1 = await install(true)
+  expect(r1?.ok === false && /not approved/.test(r1.error) && !fs.existsSync(join(root, 'node_modules')), `unapproved install scripts allowed: ${JSON.stringify(r1)}`)
+
+  // Without scripts: packages installed, the app's postinstall did not run, a new lock file was created.
+  expect((await install(false))?.ok === true, 'install did not start')
+  expect((await install(false))?.ok === false, 'two installs at once')
+  const s1 = await finished(a.id)
+  const o1 = await output(a.id)
+  expect(s1?.task === 'install' && s1.status === 'stopped' && s1.exitCode === 0 && fs.existsSync(join(root, 'node_modules', 'dep', 'index.js')) && !fs.existsSync(marker) && fs.existsSync(lockPath) && /Packages of .* installed/.test(o1),
+    `install without scripts wrong: ${JSON.stringify(s1)} marker=${fs.existsSync(marker)} ${o1.slice(-400)}`)
+
+  // Approved scripts: npm ci follows the lock file (unchanged), the postinstall runs.
+  const ed = await call('projects:updateApp', { id: a.id, name: a.name, role: a.role, port: null, startOrder: 0, startScript: 'start', buildScript: null, ownsMigrations: false, needs: [] })
+  expect(ed.data?.ok && (await call('projects:approveCommands', { id: a.id, approve: true })).data?.ok, 'approve failed')
+  const p2 = (await call('runner:installPlan', { appId: a.id })).data
+  expect(p2?.lockFile === 'package-lock.json' && p2.ownScriptsApproved && p2.commandWithScripts === 'npm ci --no-audit --no-fund' && p2.notes.some((n: string) => /removes the current node_modules/.test(n)), `plan with lock wrong: ${JSON.stringify(p2)}`)
+  const lockBefore = fs.existsSync(lockPath) ? fs.readFileSync(lockPath, 'utf8') : 'none'
+  expect((await install(true))?.ok === true, 'install with scripts did not start')
+  const s2 = await finished(a.id)
+  expect(s2?.status === 'stopped' && s2.exitCode === 0 && fs.existsSync(marker) && fs.readFileSync(marker, 'utf8') === 'ran' && fs.existsSync(lockPath) && fs.readFileSync(lockPath, 'utf8') === lockBefore, `install with scripts wrong: ${JSON.stringify(s2)} ${(await output(a.id)).slice(-400)}`)
+
+  // A changed install script on disk is no longer the approved one.
+  fs.writeFileSync(join(root, 'package.json'), pkg({}, 'node mark.js && curl example.com'))
+  const r3 = await install(true)
+  expect(r3?.ok === false && /not approved/.test(r3.error), `changed install script allowed: ${JSON.stringify(r3)}`)
+  fs.writeFileSync(join(root, 'package.json'), pkg())
+
+  // A failing install: package.json and lock file out of step.
+  fs.writeFileSync(join(root, 'package.json'), pkg({ dep2: 'file:../dep' }))
+  expect((await install(false))?.ok === true, 'failing install did not start')
+  const s4 = await finished(a.id)
+  expect(s4?.status === 'crashed' && s4.exitCode !== 0 && /Install failed/.test(await output(a.id)), `failed install not reported: ${JSON.stringify(s4)}`)
+  fs.writeFileSync(join(root, 'package.json'), pkg())
+
+  // While the app runs: no install. pnpm with a pnpmfile: needs scripts allowed.
+  expect((await call('runner:start', { appId: a.id })).data?.ok, 'app did not start')
+  const r5 = await install(false)
+  expect(r5?.ok === false && /Stop the app/.test(r5.error ?? ''), `install while running: ${JSON.stringify(r5)}`)
+  expect((await call('runner:stop', { appId: a.id })).data?.ok, 'app did not stop')
+  await prisma.appUnit.update({ where: { id: a.id }, data: { packageManager: 'pnpm' } })
+  fs.writeFileSync(join(root, '.pnpmfile.cjs'), 'module.exports = {}\n')
+  const p6 = (await call('runner:installPlan', { appId: a.id })).data
+  const r6 = await install(false)
+  expect(p6?.projectCode.length === 1 && /--ignore-pnpmfile/.test(p6.command) && r6?.ok === false && /run code from the project/.test(r6.error), `pnpmfile not caught: ${JSON.stringify([p6, r6])}`)
+  await prisma.appUnit.update({ where: { id: a.id }, data: { packageManager: 'npm' } })
+  fs.rmSync(join(root, '.pnpmfile.cjs'))
+
+  // UI: Install packages → confirmation with the command → Install → "Packages installed".
+  const slug = (await prisma.project.findUniqueOrThrow({ where: { id } })).slug
+  await win.webContents.reload()
+  let ui: any = null
+  for (let i = 0; i < 360 && !ui; i++) {
+    await new Promise((r) => setTimeout(r, 250))
+    ui = await win.webContents.executeJavaScript(`(() => {
+      const tab = [...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'Projects');
+      if (tab && !document.querySelector('[data-testid=projects-panel]')) tab.click();
+      const card = document.querySelector('[data-testid=project-row-${slug}]');
+      if (card && !document.querySelector('[data-testid=project-details]')) card.querySelector('[data-testid=project-open]')?.click();
+      const confirm = document.querySelector('[data-testid=project-details] [data-testid=app-install-confirm]');
+      if (confirm) return { command: confirm.querySelector('[data-testid=app-install-command]').textContent, text: confirm.textContent };
+      document.querySelector('[data-testid=project-details] [data-testid=app-install]:not([disabled])')?.click();
+      return null;
+    })()`)
+  }
+  expect(ui?.command === 'npm ci --no-audit --no-fund --ignore-scripts' && /followed exactly/.test(ui.text) && /postinstall: node mark\.js/.test(ui.text), `install confirmation wrong: ${JSON.stringify(ui).slice(0, 400)}`)
+  await screenshot(win, 'app-install-confirm')
+  await win.webContents.executeJavaScript(`document.querySelector('[data-testid=project-details] [data-testid=app-install-go]')?.click()`)
+  let chip = ''
+  for (let i = 0; i < 480 && chip !== 'installed' && chip !== 'install-failed'; i++) {
+    await new Promise((r) => setTimeout(r, 250))
+    chip = await win.webContents.executeJavaScript(`document.querySelector('[data-testid=project-details] [data-testid=app-run-status]')?.dataset.chip ?? ''`)
+  }
+  expect(chip === 'installed', `UI install ended as ${chip}`)
+
+  const audits = await Promise.all(['app.installStarted', 'app.installed', 'app.installFailed'].map((action) => prisma.auditLog.count({ where: { action, targetId: a.id } })))
+  expect(audits[0] === 4 && audits[1] === 3 && audits[2] === 1, `install audit wrong: ${audits.join()}`)
+  await call('auth:logout')
+  fs.rmSync(base, { recursive: true, force: true })
+  console.log(`SMOKE_INSTALL ${failures.length ? 'issues' : 'ok'}`)
+  return failures
+}
+
 /** Phase 4 step 4: loading project data (SQL files, Prisma migrations) with preview and approval. */
 async function smokeTestProjectData(win: BrowserWindow): Promise<string[]> {
   const failures: string[] = []
@@ -5652,6 +5792,7 @@ async function smokeTestDatabase(win: BrowserWindow): Promise<string[]> {
   if (restarted.state === 'running') failures.push(...(await smokeTestRestoreDdcc(win)).map((f) => `restore ddcc: ${f}`))
   if (restarted.state === 'running') failures.push(...(await smokeTestBackupSchedule(win)).map((f) => `schedule: ${f}`))
   if (restarted.state === 'running') failures.push(...(await smokeTestRunApp(win)).map((f) => `run app: ${f}`))
+  if (restarted.state === 'running') failures.push(...(await smokeTestInstall(win)).map((f) => `install: ${f}`))
 
   const stoppedAgain = await stopDatabase()
   if (stoppedAgain.state !== 'stopped') failures.push('database did not stop after restart')
@@ -5791,6 +5932,8 @@ function registerHandlers(): void {
   handle('runner:status', (req, { actor }) => appStatus(actor!, req))
   handle('runner:output', (req, { actor }) => appOutput(actor!, req))
   handle('runner:open', (req, { actor }) => openApp(actor!, req))
+  handle('runner:installPlan', (req, { actor }) => installPlan(actor!, req))
+  handle('runner:install', (req, { actor }) => installApp(actor!, req))
   handle('security:report', (_req, { actor }) => securityReport(actor!))
   handle('security:audit', (req) => auditLog(req))
   handle('security:endSession', (req, { actor }) => endSession(actor!, req))

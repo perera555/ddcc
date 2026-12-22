@@ -4,6 +4,8 @@ export type RunStatus = 'starting' | 'running' | 'stopping' | 'stopped' | 'crash
 
 export interface RunningApp {
   appId: string
+  /** run = the app's start script; install = installing its packages. */
+  task: 'run' | 'install'
   status: RunStatus
   pid: number | null
   command: string | null
@@ -15,4 +17,31 @@ export interface RunningApp {
   exposure: 'local' | 'network' | 'unknown'
   url: string | null
   lineCount: number
+}
+
+/** What "Install packages" would do, shown before anything runs (Phase 6 step 2). */
+export interface InstallPlan {
+  ok: boolean
+  error?: string
+  manager: string
+  /** The command with install scripts off and on. */
+  command: string
+  commandWithScripts: string
+  managerFound: boolean
+  lockFile: string | null
+  nodeModules: boolean
+  /** The app's own install scripts ("postinstall: node setup.js"), read from package.json now. */
+  ownScripts: string[]
+  /** True when the app's own install scripts are exactly the approved ones (or there are none). */
+  ownScriptsApproved: boolean
+  /** Settings files that make the package manager run project code (pnpmfile, yarnPath, plugins). */
+  projectCode: string[]
+  notes: string[]
+}
+
+export interface InstallInput {
+  appId: string
+  /** Run install scripts (the app's own and its packages'). Off by default. */
+  allowScripts: boolean
+  confirm: boolean
 }
