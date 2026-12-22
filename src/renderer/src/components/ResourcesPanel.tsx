@@ -335,6 +335,13 @@ function StorageSection() {
   const [projectId, setProjectId] = useState('')
   const [st, setSt] = useState<StorageScanState | null>(null)
   const [msg, setMsg] = useState<{ text: string; error: boolean } | null>(null)
+  const [picked, setPicked] = useState<string[]>([])
+  const [confirming, setConfirming] = useState(false)
+  const [cleaning, setCleaning] = useState(false)
+  useEffect(() => {
+    setPicked([])
+    setConfirming(false)
+  }, [projectId])
   useEffect(() => {
     void callBackend('projects:brief').then((r) => {
       if (r.ok) {
@@ -362,6 +369,23 @@ function StorageSection() {
     if (!r.ok || !r.data.ok) setMsg({ text: r.ok ? (r.data as { error: string }).error : r.error, error: true })
     await refresh()
   }
+  async function cleanup(): Promise<void> {
+    setCleaning(true)
+    setMsg(null)
+    const r = await callBackend('storage:cleanup', { projectId, paths: picked, confirm: true })
+    setCleaning(false)
+    setConfirming(false)
+    if (!r.ok) setMsg({ text: r.error, error: true })
+    else {
+      const d = r.data
+      const parts = [`Moved ${d.moved.length} item(s), ${formatBytes(d.bytes)}, to the Recycle Bin.`]
+      if (d.failed.length) parts.push(`Not moved: ${d.failed.map((f) => `${f.path.split(/[\\/]/).pop()} – ${f.error}`).join('; ')}`)
+      if (d.error && !d.moved.length && !d.failed.length) parts.splice(0, 1, d.error)
+      setMsg({ text: parts.join(' '), error: !d.ok })
+      setPicked([])
+    }
+    await refresh()
+  }
   async function exportAs(format: 'csv' | 'html'): Promise<void> {
     const r = await callBackend('storage:export', { projectId, format })
     if (r.ok && r.data.ok) setMsg({ text: `Saved: ${r.data.path}`, error: false })
@@ -374,7 +398,7 @@ function StorageSection() {
     <div className="rounded-lg border border-slate-700 bg-slate-800/60 p-4" data-testid="storage">
       <div className="flex flex-wrap items-center gap-2">
         <h3 className="text-sm font-semibold">Project storage</h3>
-        <span className="text-xs text-slate-400">What takes the space, the largest and duplicate files, and what could be made again. Reading only – nothing is removed here.</span>
+        <span className="text-xs text-slate-400">What takes the space, the largest and duplicate files, and what could be made again. Only items you tick and confirm are moved – to the Recycle Bin.</span>
         <span className="ml-auto flex items-center gap-2">
           <select className="rounded border border-slate-600 bg-slate-900 px-2 py-1 text-xs" value={projectId} onChange={(e) => setProjectId(e.target.value)} data-testid="storage-project">
             {projects.length === 0 && <option value="">No projects yet</option>}
@@ -466,9 +490,38 @@ function StorageSection() {
           </div>
 
           <div>
-            <h4 className="mb-1 font-semibold text-slate-200">
-              Can be made again <span className="font-normal text-slate-400">({formatBytes(rep.cleanupBytes)})</span>
-            </h4>
+            <div className="mb-1 flex flex-wrap items-center gap-2">
+              <h4 className="font-semibold text-slate-200">
+                Can be made again <span className="font-normal text-slate-400">({formatBytes(rep.cleanupBytes)})</span>
+              </h4>
+              {picked.length > 0 && !confirming && (
+                <button className="btn-secondary ml-auto text-xs" onClick={() => setConfirming(true)} disabled={scanning} data-testid="storage-clean">
+                  Move {picked.length} to the Recycle Bin…
+                </button>
+              )}
+            </div>
+            {confirming && (() => {
+              const chosen = rep.cleanup.filter((c) => picked.includes(c.path))
+              const size = chosen.reduce((n, c) => n + c.bytes, 0)
+              const reinstall = chosen.filter((c) => c.needsReinstall)
+              return (
+                <div className="mb-2 rounded-md border border-amber-500/40 bg-amber-500/5 p-3" data-testid="storage-clean-confirm">
+                  <p className="font-medium text-amber-200">
+                    Move {chosen.length} item(s), {formatBytes(size)}, to the Recycle Bin?
+                  </p>
+                  <p className="mt-1 text-slate-300">They can be restored from the Recycle Bin. Nothing else in the project is touched, and nothing is deleted permanently.</p>
+                  {reinstall.length > 0 && <p className="mt-1 text-amber-300">! {reinstall.map((c) => c.relative).join(', ')}: the app will not run until you use "Install packages" again (needs the internet).</p>}
+                  <div className="mt-2 flex gap-2">
+                    <button className="btn-primary text-xs" onClick={() => void cleanup()} disabled={cleaning} data-testid="storage-clean-yes">
+                      {cleaning ? 'Moving…' : 'Yes, move to the Recycle Bin'}
+                    </button>
+                    <button className="btn-secondary text-xs" onClick={() => setConfirming(false)} disabled={cleaning}>
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+              )
+            })()}
             {rep.cleanup.length === 0 ? (
               <p className="text-slate-500">Nothing found.</p>
             ) : (
@@ -476,6 +529,16 @@ function StorageSection() {
                 <tbody>
                   {rep.cleanup.slice(0, 30).map((c) => (
                     <tr key={c.path} className="border-t border-slate-700/60">
+                      <td className="w-6 py-1">
+                        <input
+                          type="checkbox"
+                          checked={picked.includes(c.path)}
+                          onChange={(e) => setPicked(e.target.checked ? [...picked, c.path] : picked.filter((x) => x !== c.path))}
+                          aria-label={`Choose ${c.relative}`}
+                          data-testid="storage-pick"
+                          data-path={c.relative}
+                        />
+                      </td>
                       <td className="py-1 font-mono text-slate-300">{c.relative}</td>
                       <td className="py-1 text-slate-400">{c.reason}</td>
                       <td className="py-1 text-right font-mono">{formatBytes(c.bytes)}</td>

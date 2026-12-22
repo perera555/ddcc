@@ -36,7 +36,7 @@ import { applyFix, codeCheck, undoFix } from './projects/code-fixes'
 import { backupsView, pickBackupFolder, inspectBackup, restoreBackup, runBackupNow, saveSchedule, startBackupScheduler, stopBackupScheduler, runProjectBackup, runProjectFilesBackup, saveBackupSettings, verifyBackup } from './backup/ddcc-backup'
 import { resourcesView, startResourceMonitor, stopResourceMonitor } from './resources/monitor'
 import { saveResourceLimits } from './resources/resource-alerts'
-import { exportStorageReport, startStorageScan, storageState } from './resources/storage'
+import { cleanupItems, exportStorageReport, startStorageScan, storageState } from './resources/storage'
 import { appOutput, appStatus, installApp, installPlan, openApp, projectRunStatus, runningOverview, saveRunSettings, startApp, startProject, stopAllApps, stopApp, stopEverything, stopProject } from './runner/app-runner'
 import { detectRuntimes, getFixPlan, listInstallJobs, openDownloadPage, startInstall } from './system/runtimes'
 import { inspectDatabases } from './database/inspector'
@@ -4146,6 +4146,148 @@ async function smokeTestStorage(win: BrowserWindow): Promise<string[]> {
   return failures
 }
 
+/** Phase 11 step 4: safe cleanup – chosen made-again items to the Recycle Bin, after confirmation. */
+async function smokeTestCleanup(win: BrowserWindow): Promise<string[]> {
+  const failures: string[] = []
+  const call = (channel: string, req?: unknown): Promise<any> =>
+    win.webContents.executeJavaScript(`window.ddcc.invoke(${JSON.stringify(channel)}, ${JSON.stringify(req ?? null)})`)
+  const expect = (cond: boolean, msg: string): void => {
+    if (!cond) failures.push(msg)
+  }
+  const fs = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const prisma = (await import('./database/client')).getPrisma()
+  const storage = await import('./resources/storage')
+  const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms))
+  const base = join(tmpdir(), `ddcc-cleanup-${process.pid}`)
+  fs.rmSync(base, { recursive: true, force: true })
+  const root = join(base, 'clean-app')
+  const bin = join(base, 'recycle-bin')
+  const put = (rel: string, data: string): void => {
+    fs.mkdirSync(dirname(join(root, rel)), { recursive: true })
+    fs.writeFileSync(join(root, rel), data)
+  }
+  put('package.json', JSON.stringify({ name: 'clean-app', version: '1.0.0', scripts: { start: 'node server.js' } }))
+  put('server.js', 'setInterval(() => {}, 1000)\n')
+  put('.gitignore', 'node_modules\ndist\ncoverage\n')
+  put('src/a.js', 'export const a = 1\n')
+  put('build/keep.js', 'source\n')
+  put('node_modules/pkg/index.js', 'module.exports = 1\n')
+  put('node_modules/.cache/x', 'cache')
+  put('dist/bundle.js', 'bundle')
+  put('.next/cache/x', 'next cache')
+  put('coverage/lcov.info', 'coverage')
+  put('.git/HEAD', 'ref: refs/heads/main\n')
+  put('npm-debug.log', 'debug')
+  put('Thumbs.db', 'thumbs')
+  storage.setCleanupTestBin(bin)
+  const P = (rel: string): string => join(root, rel)
+  const scanned = async (id: string): Promise<any> => {
+    await call('storage:scan', { projectId: id })
+    let st: any = null
+    for (let i = 0; i < 240 && st?.state !== 'done' && st?.state !== 'failed'; i++) {
+      await sleep(200)
+      st = (await call('storage:state', { projectId: id })).data
+    }
+    return st?.report
+  }
+
+  await call('auth:logout')
+  await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+  const added = (await call('projects:add', { path: root, name: 'Cleanup Test' })).data
+  const id = added?.id as string
+  const app = (await call('projects:detail', { id })).data?.apps?.[0]
+  const clean = async (paths: string[], confirm = true): Promise<any> => (await call('storage:cleanup', { projectId: id, paths, confirm })).data
+  expect((await clean([P('dist')]))?.error === 'Scan the project first.', 'cleanup before a scan')
+  await scanned(id)
+
+  await call('auth:logout')
+  await call('auth:login', { mode: 'user', login: 'expiring', password: 'Us3r-Passw0rd!' })
+  expect(!(await call('storage:cleanup', { projectId: id, paths: [P('dist')], confirm: true })).ok && fs.existsSync(P('dist')), 'a user cleaned up')
+  await call('auth:logout')
+  await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+
+  // Refusals: no confirmation, nothing chosen, not in the report (also via ..), nothing moved.
+  expect(/Confirm first/.test((await clean([P('dist')], false))?.error ?? ''), 'cleanup without confirmation')
+  expect(/at least one/.test((await clean([]))?.error ?? ''), 'empty cleanup accepted')
+  for (const bad of [P('src'), P('src/a.js'), P('dist\\..\\src'), P('build'), root, P('.git')]) expect(/Not in the latest report/.test((await clean([bad]))?.error ?? ''), `not-listed item accepted: ${bad}`)
+  expect(fs.existsSync(P('src/a.js')) && fs.existsSync(P('build/keep.js')) && fs.existsSync(P('dist/bundle.js')) && !fs.existsSync(bin), 'something moved during refusals')
+
+  // Packages of a running app: refused. Changed since the scan: refused.
+  await call('projects:updateApp', { id: app.id, name: app.name, role: app.role, port: null, startOrder: 0, startScript: 'start', buildScript: null, ownsMigrations: false, needs: [] })
+  await call('projects:approveCommands', { id: app.id, approve: true })
+  expect((await call('runner:start', { appId: app.id })).data?.ok, 'app did not start')
+  await sleep(1500)
+  const r1 = await clean([P('node_modules')])
+  expect(r1?.moved.length === 0 && /running/.test(r1?.failed[0]?.error ?? '') && fs.existsSync(P('node_modules/pkg/index.js')), `running app's packages moved: ${JSON.stringify(r1)}`)
+  await call('runner:stop', { appId: app.id })
+  put('.gitignore', 'node_modules\ndist\n')
+  const r2 = await clean([P('coverage')])
+  expect(r2?.moved.length === 0 && /no longer looks like/.test(r2?.failed[0]?.error ?? '') && fs.existsSync(P('coverage/lcov.info')), `changed item moved: ${JSON.stringify(r2)}`)
+
+  // Chosen items: moved to the (test) Recycle Bin; nothing else touched.
+  const r3 = await clean([P('dist'), P('.next'), P('npm-debug.log'), P('node_modules/.cache'), P('Thumbs.db')])
+  const binned = fs.existsSync(bin) ? fs.readdirSync(bin).map((n) => n.replace(/^\d+-[a-z0-9]+-/, '')).sort() : []
+  expect(r3?.ok && r3.moved.length === 5 && r3.bytes > 0 && binned.join() === ['.cache', '.next', 'Thumbs.db', 'dist', 'npm-debug.log'].sort().join(), `cleanup wrong: ${JSON.stringify(r3)} bin=${binned.join()}`)
+  expect(!fs.existsSync(P('dist')) && !fs.existsSync(P('.next')) && fs.existsSync(P('src/a.js')) && fs.existsSync(P('build/keep.js')) && fs.existsSync(P('.git/HEAD')) && fs.existsSync(P('node_modules/pkg/index.js')) && fs.existsSync(P('coverage/lcov.info')),
+    'cleanup touched other files')
+  const left = ((await call('storage:state', { projectId: id })).data?.report?.cleanup ?? []).map((c: any) => c.relative).sort()
+  expect(!left.includes('dist') && left.includes('node_modules'), `report not updated: ${left.join()}`)
+  expect((await clean([P('dist')]))?.error?.startsWith('Not in the latest report'), 'moved item offered again')
+  const audit = await prisma.auditLog.findMany({ where: { action: 'storage.cleaned', targetId: id } })
+  expect(audit.length === 3 && audit.some((a: any) => a.details?.moved?.length === 5), `cleanup audit wrong: ${audit.length}`)
+
+  // UI: tick node_modules, confirm (with the reinstall warning), moved.
+  const slugId = JSON.stringify(id)
+  await win.webContents.reload()
+  let step: any = null
+  for (let i = 0; i < 400 && step !== 'done'; i++) {
+    await sleep(250)
+    step = await win.webContents.executeJavaScript(`(() => {
+      const tab = [...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'Resources');
+      if (tab && !document.querySelector('[data-testid=resources-panel]')) { tab.click(); return 'tab'; }
+      const sel = document.querySelector('[data-testid=storage-project]');
+      if (!sel || ![...sel.options].some(o => o.value === ${slugId})) return 'wait';
+      if (sel.value !== ${slugId}) {
+        Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(sel, ${slugId});
+        sel.dispatchEvent(new Event('change', { bubbles: true }));
+        return 'select';
+      }
+      const box = [...document.querySelectorAll('[data-testid=storage-pick]')].find(b => b.dataset.path === 'node_modules');
+      if (!box) return 'report';
+      if (!box.checked) { box.click(); return 'ticked'; }
+      const confirm = document.querySelector('[data-testid=storage-clean-confirm]');
+      if (!confirm) { document.querySelector('[data-testid=storage-clean]')?.click(); return 'ask'; }
+      if (!/Install packages/.test(confirm.textContent)) return 'no-warning';
+      document.querySelector('[data-testid=storage-clean-yes]')?.click();
+      return 'done';
+    })()`)
+  }
+  let gone = false
+  for (let i = 0; i < 40 && !gone; i++) {
+    await sleep(250)
+    gone = !fs.existsSync(P('node_modules'))
+  }
+  expect(step === 'done' && gone && fs.existsSync(P('src/a.js')), `UI cleanup failed at "${step}"`)
+  await screenshot(win, 'storage-cleanup')
+
+  // Once, by hand: DDCC_SMOKE_REAL_TRASH=1 sends one tiny file to the real Windows Recycle Bin.
+  if (process.env['DDCC_SMOKE_REAL_TRASH'] === '1') {
+    storage.setCleanupTestBin(null)
+    put('ddcc-real-trash-check.tmp', 'DDCC test: safe to empty from the Recycle Bin')
+    await scanned(id)
+    const rt = await clean([P('ddcc-real-trash-check.tmp')])
+    expect(rt?.ok && rt.moved.length === 1 && !fs.existsSync(P('ddcc-real-trash-check.tmp')), `real Recycle Bin failed: ${JSON.stringify(rt)}`)
+    console.log(`SMOKE_REALTRASH ${rt?.ok ? 'ok' : 'issues'}`)
+  }
+  storage.setCleanupTestBin(null)
+  await call('auth:logout')
+  // Windows may hold the stopped app's folder for a moment.
+  fs.rmSync(base, { recursive: true, force: true, maxRetries: 20, retryDelay: 500 })
+  console.log(`SMOKE_CLEANUP ${failures.length ? 'issues' : 'ok'}`)
+  return failures
+}
+
 /** Phase 4 step 4: loading project data (SQL files, Prisma migrations) with preview and approval. */
 async function smokeTestProjectData(win: BrowserWindow): Promise<string[]> {
   const failures: string[] = []
@@ -6338,6 +6480,7 @@ async function smokeTestDatabase(win: BrowserWindow): Promise<string[]> {
   if (restarted.state === 'running' && want('Resources')) failures.push(...(await smokeTestResources(win)).map((f) => `resources: ${f}`))
   if (restarted.state === 'running' && want('ResourceAlerts')) failures.push(...(await smokeTestResourceAlerts(win)).map((f) => `resource alerts: ${f}`))
   if (restarted.state === 'running' && want('Storage')) failures.push(...(await smokeTestStorage(win)).map((f) => `storage: ${f}`))
+  if (restarted.state === 'running' && want('Cleanup')) failures.push(...(await smokeTestCleanup(win)).map((f) => `cleanup: ${f}`))
 
   const stoppedAgain = await stopDatabase()
   if (stoppedAgain.state !== 'stopped') failures.push('database did not stop after restart')
@@ -6489,6 +6632,7 @@ function registerHandlers(): void {
   handle('storage:scan', (req, { actor }) => startStorageScan(actor!, req))
   handle('storage:state', (req, { actor }) => storageState(actor!, req))
   handle('storage:export', (req, { actor }) => exportStorageReport(actor!, req))
+  handle('storage:cleanup', (req, { actor }) => cleanupItems(actor!, req))
   handle('runner:stopAll', (_req, { actor }) => stopEverything(actor!))
   handle('security:report', (_req, { actor }) => securityReport(actor!))
   handle('security:audit', (req) => auditLog(req))

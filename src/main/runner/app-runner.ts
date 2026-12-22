@@ -812,3 +812,11 @@ export async function stopEverything(actor: Actor): Promise<ActionResult & { sto
     .catch(() => undefined)
   return failed ? { ok: false, error: `${failed} app(s) did not stop within 10 seconds.` } : { ok: true, stopped: active.length }
 }
+
+/** Folders of apps that are running or installing now (cleanup must not touch their packages). */
+export async function activeAppFolders(): Promise<string[]> {
+  const ids = [...runs.values()].filter((r) => isActive(r)).map((r) => r.appId)
+  if (!ids.length) return []
+  const apps = await getPrisma().appUnit.findMany({ where: { id: { in: ids } }, select: { path: true } })
+  return apps.map((a) => a.path)
+}

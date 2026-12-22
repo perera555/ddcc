@@ -131,3 +131,18 @@ export interface StorageScanState {
   error: string | null
   report: StorageReport | null
 }
+
+/** Phase 11 step 4: moving chosen made-again items to the Recycle Bin. */
+export interface CleanupRequest {
+  projectId: string
+  /** absolute paths, exactly as listed in the latest report */
+  paths: string[]
+  confirm: boolean
+}
+export interface CleanupResult {
+  ok: boolean
+  error?: string
+  moved: Array<{ path: string; bytes: number }>
+  failed: Array<{ path: string; error: string }>
+  bytes: number
+}

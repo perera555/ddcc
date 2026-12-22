@@ -1,13 +1,14 @@
 import { createHash } from 'node:crypto'
 import { createReadStream, existsSync, readFileSync } from 'node:fs'
-import { lstat, readdir, stat, writeFile } from 'node:fs/promises'
+import { lstat, mkdir, readdir, rename, stat, writeFile } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
-import { app, BrowserWindow, dialog } from 'electron'
+import { app, BrowserWindow, dialog, shell } from 'electron'
 import type { ActionResult } from '../../shared/ipc'
 import { formatBytes } from '../../shared/overview'
-import { STORAGE_KIND_LABELS, type CleanupItem, type StorageKind, type StorageReport, type StorageScanState } from '../../shared/resources'
+import { STORAGE_KIND_LABELS, type CleanupItem, type CleanupRequest, type CleanupResult, type StorageKind, type StorageReport, type StorageScanState } from '../../shared/resources'
 import type { Actor } from '../auth/auth-service'
 import { getPrisma } from '../database/client'
+import { activeAppFolders } from '../runner/app-runner'
 
 /**
  * Project storage report (Phase 11 step 3). Read-only: walks the project's folders (never following links or
@@ -346,4 +347,102 @@ export async function exportStorageReport(actor: Actor, req: { projectId?: unkno
   }
   await getPrisma().auditLog.create({ data: { actorId: actor.id, action: 'storage.exported', targetType: 'Project', targetId: r.projectId, details: { format } } })
   return { ok: true, path }
+}
+
+// ---------------------------------------------------------------- Safe cleanup (Phase 11 step 4)
+
+const inside = (child: string, parent: string): boolean => (resolve(child) + sep).toLowerCase().startsWith((resolve(parent) + sep).toLowerCase())
+const samePath = (a: string, b: string): boolean => resolve(a).toLowerCase() === resolve(b).toLowerCase()
+
+let testBin: string | null = null
+/** Smoke tests only: "Recycle Bin" is this folder; null = the real Recycle Bin. */
+export function setCleanupTestBin(dir: string | null): void {
+  if (process.env['DDCC_SMOKE_TEST'] === '1') testBin = dir
+}
+
+async function toRecycleBin(p: string): Promise<void> {
+  if (testBin) {
+    await mkdir(testBin, { recursive: true })
+    await rename(p, join(testBin, `${Date.now()}-${Math.random().toString(36).slice(2, 8)}-${basename(p)}`))
+    return
+  }
+  // Windows Recycle Bin; when that is not possible (some network or USB drives) this fails and nothing is deleted.
+  await shell.trashItem(p)
+}
+
+/**
+ * Moves the chosen items of the latest report to the Recycle Bin. Each must still be in the report, inside the
+ * project, not a link, and the same kind of thing as when it was scanned; packages of a running app are refused.
+ * Never deletes permanently; never touches anything else.
+ */
+export async function cleanupItems(actor: Actor, req: Partial<CleanupRequest> | undefined): Promise<CleanupResult> {
+  const none = (error: string): CleanupResult => ({ ok: false, error, moved: [], failed: [], bytes: 0 })
+  if (!isAdmin(actor)) return none('Only administrators clean up project storage.')
+  if (req?.confirm !== true) return none('Confirm first: the chosen items go to the Recycle Bin.')
+  const projectId = String(req?.projectId ?? '')
+  const report = lastReport(projectId)
+  if (!report) return none('Scan the project first.')
+  if (states.get(projectId)?.state === 'scanning') return none('Wait until the scan has finished.')
+  const paths = Array.isArray(req?.paths) ? [...new Set(req!.paths.map(String))].slice(0, 500) : []
+  if (!paths.length) return none('Choose at least one item.')
+  const items: CleanupItem[] = []
+  for (const p of paths) {
+    const item = report.cleanup.find((c) => samePath(c.path, p))
+    if (!item) return none(`Not in the latest report: ${p}. Scan again and choose from the list.`)
+    items.push(item)
+  }
+  const running = await activeAppFolders()
+  const moved: CleanupResult['moved'] = []
+  const failed: CleanupResult['failed'] = []
+  for (const item of items) {
+    const why = await stillSafe(item, report.roots, running)
+    if (why) {
+      failed.push({ path: item.path, error: why })
+      continue
+    }
+    try {
+      await toRecycleBin(item.path)
+      moved.push({ path: item.path, bytes: item.bytes })
+    } catch (e) {
+      failed.push({ path: item.path, error: `Could not move it to the Recycle Bin (${e instanceof Error ? e.message : String(e)}); nothing was deleted.` })
+    }
+  }
+  // The report no longer matches the folders: moved items leave the list.
+  report.cleanup = report.cleanup.filter((c) => !moved.some((m) => samePath(m.path, c.path)))
+  report.cleanupBytes = report.cleanup.reduce((n, c) => n + c.bytes, 0)
+  const bytes = moved.reduce((n, m) => n + m.bytes, 0)
+  await getPrisma().auditLog.create({
+    data: {
+      actorId: actor.id,
+      action: 'storage.cleaned',
+      targetType: 'Project',
+      targetId: projectId,
+      details: { moved: moved.map((m) => relative(report.roots[0]!, m.path)), failed: failed.length, bytes, to: 'Recycle Bin' } as never
+    }
+  })
+  return { ok: failed.length === 0, error: failed.length ? `${failed.length} item(s) were not moved.` : undefined, moved, failed, bytes }
+}
+
+async function stillSafe(item: CleanupItem, roots: string[], running: string[]): Promise<string | null> {
+  if (!roots.some((r) => inside(item.path, r)) || roots.some((r) => samePath(r, item.path))) return 'Not inside the project folder.'
+  let s
+  try {
+    s = await lstat(item.path)
+  } catch {
+    return 'It is no longer there.'
+  }
+  if (s.isSymbolicLink()) return 'It is a link now; links are never followed or removed.'
+  if (item.kind === 'temp' ? !s.isFile() : !s.isDirectory()) return 'It changed since the scan. Scan again.'
+  const name = basename(item.path)
+  const known =
+    item.kind === 'temp'
+      ? TEMP_FILE.test(name)
+      : item.kind === 'dependencies'
+        ? name === 'node_modules'
+        : item.kind === 'build'
+          ? ALWAYS_BUILD.has(name) || (IGNORED_BUILD.has(name) && ignoredNames(dirname(item.path)).has(name))
+          : ALWAYS_CACHE.has(name) || (name === '.cache' && basename(dirname(item.path)) === 'node_modules') || (IGNORED_CACHE.has(name) && ignoredNames(dirname(item.path)).has(name))
+  if (!known) return 'It no longer looks like something that can be made again. Scan again.'
+  if (item.kind === 'dependencies' && running.some((f) => inside(f, dirname(item.path)) || samePath(f, dirname(item.path)))) return 'Its app is running or installing now. Stop it first.'
+  return null
 }

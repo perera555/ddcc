@@ -75,6 +75,7 @@ export const ACTION_LABELS: Record<string, string> = {
   'resources.limits': 'Changed resource alert limits',
   'storage.scanned': 'Made a storage report of a project',
   'storage.exported': 'Saved a storage report',
+  'storage.cleaned': 'Moved project items to the Recycle Bin',
   'backup.restoreFailed': 'A restore failed (nothing was changed)',
   'backup.failed': 'A backup failed',
   'backup.verified': 'Checked a backup file',
