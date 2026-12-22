@@ -15,8 +15,19 @@ _Last updated: 2026-12-20_
 | 16 – Backup and recovery | ✅ All steps done (2026-12-22). Not yet tried on the real installation (only in the automated tests) |
 | 6 – Local hosting | ✅ All 4 steps done (2026-12-22). Not yet tried with a real project |
 | 11 – Capacity and resource manager | ✅ All 4 steps done (2026-12-22). Not yet tried with real projects |
-| 5, 9–10, 13–15, 17 | ⬜ Not started |
+| 9 – GitHub and version control | 🟡 In progress – step 1 of 5 done (2026-12-22) |
+| 5, 10, 13–15, 17 | ⬜ Not started |
 | 18 – Digital Marketing & Promotion Centre (added by the user 2026-12-20; to be done after the security steps) | ⬜ Planned |
+
+### Phase 9 steps (small pieces) – GitHub and version control
+Uses the Git already installed on the computer (no paid GitHub account needed). Administrator only. Never overwrites local changes; never force-pushes; repository hooks and settings that would run programs are switched off or refused.
+| # | Step | Status |
+|---|---|---|
+| 1 | Git view in project Details (read-only): branch, ahead/behind, what changed, last 30 commits, remotes with any saved password removed. Git runs with hooks off, no prompts, no pager, file/ssh protocols off; a repository whose own settings would run programs (filters, diff/merge drivers, askpass, credential helpers, includes...) is refused, not read | ✅ Done – smoke test "GITVIEW" |
+| 2 | Commit: choose the files and write the message; warning before committing .env or secrets (Gitleaks when installed); hooks off | ⬜ |
+| 3 | Branches: create and switch; switching refused while there is uncommitted work | ⬜ |
+| 4 | Pull (fast-forward only, never overwrites local work) and push (never forced) with the saved GitHub connection; private repository list and import | ⬜ |
+| 5 | Release tags (deployment integration comes with Phase 13) | ⬜ |
 
 ### Phase 11 steps (small pieces) – capacity and resource manager
 Read-only figures; never deletes user files automatically; deletion only after confirmation, and only to the Recycle Bin.
@@ -276,4 +287,4 @@ Rules from the user's plan: official platform APIs only, following each platform
 - Fixed: two garbled characters in the setup wizard ("·" and "…"), caused by a PowerShell edit. Source files must be edited with UTF-8-safe tools only.
 
 ## Next step
-Phase 11 is done. Next candidates: Phase 13 (public deployment), Phase 9 (GitHub), Phase 10 (build centre), Phase 5 (multi-app), Phases 14–15, 17; Phase 18 later. Testing rule (user, 2026-12-22): full smoke suite once per finished phase, then push; per step typecheck + DDCC_SMOKE_ONLY=<groups>. Still to try on the real installation: backup/restore, local hosting, storage cleanup; Phase 7 with a second real computer.
+Phase 9 in progress: next is step 2 (commit). Other candidates after it: Phase 13 (public deployment), Phase 10 (build centre), Phase 5 (multi-app), Phases 14–15, 17; Phase 18 later. Testing rule (user, 2026-12-22): full smoke suite once per finished phase, then push; per step typecheck + DDCC_SMOKE_ONLY=<groups>. Still to try on the real installation: backup/restore, local hosting, storage cleanup; Phase 7 with a second real computer.

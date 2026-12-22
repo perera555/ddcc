@@ -37,6 +37,7 @@ import { backupsView, pickBackupFolder, inspectBackup, restoreBackup, runBackupN
 import { resourcesView, startResourceMonitor, stopResourceMonitor } from './resources/monitor'
 import { saveResourceLimits } from './resources/resource-alerts'
 import { cleanupItems, exportStorageReport, startStorageScan, storageState } from './resources/storage'
+import { projectGit } from './git/git'
 import { appOutput, appStatus, installApp, installPlan, openApp, projectRunStatus, runningOverview, saveRunSettings, startApp, startProject, stopAllApps, stopApp, stopEverything, stopProject } from './runner/app-runner'
 import { detectRuntimes, getFixPlan, listInstallJobs, openDownloadPage, startInstall } from './system/runtimes'
 import { inspectDatabases } from './database/inspector'
@@ -4288,6 +4289,127 @@ async function smokeTestCleanup(win: BrowserWindow): Promise<string[]> {
   return failures
 }
 
+/** Phase 9 step 1: Git view – branch, changes, history, remotes; repositories whose settings run programs are refused. */
+async function smokeTestGitView(win: BrowserWindow): Promise<string[]> {
+  const failures: string[] = []
+  const call = (channel: string, req?: unknown): Promise<any> =>
+    win.webContents.executeJavaScript(`window.ddcc.invoke(${JSON.stringify(channel)}, ${JSON.stringify(req ?? null)})`)
+  const expect = (cond: boolean, msg: string): void => {
+    if (!cond) failures.push(msg)
+  }
+  const fs = await import('node:fs')
+  const { execFileSync } = await import('node:child_process')
+  const { tmpdir } = await import('node:os')
+  const G = await import('./git/git')
+  const { findOnPath } = await import('./core/safe-exec')
+  const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms))
+  const git = findOnPath('git')
+  if (!git) {
+    console.log('SMOKE_GITVIEW issues')
+    return ['git not installed on the test computer']
+  }
+  const base = join(tmpdir(), `ddcc-gitview-${process.pid}`)
+  fs.rmSync(base, { recursive: true, force: true })
+  const repo = join(base, 'git-app')
+  const remote = join(base, 'remote.git')
+  fs.mkdirSync(repo, { recursive: true })
+  const g = (cwd: string, ...args: string[]): string =>
+    execFileSync(git, ['-c', 'user.name=Test Dev', '-c', 'user.email=dev@example.invalid', '-c', 'init.defaultBranch=main', '-c', 'protocol.file.allow=always', '-c', 'core.hooksPath=NUL', ...args], { cwd, encoding: 'utf8', windowsHide: true })
+  const put = (rel: string, data: string): void => {
+    fs.mkdirSync(dirname(join(repo, rel)), { recursive: true })
+    fs.writeFileSync(join(repo, rel), data)
+  }
+  g(base, 'init', '--bare', remote)
+  g(repo, 'init')
+  put('package.json', JSON.stringify({ name: 'git-app', version: '1.0.0' }))
+  put('a.js', 'export const a = 1\n')
+  g(repo, 'add', '-A')
+  g(repo, 'commit', '-m', 'First commit')
+  g(repo, 'remote', 'add', 'origin', remote)
+  g(repo, 'push', '-u', 'origin', 'main')
+  put('b.js', 'export const b = 2\n')
+  g(repo, 'add', 'b.js')
+  g(repo, 'commit', '-m', 'Second: add b')
+  g(repo, 'remote', 'set-url', 'origin', 'https://someone:SECRET-TOKEN-123@github.com/acme/git-app.git')
+  put('a.js', 'export const a = 42\n')
+  put('staged.js', 'staged\n')
+  g(repo, 'add', 'staged.js')
+  put('new file.txt', 'untracked\n')
+
+  // A repository whose own settings would run a program during "git status".
+  const evil = join(base, 'evil-app')
+  const marker = join(base, 'EVIL-RAN.txt')
+  fs.mkdirSync(evil, { recursive: true })
+  g(evil, 'init')
+  fs.writeFileSync(join(evil, 'package.json'), JSON.stringify({ name: 'evil-app' }))
+  fs.writeFileSync(join(evil, '.gitattributes'), '* filter=evil\n')
+  fs.appendFileSync(join(evil, '.git', 'config'), `[filter "evil"]\n\tclean = node -e "require('fs').writeFileSync(${JSON.stringify(marker.replace(/\\/g, '/'))}, 'ran')"\n[core]\n\thooksPath = .husky\n`)
+
+  expect(G.configKeys('[includeIf "gitdir:C:/x/"]\n\tpath = evil.cfg\n[diff "pdf"]\n  textconv = run.exe\n[core]\n  hooksPath = .husky\n').join() === 'includeif.gitdir:C:/x/.path,diff.pdf.textconv,core.hookspath', 'config keys wrong')
+  expect(G.cleanRemote('https://u:tok@github.com/a/b.git') === 'https://github.com/a/b.git' && G.cleanRemote('https://github.com/a/b.git') === 'https://github.com/a/b.git', 'remote cleaning wrong')
+
+  await call('auth:logout')
+  await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+  const id = (await call('projects:add', { path: repo, name: 'Git View' })).data?.id
+  const evilId = (await call('projects:add', { path: evil, name: 'Evil Git' })).data?.id
+  await call('auth:logout')
+  await call('auth:login', { mode: 'user', login: 'expiring', password: 'Us3r-Passw0rd!' })
+  expect(!(await call('git:project', { projectId: id })).ok, 'a user read Git details')
+  await call('auth:logout')
+  await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+
+  const v = (await call('git:project', { projectId: id })).data
+  const r = v?.repos?.[0]
+  const ch = (r?.changes ?? []).map((c: any) => `${c.state}:${c.path}:${c.staged}`).sort().join('|')
+  expect(v?.gitFound && /git version/.test(v.gitVersion) && v.repos.length === 1 && r.branch === 'main' && r.upstream === 'origin/main' && r.ahead === 1 && r.behind === 0 && r.blocked.length === 0 && !r.error,
+    `repo view wrong: ${JSON.stringify(r && { ...r, changes: undefined, commits: r.commits.length })}`)
+  expect(ch === ['added:staged.js:true', 'modified:a.js:false', 'untracked:new file.txt:false'].sort().join('|') && r.changesTotal === 3, `changes wrong: ${ch}`)
+  expect(r?.commits.map((c: any) => c.subject).join('|') === 'Second: add b|First commit' && r.commits[0].author === 'Test Dev' && /^[0-9a-f]{7,}$/.test(r.commits[0].short), `history wrong: ${JSON.stringify(r?.commits)}`)
+  expect(r?.remotes.length === 1 && r.remotes[0].url === 'https://github.com/acme/git-app.git' && !JSON.stringify(v).includes('SECRET-TOKEN-123'), `remote wrong or token shown: ${JSON.stringify(r?.remotes)}`)
+
+  const ev = (await call('git:project', { projectId: evilId })).data?.repos?.[0]
+  expect(ev?.blocked.join() === 'filter.evil.clean' && ev.branch === null, `risky repository not refused: ${JSON.stringify(ev)}`)
+  await sleep(500)
+  expect(!fs.existsSync(marker), 'the repository filter ran')
+
+  // UI: the Git section in Details.
+  const prisma = (await import('./database/client')).getPrisma()
+  const slug = (await prisma.project.findUniqueOrThrow({ where: { id } })).slug
+  await win.webContents.reload()
+  let ui: any = null
+  for (let i = 0; i < 360 && !ui; i++) {
+    await sleep(250)
+    ui = await win.webContents.executeJavaScript(`(() => {
+      const tab = [...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'Projects');
+      if (tab && !document.querySelector('[data-testid=projects-panel]')) tab.click();
+      const card = document.querySelector('[data-testid=project-row-${slug}]');
+      if (card && !document.querySelector('[data-testid=project-details]')) card.querySelector('[data-testid=project-open]')?.click();
+      const g = document.querySelector('[data-testid=project-details] [data-testid=git-repo]');
+      if (!g || !g.querySelector('[data-testid=git-history]')) return null;
+      return { branch: g.querySelector('[data-testid=git-branch]').textContent, sync: g.querySelector('[data-testid=git-sync]')?.textContent, changes: g.querySelector('[data-testid=git-changes-count]').textContent, text: g.textContent };
+    })()`)
+  }
+  expect(/main/.test(ui?.branch ?? '') && /1 to push, 0 to pull/.test(ui?.sync ?? '') && /3 change/.test(ui?.changes ?? '') && /Second: add b/.test(ui?.text ?? '') && !/SECRET/.test(ui?.text ?? ''), `Git UI wrong: ${JSON.stringify(ui)?.slice(0, 400)}`)
+  await screenshot(win, 'git-view')
+  await call('auth:logout')
+  // Git object files are read-only on Windows; clear the flag before removing the test folder.
+  const unlock = (dir: string): void => {
+    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+      const f = join(dir, e.name)
+      if (e.isDirectory()) unlock(f)
+      else fs.chmodSync(f, 0o666)
+    }
+  }
+  try {
+    unlock(base)
+    fs.rmSync(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 })
+  } catch (e) {
+    console.log(`git view: test folder not removed: ${(e as Error).message}`)
+  }
+  console.log(`SMOKE_GITVIEW ${failures.length ? 'issues' : 'ok'}`)
+  return failures
+}
+
 /** Phase 4 step 4: loading project data (SQL files, Prisma migrations) with preview and approval. */
 async function smokeTestProjectData(win: BrowserWindow): Promise<string[]> {
   const failures: string[] = []
@@ -6481,6 +6603,7 @@ async function smokeTestDatabase(win: BrowserWindow): Promise<string[]> {
   if (restarted.state === 'running' && want('ResourceAlerts')) failures.push(...(await smokeTestResourceAlerts(win)).map((f) => `resource alerts: ${f}`))
   if (restarted.state === 'running' && want('Storage')) failures.push(...(await smokeTestStorage(win)).map((f) => `storage: ${f}`))
   if (restarted.state === 'running' && want('Cleanup')) failures.push(...(await smokeTestCleanup(win)).map((f) => `cleanup: ${f}`))
+  if (restarted.state === 'running' && want('GitView')) failures.push(...(await smokeTestGitView(win)).map((f) => `git view: ${f}`))
 
   const stoppedAgain = await stopDatabase()
   if (stoppedAgain.state !== 'stopped') failures.push('database did not stop after restart')
@@ -6633,6 +6756,7 @@ function registerHandlers(): void {
   handle('storage:state', (req, { actor }) => storageState(actor!, req))
   handle('storage:export', (req, { actor }) => exportStorageReport(actor!, req))
   handle('storage:cleanup', (req, { actor }) => cleanupItems(actor!, req))
+  handle('git:project', (req, { actor }) => projectGit(actor!, req))
   handle('runner:stopAll', (_req, { actor }) => stopEverything(actor!))
   handle('security:report', (_req, { actor }) => securityReport(actor!))
   handle('security:audit', (req) => auditLog(req))

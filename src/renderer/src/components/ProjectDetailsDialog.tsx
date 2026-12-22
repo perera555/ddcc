@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { formatBytes } from '../../../shared/overview'
 import { APP_ROLES, APP_ROLE_LABELS, type AppRoleKey, type CodeCheckView, type CodeProblem, type DataPreview, type DataSourcesView, type ProjectAppDetail, type ProjectDetail } from '../../../shared/projects'
+import type { GitProjectView } from '../../../shared/git'
 import type { InstallPlan, ProjectRun, ProjectStepState, RunningApp } from '../../../shared/runner'
 import { callBackend } from '../lib/backend'
 
@@ -151,6 +152,7 @@ export default function ProjectDetailsDialog(props: { id: string; onClose: () =>
             </div>
             <DataSection projectId={props.id} />
             <CodeSection projectId={props.id} />
+            {d.canApprove && <GitSection projectId={props.id} />}
           </div>
         )}
       </div>
@@ -1032,5 +1034,105 @@ function ProjectRunBar(props: { projectId: string }) {
       )}
       {msg && <p className="mt-1 text-red-300">{msg}</p>}
     </div>
+  )
+}
+
+/** Phase 9 step 1: the project's Git repositories – branch, changes, history, remotes (read-only). */
+function GitSection(props: { projectId: string }) {
+  const [v, setV] = useState<GitProjectView | null>(null)
+  const [busy, setBusy] = useState(false)
+  const load = useCallback(async () => {
+    setBusy(true)
+    const r = await callBackend('git:project', { projectId: props.projectId })
+    setBusy(false)
+    if (r.ok) setV(r.data)
+  }, [props.projectId])
+  useEffect(() => {
+    void load()
+  }, [load])
+  return (
+    <section className="rounded-lg border border-slate-700 bg-slate-900/40 p-4" data-testid="git-section">
+      <div className="mb-2 flex items-center gap-2">
+        <h4 className="text-sm font-semibold">Version control (Git)</h4>
+        {v?.gitVersion && <span className="text-xs text-slate-500">{v.gitVersion}</span>}
+        <button className="btn-secondary ml-auto text-xs" onClick={() => void load()} disabled={busy} data-testid="git-refresh">
+          {busy ? 'Reading…' : 'Read again'}
+        </button>
+      </div>
+      {v && !v.gitFound && <p className="text-xs text-amber-300">Git is not installed on this computer. Install it from the System tab.</p>}
+      {v?.repos.length === 0 && v.gitFound && <p className="text-xs text-slate-400">This project is not in a Git repository yet.</p>}
+      <div className="space-y-3">
+        {v?.repos.map((r) => (
+          <div key={r.path} className="rounded-md border border-slate-700/70 bg-slate-950/40 p-3 text-xs" data-testid="git-repo">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="font-mono break-all text-slate-300">{r.path}</span>
+              {r.apps.length > 0 && <span className="text-slate-500">({r.apps.join(', ')})</span>}
+            </div>
+            {r.blocked.length > 0 ? (
+              <p className="mt-2 text-amber-300" data-testid="git-blocked">
+                ! DDCC does not run Git in this folder: its Git settings would make Git start programs ({r.blocked.join(', ')}). Check .git/config; remove those settings if you did not add them.
+              </p>
+            ) : r.error ? (
+              <p className="mt-2 text-red-300">{r.error}</p>
+            ) : (
+              <>
+                <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1">
+                  <span data-testid="git-branch">
+                    Branch: <span className="font-mono text-slate-100">{r.detached ? '(no branch – a single commit is checked out)' : (r.branch ?? '?')}</span>
+                  </span>
+                  {r.upstream ? (
+                    <span className="text-slate-400" data-testid="git-sync">
+                      {r.upstream}: {r.ahead === 0 && r.behind === 0 ? 'up to date' : `${r.ahead} to push, ${r.behind} to pull`} <span className="text-slate-500">(as of the last fetch)</span>
+                    </span>
+                  ) : (
+                    <span className="text-slate-500">not linked to a remote branch</span>
+                  )}
+                  {r.remotes.map((m) => (
+                    <span key={m.name} className="font-mono text-slate-400">
+                      {m.name}: {m.url}
+                    </span>
+                  ))}
+                </div>
+                <div className="mt-2 grid gap-3 lg:grid-cols-2">
+                  <div>
+                    <div className="mb-1 text-slate-400" data-testid="git-changes-count">
+                      {r.changesTotal === 0 ? 'No changes since the last commit.' : `${r.changesTotal} change(s) not committed:`}
+                    </div>
+                    <ul className="max-h-40 space-y-0.5 overflow-auto">
+                      {r.changes.map((c, i) => (
+                        <li key={`${c.path}-${c.staged}-${i}`} className="flex gap-2">
+                          <span className={`w-20 shrink-0 ${c.state === 'conflict' ? 'text-red-300' : c.state === 'untracked' ? 'text-slate-500' : 'text-amber-300'}`}>{c.state}</span>
+                          <span className="font-mono break-all text-slate-300">{c.path}</span>
+                          {c.staged && <span className="text-slate-500">(staged)</span>}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                  <div>
+                    <div className="mb-1 text-slate-400">Recent history</div>
+                    {r.commits.length === 0 ? (
+                      <p className="text-slate-500">No commits yet.</p>
+                    ) : (
+                      <ul className="max-h-40 space-y-0.5 overflow-auto" data-testid="git-history">
+                        {r.commits.map((c) => (
+                          <li key={c.hash} className="flex gap-2" title={c.hash}>
+                            <span className="font-mono text-sky-300">{c.short}</span>
+                            <span className="truncate text-slate-200">{c.subject}</span>
+                            <span className="ml-auto shrink-0 text-slate-500">
+                              {c.author} · {new Date(c.date).toLocaleDateString()}
+                            </span>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                </div>
+              </>
+            )}
+          </div>
+        ))}
+      </div>
+      {v && v.notInGit.length > 0 && <p className="mt-2 text-xs text-slate-500">Not in Git: {v.notInGit.join(', ')}</p>}
+    </section>
   )
 }

@@ -10,6 +10,7 @@ import type { AuditPage, AuditQuery, FindingRow, ProjectScanRow, ScanRunResult, 
 import type { AddPartsInput, AddProjectInput, AddProjectResult, CloneJob, ApplyFixInput, CloneRequest, CodeCheckView, DataLoadInput, DataLoadResult, DataPreview, DataSourcesView, ProjectDetail, ProjectRow, RescanResult, ScanResult, StartCloneResult, UpdateAppInput, UpdateProjectInput } from './projects'
 import type { DatabaseCentreResult } from './databases'
 import type { BackupInspect, BackupRunResult, BackupSchedule, BackupSettingsInput, BackupsView, RestoreInput, RestoreResult } from './backups'
+import type { GitProjectView } from './git'
 import type { CleanupRequest, CleanupResult, ResourceLimits, ResourcesView, StorageScanState } from './resources'
 import type { InstallInput, InstallPlan, ProjectRun, RunningApp, RunningOverview, RunSettingsInput } from './runner'
 import type { AlertCentre, AlertSettings } from './alerts'
@@ -258,6 +259,7 @@ export interface IpcContract {
   'resources:saveLimits': { request: ResourceLimits; response: ActionResult }
   'storage:scan': { request: { projectId: string }; response: ActionResult }
   'storage:state': { request: { projectId: string }; response: StorageScanState | null }
+  'git:project': { request: { projectId: string }; response: GitProjectView | null }
   'storage:cleanup': { request: CleanupRequest; response: CleanupResult }
   'storage:export': { request: { projectId: string; format: 'csv' | 'html' }; response: ActionResult & { path?: string; cancelled?: boolean } }
   'runner:stopAll': { request: void; response: ActionResult & { stopped?: number } }
@@ -421,6 +423,7 @@ export const IPC_ACCESS: Readonly<Record<IpcChannel, Access>> = {
   'storage:state': 'admin',
   'storage:export': 'admin',
   'storage:cleanup': 'admin',
+  'git:project': 'admin',
   'runner:stopAll': 'admin',
   'security:report': 'admin',
   'security:audit': 'admin',
