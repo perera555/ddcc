@@ -77,3 +77,23 @@ export interface InstallInput {
   allowScripts: boolean
   confirm: boolean
 }
+
+/** One row of the "Running apps" tab (Phase 6 step 4). */
+export interface RunningOverviewRow extends RunningApp {
+  appName: string
+  projectId: string
+  projectName: string
+  /** bytes, whole process tree; null when not running or not readable */
+  memory: number | null
+  /** % of the whole computer since the previous reading; null on the first reading */
+  cpu: number | null
+  processes: number
+  uptimeSeconds: number | null
+}
+
+export interface RunningOverview {
+  rows: RunningOverviewRow[]
+  totals: { running: number; memory: number; cpu: number | null }
+  sampledAt: string | null
+  sampleError: string | null
+}

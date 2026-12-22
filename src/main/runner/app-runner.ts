@@ -4,7 +4,8 @@ import { connect } from 'node:net'
 import { extname, join } from 'node:path'
 import type { ActionResult } from '../../shared/ipc'
 import { request as httpRequest } from 'node:http'
-import type { InstallInput, InstallPlan, ProjectRun, ProjectRunStep, RunningApp, RunSettingsInput, RunStatus } from '../../shared/runner'
+import type { InstallInput, InstallPlan, ProjectRun, ProjectRunStep, RunningApp, RunningOverview, RunningOverviewRow, RunSettingsInput, RunStatus } from '../../shared/runner'
+import { sampleProcesses, usageOf } from './resources'
 import type { Actor } from '../auth/auth-service'
 import { findOnPath } from '../core/safe-exec'
 import { getPrisma } from '../database/client'
@@ -758,4 +759,56 @@ export async function projectRunStatus(actor: Actor, req: { projectId?: unknown 
   if (!isAdmin(actor)) return null
   const projectId = String(req?.projectId ?? '')
   return projectRuns.get(projectId) ?? { projectId, state: 'idle', steps: [], message: null, startedAt: null, endedAt: null }
+}
+
+// ---------------------------------------------------------------- "Running apps" overview (Phase 6 step 4)
+
+/** Everything DDCC started on this computer: running ones first, then those that stopped by themselves. */
+export async function runningOverview(actor: Actor): Promise<RunningOverview | null> {
+  if (!isAdmin(actor)) return null
+  const shown = [...runs.values()].filter((r) => isActive(r) || r.status === 'crashed')
+  const apps = await getPrisma().appUnit.findMany({
+    where: { id: { in: shown.map((r) => r.appId) } },
+    select: { id: true, name: true, healthPath: true, restartOnCrash: true, project: { select: { id: true, name: true } } }
+  })
+  const byId = new Map(apps.map((a) => [a.id, a]))
+  const active = shown.filter((r) => isActive(r))
+  const sample = active.length ? await sampleProcesses() : null
+  const rows: RunningOverviewRow[] = []
+  for (const run of shown) {
+    const app = byId.get(run.appId)
+    if (!app) continue
+    const use = sample && isActive(run) ? usageOf(run.appId, run.pid, sample) : { memory: null, cpu: null, processes: 0 }
+    rows.push({
+      ...view(run, run.appId, app),
+      appName: app.name,
+      projectId: app.project.id,
+      projectName: app.project.name,
+      memory: use.memory,
+      cpu: use.cpu,
+      processes: use.processes,
+      uptimeSeconds: isActive(run) ? Math.round((Date.now() - run.startedAt.getTime()) / 1000) : null
+    })
+  }
+  rows.sort((x, y) => Number(isActive(runs.get(y.appId))) - Number(isActive(runs.get(x.appId))) || x.projectName.localeCompare(y.projectName) || x.appName.localeCompare(y.appName))
+  const live = rows.filter((r) => r.memory !== null)
+  const cpus = live.map((r) => r.cpu).filter((c): c is number => c !== null)
+  return {
+    rows,
+    totals: { running: active.length, memory: live.reduce((n, r) => n + (r.memory ?? 0), 0), cpu: cpus.length ? Math.round(cpus.reduce((n, c) => n + c, 0) * 10) / 10 : null },
+    sampledAt: sample ? new Date(sample.at).toISOString() : null,
+    sampleError: sample?.error ?? null
+  }
+}
+
+/** "Stop all": every app and install DDCC started, by an administrator. */
+export async function stopEverything(actor: Actor): Promise<ActionResult & { stopped?: number }> {
+  if (!isAdmin(actor)) return { ok: false, error: 'Only administrators stop apps.' }
+  const active = [...runs.values()].filter((r) => r.status === 'starting' || r.status === 'running')
+  const results = await Promise.all(active.map((r) => stopAppAs(r.appId, actor.id)))
+  const failed = results.filter((r) => !r.ok).length
+  await getPrisma()
+    .auditLog.create({ data: { actorId: actor.id, action: 'app.stoppedAll', targetType: 'AppUnit', targetId: null, details: { stopped: active.length - failed, failed } as never } })
+    .catch(() => undefined)
+  return failed ? { ok: false, error: `${failed} app(s) did not stop within 10 seconds.` } : { ok: true, stopped: active.length }
 }

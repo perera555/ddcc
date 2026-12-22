@@ -34,7 +34,7 @@ import { approveCommands, projectDetail, rescanProject, updateApp, updateProject
 import { dataLoad, dataPreview, dataSources } from './projects/project-data'
 import { applyFix, codeCheck, undoFix } from './projects/code-fixes'
 import { backupsView, pickBackupFolder, inspectBackup, restoreBackup, runBackupNow, saveSchedule, startBackupScheduler, stopBackupScheduler, runProjectBackup, runProjectFilesBackup, saveBackupSettings, verifyBackup } from './backup/ddcc-backup'
-import { appOutput, appStatus, installApp, installPlan, openApp, projectRunStatus, saveRunSettings, startApp, startProject, stopAllApps, stopApp, stopProject } from './runner/app-runner'
+import { appOutput, appStatus, installApp, installPlan, openApp, projectRunStatus, runningOverview, saveRunSettings, startApp, startProject, stopAllApps, stopApp, stopEverything, stopProject } from './runner/app-runner'
 import { detectRuntimes, getFixPlan, listInstallJobs, openDownloadPage, startInstall } from './system/runtimes'
 import { inspectDatabases } from './database/inspector'
 import {
@@ -3790,6 +3790,90 @@ async function smokeTestProjectRun(win: BrowserWindow): Promise<string[]> {
   return failures
 }
 
+/** Phase 6 step 4: "Running apps" – memory and CPU of what DDCC started, Stop all. */
+async function smokeTestRunningApps(win: BrowserWindow): Promise<string[]> {
+  const failures: string[] = []
+  const call = (channel: string, req?: unknown): Promise<any> =>
+    win.webContents.executeJavaScript(`window.ddcc.invoke(${JSON.stringify(channel)}, ${JSON.stringify(req ?? null)})`)
+  const expect = (cond: boolean, msg: string): void => {
+    if (!cond) failures.push(msg)
+  }
+  const fs = await import('node:fs')
+  const net = await import('node:net')
+  const { tmpdir } = await import('node:os')
+  const prisma = (await import('./database/client')).getPrisma()
+  const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms))
+  const base = join(tmpdir(), `ddcc-running-${process.pid}`)
+  fs.rmSync(base, { recursive: true, force: true })
+  const root = join(base, 'busy-app')
+  fs.mkdirSync(root, { recursive: true })
+  fs.writeFileSync(join(root, 'package.json'), JSON.stringify({ name: 'busy-app', version: '1.0.0', scripts: { start: 'node server.js' } }))
+  // Some CPU work all the time, so the CPU column has something to show.
+  fs.writeFileSync(join(root, 'server.js'), "require('http').createServer((q, s) => s.end('ok')).listen(Number(process.env.PORT), process.env.HOST)\nsetInterval(() => { const t = Date.now(); while (Date.now() - t < 40) {} }, 100)\n")
+  const port: number = await new Promise((resolve) => {
+    const sv = net.createServer().listen(0, '127.0.0.1', () => {
+      const p = (sv.address() as { port: number }).port
+      sv.close(() => resolve(p))
+    })
+  })
+
+  await call('auth:logout')
+  await call('auth:login', { mode: 'user', login: 'expiring', password: 'Us3r-Passw0rd!' })
+  expect(!(await call('runner:overview')).ok && !(await call('runner:stopAll')).ok, 'a user reached Running apps')
+  await call('auth:logout')
+  await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+  const before = (await call('runner:overview')).data
+  expect(before?.totals.running === 0, `apps left running by earlier tests: ${JSON.stringify(before?.totals)}`)
+
+  const added = (await call('projects:add', { path: root, name: 'Busy Test' })).data
+  const id = added?.id as string
+  const a = (await call('projects:detail', { id })).data?.apps?.[0]
+  await call('projects:updateApp', { id: a.id, name: a.name, role: a.role, port, startOrder: 0, startScript: 'start', buildScript: null, ownsMigrations: false, needs: [] })
+  await call('projects:approveCommands', { id: a.id, approve: true })
+  expect((await call('runner:start', { appId: a.id })).data?.ok, 'busy app did not start')
+  let row: any = null
+  for (let i = 0; i < 120 && row?.status !== 'running'; i++) {
+    await sleep(500)
+    row = (await call('runner:overview')).data?.rows.find((r: any) => r.appId === a.id)
+  }
+  expect(row?.status === 'running' && row.projectName === 'Busy Test' && row.appName === 'busy-app' && row.memory > 5 * 1024 * 1024 && row.processes >= 2 && row.uptimeSeconds >= 0 && row.url === `http://127.0.0.1:${port}`,
+    `overview row wrong: ${JSON.stringify(row)}`)
+  await sleep(5000)
+  const o2 = (await call('runner:overview')).data
+  const row2 = o2?.rows.find((r: any) => r.appId === a.id)
+  expect(row2?.cpu !== null && row2.cpu > 0 && row2.cpu <= 100 && o2.totals.running === 1 && o2.totals.memory >= row2.memory && !o2.sampleError, `CPU not measured: ${JSON.stringify([row2, o2?.totals, o2?.sampleError])}`)
+
+  // UI: the tab shows the row with its use; Stop all asks first, then stops it.
+  await win.webContents.reload()
+  let ui: any = null
+  for (let i = 0; i < 360 && !ui; i++) {
+    await sleep(250)
+    ui = await win.webContents.executeJavaScript(`(() => {
+      const tab = [...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'Running apps');
+      if (tab && !document.querySelector('[data-testid=running-panel]')) tab.click();
+      const r = document.querySelector('[data-testid=running-row-${a.id}]');
+      if (!r || r.dataset.status !== 'running') return null;
+      return { memory: r.querySelector('[data-testid=running-row-memory]').textContent, count: document.querySelector('[data-testid=running-count]').textContent, text: r.textContent };
+    })()`)
+  }
+  expect(!!ui && /\d/.test(ui.memory) && /Running1/.test(ui.count) && /Busy Test/.test(ui.text), `Running apps tab wrong: ${JSON.stringify(ui)}`)
+  await screenshot(win, 'running-apps')
+  await win.webContents.executeJavaScript(`document.querySelector('[data-testid=running-stopall]')?.click()`)
+  await sleep(300)
+  await win.webContents.executeJavaScript(`document.querySelector('[data-testid=running-stopall-yes]')?.click()`)
+  let msg = ''
+  for (let i = 0; i < 120 && !/Stopped/.test(msg); i++) {
+    await sleep(250)
+    msg = await win.webContents.executeJavaScript(`document.querySelector('[data-testid=running-msg]')?.textContent ?? ''`)
+  }
+  const after = (await call('runner:status', { appIds: [a.id] })).data?.[0]
+  expect(/Stopped 1 app/.test(msg) && after?.status === 'stopped' && (await prisma.auditLog.count({ where: { action: 'app.stoppedAll' } })) === 1, `Stop all failed: ${msg} ${JSON.stringify(after)}`)
+  await call('auth:logout')
+  fs.rmSync(base, { recursive: true, force: true })
+  console.log(`SMOKE_RUNNING ${failures.length ? 'issues' : 'ok'}`)
+  return failures
+}
+
 /** Phase 4 step 4: loading project data (SQL files, Prisma migrations) with preview and approval. */
 async function smokeTestProjectData(win: BrowserWindow): Promise<string[]> {
   const failures: string[] = []
@@ -5975,6 +6059,7 @@ async function smokeTestDatabase(win: BrowserWindow): Promise<string[]> {
   if (restarted.state === 'running') failures.push(...(await smokeTestRunApp(win)).map((f) => `run app: ${f}`))
   if (restarted.state === 'running') failures.push(...(await smokeTestInstall(win)).map((f) => `install: ${f}`))
   if (restarted.state === 'running') failures.push(...(await smokeTestProjectRun(win)).map((f) => `project run: ${f}`))
+  if (restarted.state === 'running') failures.push(...(await smokeTestRunningApps(win)).map((f) => `running apps: ${f}`))
 
   const stoppedAgain = await stopDatabase()
   if (stoppedAgain.state !== 'stopped') failures.push('database did not stop after restart')
@@ -6120,6 +6205,8 @@ function registerHandlers(): void {
   handle('runner:startProject', (req, { actor }) => startProject(actor!, req))
   handle('runner:stopProject', (req, { actor }) => stopProject(actor!, req))
   handle('runner:projectStatus', (req, { actor }) => projectRunStatus(actor!, req))
+  handle('runner:overview', (_req, { actor }) => runningOverview(actor!))
+  handle('runner:stopAll', (_req, { actor }) => stopEverything(actor!))
   handle('security:report', (_req, { actor }) => securityReport(actor!))
   handle('security:audit', (req) => auditLog(req))
   handle('security:endSession', (req, { actor }) => endSession(actor!, req))
