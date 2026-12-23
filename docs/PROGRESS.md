@@ -1,6 +1,6 @@
 # DDCC – Development Progress Report
 
-_Last updated: 2026-12-20_
+_Last updated: 2026-12-23_
 
 ## Phase status
 | Phase | Status |
@@ -15,7 +15,7 @@ _Last updated: 2026-12-20_
 | 16 – Backup and recovery | ✅ All steps done (2026-12-22). Not yet tried on the real installation (only in the automated tests) |
 | 6 – Local hosting | ✅ All 4 steps done (2026-12-22). Not yet tried with a real project |
 | 11 – Capacity and resource manager | ✅ All 4 steps done (2026-12-22). Not yet tried with real projects |
-| 9 – GitHub and version control | 🟡 In progress – steps 1–2 of 5 done (2026-12-22); paused for the setup assistant (user: "setup first") |
+| 9 – GitHub and version control | 🟡 In progress – steps 1–3 of 5 done (2026-12-23) |
 | Setup assistant (user request 2026-12-22; extends Phases 2–4) | ✅ All 4 steps done (2026-12-23) |
 | 5, 10, 13–15, 17 | ⬜ Not started |
 | 18 – Digital Marketing & Promotion Centre (added by the user 2026-12-20; to be done after the security steps) | ⬜ Planned |
@@ -35,7 +35,7 @@ Uses the Git already installed on the computer (no paid GitHub account needed). 
 |---|---|---|
 | 1 | Git view in project Details (read-only): branch, ahead/behind, what changed, last 30 commits, remotes with any saved password removed. Git runs with hooks off, no prompts, no pager, file/ssh protocols off; a repository whose own settings would run programs (filters, diff/merge drivers, askpass, credential helpers, includes...) is refused, not read | ✅ Done – smoke test "GITVIEW" |
 | 2 | Commit: tick the files and write the message; only the ticked files are committed (other staged work stays staged); renames carry their old name; paths passed literally in a file; hooks never run (--no-verify + empty hooks folder); warnings first for .env, key/credential files and secrets in the text (masked) – "Commit anyway" needs a second click; asks for name/email when Git has none; audit log | ✅ Done – smoke test "GITCOMMIT" |
-| 3 | Branches: create and switch; switching refused while there is uncommitted work | ⬜ |
+| 3 | Branches: list local and remote-only branches (last commit, upstream); create (optionally switch to it); switch to a local branch or to a remote one (a local tracking branch is made); switching refused while tracked files have uncommitted changes or an app of the project is running; names checked (own rule + git check-ref-format); hooks never run; audit log | ✅ Done (2026-12-23) – smoke test "GITBRANCH" |
 | 4 | Pull (fast-forward only, never overwrites local work) and push (never forced) with the saved GitHub connection; private repository list and import | ⬜ |
 | 5 | Release tags (deployment integration comes with Phase 13) | ⬜ |
 
@@ -297,4 +297,4 @@ Rules from the user's plan: official platform APIs only, following each platform
 - Fixed: two garbled characters in the setup wizard ("·" and "…"), caused by a PowerShell edit. Source files must be edited with UTF-8-safe tools only.
 
 ## Next step
-Setup assistant done; full smoke suite passed (2026-12-23, 58 result lines incl. real MariaDB install) and pushed. Next: Phase 9 step 3 (branches). Full suite needs DDCC_MARIADB_ZIP for the MariaDB groups. One unexplained one-off crash in the INSTALL group during a full run (passed on rerun; the test now reports the reason instead of crashing). Then Phase 9 step 3 (branches). Other candidates after it: Phase 13 (public deployment), Phase 10 (build centre), Phase 5 (multi-app), Phases 14–15, 17; Phase 18 later. Testing rule (user, 2026-12-22): full smoke suite once per finished phase, then push; per step typecheck + DDCC_SMOKE_ONLY=<groups>. Still to try on the real installation: backup/restore, local hosting, storage cleanup; Phase 7 with a second real computer.
+Setup assistant done; full smoke suite passed (2026-12-23, 58 result lines incl. real MariaDB install) and pushed. Phase 9 step 3 (branches) done 2026-12-23 (committed locally, pushed at phase end). Next: Phase 9 step 4 (pull/push). Full suite needs DDCC_MARIADB_ZIP for the MariaDB groups. One unexplained one-off crash in the INSTALL group during a full run (passed on rerun; the test now reports the reason instead of crashing). Then Phase 9 steps 4–5. Other candidates after it: Phase 13 (public deployment), Phase 10 (build centre), Phase 5 (multi-app), Phases 14–15, 17; Phase 18 later. Testing rule (user, 2026-12-22): full smoke suite once per finished phase, then push; per step typecheck + DDCC_SMOKE_ONLY=<groups>. Still to try on the real installation: backup/restore, local hosting, storage cleanup; Phase 7 with a second real computer.

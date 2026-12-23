@@ -39,6 +39,29 @@ export interface GitRepoView {
   error: string | null
   /** who commits are made as (Git's user.name / user.email); null = not set, so DDCC asks */
   identity: { name: string; email: string } | null
+  /** local branches (current first) */
+  branches: GitBranch[]
+  /** branches on the remotes (as of the last fetch), e.g. origin/feature */
+  remoteBranches: string[]
+}
+
+export interface GitBranch {
+  name: string
+  current: boolean
+  /** the remote branch it follows, e.g. origin/main */
+  upstream: string | null
+  lastCommit: string
+  lastDate: string
+}
+
+export interface GitBranchRequest {
+  projectId: string
+  repo: string
+  action: 'create' | 'switch'
+  /** create: the new name · switch: a local branch, or a remote one such as origin/feature */
+  name: string
+  /** create: switch to the new branch straight away */
+  switchTo?: boolean
 }
 
 export interface GitProjectView {
@@ -67,6 +90,8 @@ export interface GitCommitRequest {
   /** only when the repository has no Git user.name / user.email */
   identity?: { name: string; email: string }
 }
+
+export type GitBranchResult = { ok: true; branch: string; message: string } | { ok: false; error: string }
 
 export type GitCommitResult =
   | { ok: true; hash: string; short: string }

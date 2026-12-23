@@ -9,6 +9,7 @@ import { callBackend } from '../lib/backend'
 import { FixDialog } from './SystemPanel'
 
 const input = 'w-full rounded-md border border-slate-600 bg-slate-900 px-2 py-1.5 text-sm outline-none focus:border-sky-500'
+const inputCompact = 'rounded-md border border-slate-600 bg-slate-900 px-2 py-1 text-xs outline-none focus:border-sky-500'
 
 /**
  * Project details (Phase 4 step 3): rename the project, edit each app, read the folders again, and
@@ -1329,6 +1330,72 @@ function ReadinessSection(props: { projectId: string; projectName: string; stamp
   )
 }
 
+/** Phase 9 step 3: switch to another branch (refused with uncommitted work) or create one. */
+function BranchBox(props: { projectId: string; repo: GitRepoView; onDone: () => void }) {
+  const r = props.repo
+  const others = r.branches.filter((b) => !b.current)
+  const remoteOnly = r.remoteBranches.filter((rb) => !r.branches.some((b) => b.name === rb.slice(rb.indexOf('/') + 1)))
+  const [target, setTarget] = useState('')
+  const [name, setName] = useState('')
+  const [switchTo, setSwitchTo] = useState(true)
+  const [busy, setBusy] = useState(false)
+  const [msg, setMsg] = useState<{ text: string; error: boolean } | null>(null)
+  const act = async (action: 'create' | 'switch', branch: string): Promise<void> => {
+    setBusy(true)
+    setMsg(null)
+    const res = await callBackend('git:branch', { projectId: props.projectId, repo: r.path, action, name: branch, switchTo })
+    setBusy(false)
+    if (!res.ok) return setMsg({ text: res.error, error: true })
+    if (!res.data.ok) return setMsg({ text: res.data.error, error: true })
+    setMsg({ text: res.data.message, error: false })
+    setName('')
+    setTarget('')
+    props.onDone()
+  }
+  return (
+    <div className="mt-2 flex flex-wrap items-center gap-2" data-testid="git-branches">
+      <select className={`${inputCompact} w-56`} value={target} onChange={(e) => setTarget(e.target.value)} data-testid="git-branch-select">
+        <option value="">Switch to branch…</option>
+        {others.length > 0 && (
+          <optgroup label="On this computer">
+            {others.map((b) => (
+              <option key={b.name} value={b.name}>
+                {b.name}
+              </option>
+            ))}
+          </optgroup>
+        )}
+        {remoteOnly.length > 0 && (
+          <optgroup label="On the remote (as of the last fetch)">
+            {remoteOnly.map((b) => (
+              <option key={b} value={b}>
+                {b}
+              </option>
+            ))}
+          </optgroup>
+        )}
+      </select>
+      <button className="btn-secondary text-xs" disabled={busy || !target} onClick={() => void act('switch', target)} data-testid="git-switch">
+        Switch
+      </button>
+      <span className="mx-1 text-slate-600">|</span>
+      <input className={`${inputCompact} w-44`} placeholder="new-branch-name" value={name} onChange={(e) => setName(e.target.value)} data-testid="git-new-branch" />
+      <label className="flex items-center gap-1 text-slate-400">
+        <input type="checkbox" checked={switchTo} onChange={(e) => setSwitchTo(e.target.checked)} />
+        switch to it
+      </label>
+      <button className="btn-secondary text-xs" disabled={busy || !name.trim()} onClick={() => void act('create', name.trim())} data-testid="git-create-branch">
+        Create branch
+      </button>
+      {msg && (
+        <span className={`w-full ${msg.error ? 'text-red-300' : 'text-emerald-300'}`} data-testid="git-branch-message">
+          {msg.text}
+        </span>
+      )}
+    </div>
+  )
+}
+
 /** Phase 9 step 2: tick the files, write a message, commit; warnings about secrets first. */
 function CommitBox(props: { projectId: string; repo: GitRepoView; onDone: () => void }) {
   const r = props.repo
@@ -1521,6 +1588,7 @@ function GitSection(props: { projectId: string }) {
                     </span>
                   ))}
                 </div>
+                <BranchBox projectId={props.projectId} repo={r} onDone={() => void load()} />
                 <div className="mt-2 grid gap-3 lg:grid-cols-2">
                   <div>
                     <div className="mb-1 text-slate-400" data-testid="git-changes-count">

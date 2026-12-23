@@ -2,7 +2,8 @@ import { spawn } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
-import type { GitChange, GitCommitRequest, GitCommitResult, GitCommitRow, GitCommitWarning, GitProjectView, GitRepoView } from '../../shared/git'
+import type { GitBranch, GitBranchRequest, GitBranchResult, GitChange, GitCommitRequest, GitCommitResult, GitCommitRow, GitCommitWarning, GitProjectView, GitRepoView } from '../../shared/git'
+import { activeAppFolders } from '../runner/app-runner'
 import type { Actor } from '../auth/auth-service'
 import { paths } from '../core/paths'
 import { findOnPath } from '../core/safe-exec'
@@ -229,7 +230,7 @@ export function parseLog(out: string): GitCommitRow[] {
 }
 
 export async function repoView(top: string, apps: string[]): Promise<GitRepoView> {
-  const view: GitRepoView = { path: top, apps, branch: null, detached: false, upstream: null, ahead: 0, behind: 0, changes: [], changesTotal: 0, commits: [], remotes: [], blocked: [], error: null, identity: null }
+  const view: GitRepoView = { path: top, apps, branch: null, detached: false, upstream: null, ahead: 0, behind: 0, changes: [], changesTotal: 0, commits: [], remotes: [], blocked: [], error: null, identity: null, branches: [], remoteBranches: [] }
   view.blocked = riskySettings(top)
   if (view.blocked.length) return view
   const st = await runGit(top, ['status', '--porcelain=v2', '--branch', '-z', '--untracked-files=all'])
@@ -256,7 +257,97 @@ export async function repoView(top: string, apps: string[]): Promise<GitRepoView
     }
   }
   view.identity = await identityOf(top)
+  const b = await branchesOf(top)
+  view.branches = b.local
+  view.remoteBranches = b.remote
   return view
+}
+
+async function branchesOf(top: string): Promise<{ local: GitBranch[]; remote: string[] }> {
+  const local: GitBranch[] = []
+  const heads = await runGit(top, ['for-each-ref', '--format=%(HEAD)%1f%(refname:short)%1f%(upstream:short)%1f%(objectname:short)%1f%(committerdate:iso-strict)', 'refs/heads'])
+  if (heads.ok) {
+    for (const line of heads.out.split(/\r?\n/)) {
+      const [head, name, upstream, commit, date] = line.split('\x1f')
+      if (!name) continue
+      local.push({ name, current: head === '*', upstream: upstream || null, lastCommit: commit ?? '', lastDate: date ?? '' })
+    }
+  }
+  local.sort((x, y) => Number(y.current) - Number(x.current) || y.lastDate.localeCompare(x.lastDate))
+  const remotes = await runGit(top, ['for-each-ref', '--format=%(refname:short)%1f%(symref)', 'refs/remotes'])
+  const remote = remotes.ok
+    ? remotes.out
+        .split(/\r?\n/)
+        .map((l) => l.split('\x1f'))
+        .filter(([n, sym]) => n && !sym && !/\/HEAD$/.test(n))
+        .map(([n]) => n!)
+    : []
+  return { local: local.slice(0, 200), remote: remote.slice(0, 200) }
+}
+
+/** Branch names DDCC accepts (Git's rules are checked as well). */
+const BRANCH = /^(?!-)(?!.*\.\.)(?!.*\/\/)(?!.*@\{)(?!.*\.lock$)(?!.*\/$)(?!.*\.$)[A-Za-z0-9._\/-]{1,100}$/
+
+/**
+ * Creates a branch from the current commit, or switches to another branch. Switching is refused while there is
+ * uncommitted work in tracked files (nothing is ever overwritten) and while the project's apps run from this
+ * folder. Hooks never run.
+ */
+export async function branchAction(actor: Actor, req: Partial<GitBranchRequest> | undefined): Promise<GitBranchResult> {
+  if (!isAdmin(actor)) return { ok: false, error: 'Only administrators change branches.' }
+  const action = req?.action
+  if (action !== 'create' && action !== 'switch') return { ok: false, error: 'Unknown branch action.' }
+  const name = String(req?.name ?? '').trim()
+  const top = await chosenRepo(req?.projectId, req?.repo)
+  if (typeof top !== 'string') return { ok: false, error: top.error }
+  const { local, remote } = await branchesOf(top)
+  const current = local.find((b) => b.current)?.name ?? null
+
+  const switching = action === 'switch' || req?.switchTo === true
+  if (switching) {
+    const st = await runGit(top, ['status', '--porcelain=v2', '-z', '--untracked-files=no'])
+    if (!st.ok) return { ok: false, error: st.err.trim().split('\n').pop() || 'git status failed' }
+    const changed = parseStatus(st.out).changes
+    if (changed.length) {
+      const list = [...new Set(changed.map((c) => c.path))]
+      return { ok: false, error: `There is uncommitted work (${list.slice(0, 5).join(', ')}${list.length > 5 ? ' …' : ''}). Commit it first, so switching cannot overwrite or carry it along.` }
+    }
+    const running = (await activeAppFolders()).filter((f) => (resolve(f) + sep).toLowerCase().startsWith((top + sep).toLowerCase()) || resolve(f).toLowerCase() === top.toLowerCase())
+    if (running.length) return { ok: false, error: 'An app of this project is running from this folder. Stop it first, so its files do not change under it.' }
+  }
+
+  let args: string[]
+  let message: string
+  let auditAction: string
+  if (action === 'create') {
+    if (!BRANCH.test(name)) return { ok: false, error: 'Use letters, digits, ".", "_", "-" and "/" (up to 100), not starting with "-" and without "..".' }
+    const check = await runGit(top, ['check-ref-format', '--branch', name])
+    if (!check.ok) return { ok: false, error: `Git does not accept "${name}" as a branch name.` }
+    if (local.some((b) => b.name === name)) return { ok: false, error: `A branch called ${name} already exists.` }
+    if (!(await runGit(top, ['rev-parse', '--verify', '--quiet', 'HEAD'])).ok) return { ok: false, error: 'The repository has no commits yet: commit once before creating branches.' }
+    args = switching ? ['switch', '--no-guess', '-c', name] : ['branch', '--no-track', name, 'HEAD']
+    message = switching ? `Created ${name} and switched to it.` : `Created ${name} (still on ${current ?? 'the same commit'}).`
+    auditAction = 'git.branchCreated'
+  } else {
+    if (name === current) return { ok: false, error: `Already on ${name}.` }
+    if (local.some((b) => b.name === name)) {
+      args = ['switch', '--no-guess', name]
+      message = `Switched to ${name}.`
+    } else if (remote.includes(name)) {
+      // A remote branch: a local branch with the same short name follows it.
+      const short = name.slice(name.indexOf('/') + 1)
+      if (!BRANCH.test(short)) return { ok: false, error: 'That remote branch name cannot be used here.' }
+      if (local.some((b) => b.name === short)) return { ok: false, error: `A local branch ${short} already exists: switch to it instead.` }
+      args = ['switch', '--no-guess', '-c', short, '--track', name]
+      message = `Switched to ${short}, following ${name}.`
+    } else return { ok: false, error: `No branch called ${name}. Read the Git details again.` }
+    auditAction = 'git.switched'
+  }
+  const r = await runGit(top, args)
+  if (!r.ok) return { ok: false, error: `Git did not do it: ${(r.err.trim() || r.out.trim()).split('\n').pop()}` }
+  const now = (await branchesOf(top)).local.find((b) => b.current)?.name ?? name
+  await getPrisma().auditLog.create({ data: { actorId: actor.id, action: auditAction, targetType: 'Project', targetId: String(req?.projectId), details: { repo: top, branch: now, from: current } } })
+  return { ok: true, branch: now, message }
 }
 
 async function identityOf(top: string): Promise<{ name: string; email: string } | null> {

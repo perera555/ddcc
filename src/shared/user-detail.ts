@@ -78,6 +78,8 @@ export const ACTION_LABELS: Record<string, string> = {
   'storage.exported': 'Saved a storage report',
   'storage.cleaned': 'Moved project items to the Recycle Bin',
   'git.commit': 'Committed project changes to Git',
+  'git.branchCreated': 'Created a Git branch',
+  'git.switched': 'Switched Git branch',
   'backup.restoreFailed': 'A restore failed (nothing was changed)',
   'backup.failed': 'A backup failed',
   'backup.verified': 'Checked a backup file',

@@ -37,7 +37,7 @@ import { backupsView, pickBackupFolder, inspectBackup, restoreBackup, runBackupN
 import { resourcesView, startResourceMonitor, stopResourceMonitor } from './resources/monitor'
 import { saveResourceLimits } from './resources/resource-alerts'
 import { cleanupItems, exportStorageReport, startStorageScan, storageState } from './resources/storage'
-import { commitFiles, projectGit } from './git/git'
+import { branchAction, commitFiles, projectGit } from './git/git'
 import { checkComputer } from './system/computer-check'
 import { mariaInstallPlan, mariaStartStop, mariaStatus, startMaria, startMariaInstall, stopMaria } from './database/mariadb-manager'
 import { autoFillRunSettings, projectReadiness, saveProjectRunSettings } from './projects/readiness'
@@ -5151,6 +5151,169 @@ async function smokeTestMysqlProject(win: BrowserWindow): Promise<string[]> {
   return failures
 }
 
+/** Phase 9 step 3: branches – create, switch (refused with uncommitted work or a running app), remote branches. */
+async function smokeTestGitBranch(win: BrowserWindow): Promise<string[]> {
+  const failures: string[] = []
+  const call = (channel: string, req?: unknown): Promise<any> =>
+    win.webContents.executeJavaScript(`window.ddcc.invoke(${JSON.stringify(channel)}, ${JSON.stringify(req ?? null)})`)
+  const expect = (cond: boolean, msg: string): void => {
+    if (!cond) failures.push(msg)
+  }
+  const fs = await import('node:fs')
+  const net = await import('node:net')
+  const { execFileSync } = await import('node:child_process')
+  const { tmpdir } = await import('node:os')
+  const { findOnPath } = await import('./core/safe-exec')
+  const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms))
+  const git = findOnPath('git')
+  if (!git) {
+    console.log('SMOKE_GITBRANCH issues')
+    return ['git not installed on the test computer']
+  }
+  const base = join(tmpdir(), `ddcc-gitbranch-${process.pid}`)
+  fs.rmSync(base, { recursive: true, force: true })
+  const repo = join(base, 'branch-app')
+  const remote = join(base, 'remote.git')
+  const other = join(base, 'other')
+  const marker = join(base, 'HOOK-RAN.txt')
+  fs.mkdirSync(repo, { recursive: true })
+  const g = (cwd: string, ...args: string[]): string =>
+    execFileSync(git, ['-c', 'user.name=T', '-c', 'user.email=t@example.invalid', '-c', 'init.defaultBranch=main', '-c', 'core.hooksPath=NUL', '-c', 'protocol.file.allow=always', ...args], { cwd, encoding: 'utf8', windowsHide: true })
+  const put = (rel: string, data: string): void => fs.writeFileSync(join(repo, rel), data)
+  const port: number = await new Promise((resolve) => {
+    const srv = net.createServer().listen(0, '127.0.0.1', () => {
+      const p = (srv.address() as { port: number }).port
+      srv.close(() => resolve(p))
+    })
+  })
+  let appId = ''
+  try {
+    g(base, 'init', '--bare', remote)
+    g(repo, 'init')
+    put('package.json', JSON.stringify({ name: 'branch-app', scripts: { start: 'node server.js' } }))
+    put('server.js', "require('http').createServer((q, s) => s.end('ok')).listen(Number(process.env.PORT), process.env.HOST)\n")
+    put('a.txt', 'main version\n')
+    g(repo, 'add', '-A')
+    g(repo, 'commit', '-m', 'Start')
+    g(repo, 'remote', 'add', 'origin', remote)
+    g(repo, 'push', '-u', 'origin', 'main')
+    // Someone else pushed a feature branch.
+    g(base, 'clone', remote, other)
+    g(other, 'switch', '-c', 'feature-x')
+    fs.writeFileSync(join(other, 'feature.txt'), 'from the feature\n')
+    g(other, 'add', '-A')
+    g(other, 'commit', '-m', 'Feature')
+    g(other, 'push', '-u', 'origin', 'feature-x')
+    g(repo, 'fetch', 'origin')
+    fs.writeFileSync(join(repo, '.git', 'hooks', 'post-checkout'), `#!/bin/sh\necho ran > "${marker.replace(/\\/g, '/')}"\n`)
+
+    await call('auth:logout')
+    await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+    const id = (await call('projects:add', { path: repo, name: 'Branch App' })).data?.id
+    const view = async (): Promise<any> => (await call('git:project', { projectId: id })).data?.repos?.[0]
+    const branch = async (body: any): Promise<any> => (await call('git:branch', { projectId: id, repo, ...body })).data
+    const current = (): string => g(repo, 'branch', '--show-current').trim()
+
+    await call('auth:logout')
+    await call('auth:login', { mode: 'user', login: 'expiring', password: 'Us3r-Passw0rd!' })
+    expect(!(await call('git:branch', { projectId: id, repo, action: 'create', name: 'x1' })).ok, 'a user created a branch')
+    await call('auth:logout')
+    await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+
+    let v = await view()
+    expect(v?.branches.map((b: any) => `${b.name}:${b.current}:${b.upstream}`).join() === 'main:true:origin/main' && v.remoteBranches.sort().join() === 'origin/feature-x,origin/main', `branch list wrong: ${JSON.stringify(v && { b: v.branches, r: v.remoteBranches })}`)
+
+    for (const bad of ['-x', 'a..b', 'with space', '', 'x.lock', 'a//b', 'end/']) expect(!(await branch({ action: 'create', name: bad })).ok, `bad name accepted: "${bad}"`)
+    const c1 = await branch({ action: 'create', name: 'dev', switchTo: false })
+    expect(c1?.ok && current() === 'main' && g(repo, 'branch', '--list', 'dev').trim() !== '', `create without switch wrong: ${JSON.stringify(c1)}`)
+    expect(!(await branch({ action: 'create', name: 'dev' })).ok, 'a second "dev" was created')
+    const s1 = await branch({ action: 'switch', name: 'dev' })
+    expect(s1?.ok && current() === 'dev', `switch wrong: ${JSON.stringify(s1)}`)
+    expect(!(await branch({ action: 'switch', name: 'nope' })).ok, 'switched to a branch that does not exist')
+
+    // Uncommitted work: refused, file untouched (modified, then staged).
+    put('a.txt', 'my unsaved work\n')
+    const r1 = await branch({ action: 'switch', name: 'main' })
+    expect(!r1?.ok && /uncommitted work/.test(r1?.error ?? '') && /a\.txt/.test(r1.error) && current() === 'dev' && fs.readFileSync(join(repo, 'a.txt'), 'utf8') === 'my unsaved work\n', `switch with changes not refused: ${JSON.stringify(r1)}`)
+    g(repo, 'add', 'a.txt')
+    const r2 = await branch({ action: 'create', name: 'other-try', switchTo: true })
+    expect(!r2?.ok && current() === 'dev' && g(repo, 'branch', '--list', 'other-try').trim() === '', `create+switch with staged work not refused: ${JSON.stringify(r2)}`)
+    g(repo, 'reset', '-q', 'HEAD', 'a.txt')
+    g(repo, 'checkout', '--', 'a.txt')
+
+    // A remote branch: a local branch follows it.
+    const s2 = await branch({ action: 'switch', name: 'origin/feature-x' })
+    expect(s2?.ok && current() === 'feature-x' && fs.existsSync(join(repo, 'feature.txt')) && g(repo, 'rev-parse', '--abbrev-ref', '@{u}').trim() === 'origin/feature-x', `remote branch switch wrong: ${JSON.stringify(s2)}`)
+    expect(!fs.existsSync(marker), 'the post-checkout hook ran')
+
+    // A running app of the project: switching refused.
+    const d = (await call('projects:detail', { id })).data
+    const a = d.apps[0]
+    appId = a.id
+    await call('projects:updateApp', { id: a.id, name: a.name, role: a.role, port, startOrder: 0, startScript: 'start', buildScript: null, ownsMigrations: false, needs: [] })
+    await call('projects:approveCommands', { id: a.id, approve: true })
+    expect((await call('runner:start', { appId: a.id })).data?.ok, 'app did not start')
+    await sleep(1500)
+    const r3 = await branch({ action: 'switch', name: 'main' })
+    expect(!r3?.ok && /running/.test(r3?.error ?? '') && current() === 'feature-x', `switch with a running app not refused: ${JSON.stringify(r3)}`)
+    await call('runner:stop', { appId: a.id })
+    await sleep(1000)
+
+    const prisma = (await import('./database/client')).getPrisma()
+    const audits = await prisma.auditLog.findMany({ where: { action: { in: ['git.branchCreated', 'git.switched'] }, targetId: id } })
+    expect(audits.length === 3, `audit wrong: ${audits.length}`)
+
+    // UI: choose main and switch.
+    const slug = (await prisma.project.findUniqueOrThrow({ where: { id } })).slug
+    await win.webContents.reload()
+    let ready = false
+    for (let i = 0; i < 360 && !ready; i++) {
+      await sleep(250)
+      ready = await win.webContents.executeJavaScript(`(() => {
+        const tab = [...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'Projects');
+        if (tab && !document.querySelector('[data-testid=projects-panel]')) tab.click();
+        const card = document.querySelector('[data-testid=project-row-${slug}]');
+        if (card && !document.querySelector('[data-testid=project-details]')) card.querySelector('[data-testid=project-open]')?.click();
+        return !!document.querySelector('[data-testid=git-branch-select] option[value="main"]');
+      })()`)
+    }
+    await win.webContents.executeJavaScript(`(() => {
+      const sel = document.querySelector('[data-testid=git-branch-select]');
+      Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(sel, 'main');
+      sel.dispatchEvent(new Event('change', { bubbles: true }));
+    })()`)
+    await sleep(300)
+    await win.webContents.executeJavaScript(`document.querySelector('[data-testid=git-switch]').click()`)
+    let shown = ''
+    for (let i = 0; i < 80 && !/main/.test(shown); i++) {
+      await sleep(250)
+      shown = await win.webContents.executeJavaScript(`(document.querySelector('[data-testid=git-branch-message]')?.textContent ?? '') + ' | ' + (document.querySelector('[data-testid=git-branch]')?.textContent ?? '')`)
+    }
+    expect(/Switched to main/.test(shown) && current() === 'main', `UI switch wrong: ${shown}`)
+    await win.webContents.executeJavaScript(`document.querySelector('[data-testid=git-branches]')?.scrollIntoView()`)
+    await screenshot(win, 'git-branches')
+  } finally {
+    if (appId) await call('runner:stop', { appId }).catch(() => undefined)
+    await call('auth:logout')
+    const unlock = (dir: string): void => {
+      for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+        const f = join(dir, e.name)
+        if (e.isDirectory()) unlock(f)
+        else fs.chmodSync(f, 0o666)
+      }
+    }
+    try {
+      await sleep(500)
+      unlock(base)
+      fs.rmSync(base, { recursive: true, force: true, maxRetries: 20, retryDelay: 500 })
+    } catch (e) {
+      console.log(`git branch: test folder not removed: ${(e as Error).message}`)
+    }
+  }
+  console.log(`SMOKE_GITBRANCH ${failures.length ? 'issues' : 'ok'}`)
+  return failures
+}
+
 /** Phase 4 step 4: loading project data (SQL files, Prisma migrations) with preview and approval. */
 async function smokeTestProjectData(win: BrowserWindow): Promise<string[]> {
   const failures: string[] = []
@@ -7346,6 +7509,7 @@ async function smokeTestDatabase(win: BrowserWindow): Promise<string[]> {
   if (restarted.state === 'running' && want('Cleanup')) failures.push(...(await smokeTestCleanup(win)).map((f) => `cleanup: ${f}`))
   if (restarted.state === 'running' && want('GitView')) failures.push(...(await smokeTestGitView(win)).map((f) => `git view: ${f}`))
   if (restarted.state === 'running' && want('GitCommit')) failures.push(...(await smokeTestGitCommit(win)).map((f) => `git commit: ${f}`))
+  if (restarted.state === 'running' && want('GitBranch')) failures.push(...(await smokeTestGitBranch(win)).map((f) => `git branch: ${f}`))
   if (restarted.state === 'running' && want('Computer')) failures.push(...(await smokeTestComputer(win)).map((f) => `computer: ${f}`))
   if (restarted.state === 'running' && want('OneClick')) failures.push(...(await smokeTestOneClick(win)).map((f) => `one-click setup: ${f}`))
   if (restarted.state === 'running' && want('Readiness')) failures.push(...(await smokeTestReadiness(win)).map((f) => `readiness: ${f}`))
@@ -7516,6 +7680,7 @@ function registerHandlers(): void {
   handle('projects:saveRunEnv', (req, { actor }) => saveProjectRunSettings(actor!, req))
   handle('projects:autoFill', (req, { actor }) => autoFillRunSettings(actor!, req))
   handle('git:commit', (req, { actor }) => commitFiles(actor!, req))
+  handle('git:branch', (req, { actor }) => branchAction(actor!, req))
   handle('runner:stopAll', (_req, { actor }) => stopEverything(actor!))
   handle('security:report', (_req, { actor }) => securityReport(actor!))
   handle('security:audit', (req) => auditLog(req))
