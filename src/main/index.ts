@@ -37,7 +37,7 @@ import { backupsView, pickBackupFolder, inspectBackup, restoreBackup, runBackupN
 import { resourcesView, startResourceMonitor, stopResourceMonitor } from './resources/monitor'
 import { saveResourceLimits } from './resources/resource-alerts'
 import { cleanupItems, exportStorageReport, startStorageScan, storageState } from './resources/storage'
-import { branchAction, commitFiles, projectGit } from './git/git'
+import { branchAction, commitFiles, projectGit, remoteAction } from './git/git'
 import { checkComputer } from './system/computer-check'
 import { mariaInstallPlan, mariaStartStop, mariaStatus, startMaria, startMariaInstall, stopMaria } from './database/mariadb-manager'
 import { autoFillRunSettings, projectReadiness, saveProjectRunSettings } from './projects/readiness'
@@ -5314,6 +5314,266 @@ async function smokeTestGitBranch(win: BrowserWindow): Promise<string[]> {
   return failures
 }
 
+/** Phase 9 step 4: fetch / pull (fast-forward only, never overwrites work) / push (never forced); GitHub sign-in only to GitHub. */
+async function smokeTestGitSync(win: BrowserWindow): Promise<string[]> {
+  const failures: string[] = []
+  const call = (channel: string, req?: unknown): Promise<any> =>
+    win.webContents.executeJavaScript(`window.ddcc.invoke(${JSON.stringify(channel)}, ${JSON.stringify(req ?? null)})`)
+  const expect = (cond: boolean, msg: string): void => {
+    if (!cond) failures.push(msg)
+  }
+  const fs = await import('node:fs')
+  const http = await import('node:http')
+  const { pathToFileURL } = await import('node:url')
+  const { execFileSync } = await import('node:child_process')
+  const { tmpdir } = await import('node:os')
+  const safeExec = await import('./core/safe-exec')
+  const gitMod = await import('./git/git')
+  const { setGitHubTestBase } = await import('./git/github-auth')
+  const { setHostingTestRoutes } = await import('./hosting/hosting-api')
+  const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms))
+  const git = safeExec.findOnPath('git')
+  if (!git) {
+    console.log('SMOKE_GITSYNC issues')
+    return ['git not installed on the test computer']
+  }
+  const base = join(tmpdir(), `ddcc-gitsync-${process.pid}`)
+  fs.rmSync(base, { recursive: true, force: true })
+  const remotes = join(base, 'remotes')
+  const remote = join(remotes, 'sync.git')
+  const repo = join(base, 'sync-app')
+  const other = join(base, 'other')
+  const authRepo = join(base, 'auth-app')
+  const marker = join(base, 'HOOK-RAN.txt')
+  fs.mkdirSync(remotes, { recursive: true })
+  const g = (cwd: string, ...args: string[]): string =>
+    execFileSync(git, ['-c', 'user.name=T', '-c', 'user.email=t@example.invalid', '-c', 'init.defaultBranch=main', '-c', 'core.hooksPath=NUL', '-c', 'protocol.file.allow=always', ...args], { cwd, encoding: 'utf8', windowsHide: true })
+  const commitIn = (dir: string, file: string, text: string, msg: string): void => {
+    fs.writeFileSync(join(dir, file), text)
+    g(dir, 'add', '-A')
+    g(dir, 'commit', '-q', '-m', msg)
+  }
+  // Stand-in for github.com (A) and for another host (B): they record the Authorization header of every request.
+  const seen: Array<{ server: string; url: string; auth: string }> = []
+  const TOKEN = 'ghp_' + 'Sync7Test'.repeat(4) + 'abcd'
+  const listen = (name: string): Promise<{ srv: import('node:http').Server; url: string }> =>
+    new Promise((resolve) => {
+      const srv = http.createServer((q, s) => {
+        seen.push({ server: name, url: q.url ?? '', auth: String(q.headers.authorization ?? '') })
+        if (name === 'A' && q.url === '/user') {
+          s.writeHead(200, { 'Content-Type': 'application/json' })
+          return s.end(JSON.stringify({ login: 'sync-tester' }))
+        }
+        s.writeHead(404)
+        s.end('not found')
+      })
+      srv.listen(0, '127.0.0.1', () => resolve({ srv, url: `http://127.0.0.1:${(srv.address() as { port: number }).port}` }))
+    })
+  const A = await listen('A')
+  const B = await listen('B')
+  let connectionId = ''
+  try {
+    g(base, 'init', '-q', '--bare', remote)
+    g(base, 'clone', '-q', remote, other)
+    commitIn(other, 'a.txt', 'one\n', 'Start')
+    g(other, 'push', '-q', '-u', 'origin', 'main')
+    g(base, 'clone', '-q', remote, repo)
+    g(repo, 'remote', 'set-url', 'origin', 'https://github.com/ddcc-sync/sync.git')
+    for (const h of ['pre-push', 'post-merge', 'reference-transaction']) fs.writeFileSync(join(repo, '.git', 'hooks', h), `#!/bin/sh\necho ${h} >> "${marker.replace(/\\/g, '/')}"\n`)
+    gitMod.setGitTestConfig([`url.${pathToFileURL(remotes).href}/.insteadOf=https://github.com/ddcc-sync/`, 'protocol.file.allow=always', 'protocol.http.allow=always'])
+
+    await call('auth:logout')
+    await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+    const id = (await call('projects:add', { path: repo, name: 'Sync App' })).data?.id
+    const sync = async (action: string, extra: any = {}): Promise<any> => (await call('git:remote', { projectId: id, repo, action, ...extra })).data
+    const head = (dir: string, ref = 'HEAD'): string => g(dir, 'rev-parse', ref).trim()
+
+    await call('auth:logout')
+    await call('auth:login', { mode: 'user', login: 'expiring', password: 'Us3r-Passw0rd!' })
+    expect(!(await call('git:remote', { projectId: id, repo, action: 'fetch' })).ok, 'a user could fetch')
+    await call('auth:logout')
+    await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+
+    const f0 = await sync('fetch')
+    expect(f0?.ok && /up to date/.test(f0.message), `fetch when up to date: ${JSON.stringify(f0)}`)
+    expect(!(await sync('merge')).ok, 'unknown action accepted')
+
+    // New commit on the remote: fetch counts it, pull brings it in.
+    commitIn(other, 'b.txt', 'from other\n', 'B')
+    g(other, 'push', '-q')
+    const f1 = await sync('fetch')
+    expect(f1?.ok && /1 commit to pull/.test(f1.message) && !fs.existsSync(join(repo, 'b.txt')), `fetch did not see the commit or changed files: ${JSON.stringify(f1)}`)
+    const p1 = await sync('pull')
+    expect(p1?.ok && /Pulled 1 commit/.test(p1.message) && fs.existsSync(join(repo, 'b.txt')) && head(repo) === head(other), `pull wrong: ${JSON.stringify(p1)}`)
+    const p1b = await sync('pull')
+    expect(p1b?.ok && /Already up to date/.test(p1b.message), `second pull: ${JSON.stringify(p1b)}`)
+
+    // Local uncommitted edit in a file the new commit changes: refused, nothing changed.
+    commitIn(other, 'a.txt', 'two from other\n', 'A2')
+    g(other, 'push', '-q')
+    fs.writeFileSync(join(repo, 'a.txt'), 'my unsaved work\n')
+    const before = head(repo)
+    const p2 = await sync('pull')
+    expect(!p2?.ok && /uncommitted work/.test(p2?.error ?? '') && /a\.txt/.test(p2.error) && head(repo) === before && fs.readFileSync(join(repo, 'a.txt'), 'utf8') === 'my unsaved work\n', `pull over local edit not refused: ${JSON.stringify(p2)}`)
+    g(repo, 'checkout', '--', 'a.txt')
+    // A new local file where the commit adds one: refused, the local file kept.
+    commitIn(other, 'new.txt', 'theirs\n', 'N')
+    g(other, 'push', '-q')
+    fs.writeFileSync(join(repo, 'new.txt'), 'mine\n')
+    const p3 = await sync('pull')
+    expect(!p3?.ok && /new\.txt/.test(p3?.error ?? '') && head(repo) === before && fs.readFileSync(join(repo, 'new.txt'), 'utf8') === 'mine\n', `pull over a new local file not refused: ${JSON.stringify(p3)}`)
+    fs.rmSync(join(repo, 'new.txt'))
+    const p4 = await sync('pull')
+    expect(p4?.ok && /Pulled 2 commits/.test(p4.message) && head(repo) === head(other), `pull after clearing: ${JSON.stringify(p4)}`)
+
+    // Push a local commit.
+    commitIn(repo, 'c.txt', 'mine\n', 'C')
+    const u1 = await sync('push')
+    expect(u1?.ok && /Pushed 1 commit to origin\/main/.test(u1.message) && head(remote, 'main') === head(repo), `push wrong: ${JSON.stringify(u1)}`)
+    const u1b = await sync('push')
+    expect(u1b?.ok && /Nothing to push/.test(u1b.message), `second push: ${JSON.stringify(u1b)}`)
+
+    // Both sides moved: no merge, no push (never forced).
+    g(other, 'pull', '-q')
+    commitIn(other, 'd.txt', 'theirs\n', 'D')
+    g(other, 'push', '-q')
+    commitIn(repo, 'e.txt', 'mine\n', 'E')
+    const mine = head(repo)
+    const theirs = head(remote, 'main')
+    const p5 = await sync('pull')
+    expect(!p5?.ok && /Both sides/.test(p5?.error ?? '') && head(repo) === mine, `diverged pull not refused: ${JSON.stringify(p5)}`)
+    const u2 = await sync('push')
+    expect(!u2?.ok && /Pull first/.test(u2?.error ?? '') && head(remote, 'main') === theirs, `diverged push not refused: ${JSON.stringify(u2)}`)
+    g(repo, 'reset', '-q', '--hard', 'origin/main')
+
+    // A new branch: pushed and followed.
+    expect((await call('git:branch', { projectId: id, repo, action: 'create', name: 'feat', switchTo: true })).data?.ok, 'branch not created')
+    commitIn(repo, 'f.txt', 'feature\n', 'F')
+    const u3 = await sync('push')
+    expect(u3?.ok && /new there/.test(u3.message) && head(remote, 'feat') === head(repo) && g(repo, 'rev-parse', '--abbrev-ref', '@{u}').trim() === 'origin/feat', `new branch push wrong: ${JSON.stringify(u3)}`)
+    expect(!fs.existsSync(marker), `a hook ran: ${fs.existsSync(marker) ? fs.readFileSync(marker, 'utf8') : ''}`)
+
+    const prisma = (await import('./database/client')).getPrisma()
+    expect((await prisma.auditLog.count({ where: { action: 'git.pulled', targetId: id } })) === 2 && (await prisma.auditLog.count({ where: { action: 'git.pushed', targetId: id } })) === 2, 'pull/push audit wrong')
+
+    // GitHub sign-in: the token goes only to the GitHub address, as a header, never into the repository.
+    setHostingTestRoutes({ GITHUB: A.url })
+    setGitHubTestBase(A.url)
+    const added = (await call('hosting:add', { provider: 'GITHUB', token: TOKEN, label: 'Sync test GitHub' })).data
+    connectionId = added?.connection?.id ?? ''
+    expect(!!connectionId, `connection not added: ${JSON.stringify(added)}`)
+    const pv = (await call('git:project', { projectId: id })).data
+    expect(pv?.githubAccounts?.some((x: any) => x.id === connectionId) && !JSON.stringify(pv).includes(TOKEN), 'GitHub account not offered (or token shown)')
+    fs.mkdirSync(authRepo)
+    g(authRepo, 'init', '-q')
+    commitIn(authRepo, 'x.txt', 'x\n', 'X')
+    g(authRepo, 'remote', 'add', 'origin', `${A.url}/ddcc-auth/x.git`)
+    const authId = (await call('projects:add', { path: authRepo, name: 'Auth App' })).data?.id
+    const basic = 'basic ' + Buffer.from(`x-access-token:${TOKEN}`).toString('base64')
+    seen.length = 0
+    const a1 = (await call('git:remote', { projectId: authId, repo: authRepo, action: 'push', connectionId })).data
+    const toA = seen.filter((x) => x.server === 'A' && x.url.startsWith('/ddcc-auth/'))
+    expect(!a1?.ok && /not found/.test(a1?.error ?? '') && !a1.error.includes(TOKEN), `signed-in push to the stand-in: ${JSON.stringify(a1)}`)
+    expect(toA.length > 0 && toA.every((x) => x.auth.toLowerCase() === basic.toLowerCase()), `token not sent as a header to GitHub: ${JSON.stringify(toA)}`)
+    expect(!fs.readFileSync(join(authRepo, '.git', 'config'), 'utf8').includes('extraheader') && !fs.readFileSync(join(authRepo, '.git', 'config'), 'utf8').includes(TOKEN.slice(4)), 'token written into the repository settings')
+    seen.length = 0
+    await call('git:remote', { projectId: authId, repo: authRepo, action: 'fetch' })
+    expect(seen.length > 0 && seen.every((x) => !x.auth), 'a header was sent without choosing a connection')
+    g(authRepo, 'remote', 'set-url', 'origin', `${B.url}/elsewhere/x.git`)
+    seen.length = 0
+    await call('git:remote', { projectId: authId, repo: authRepo, action: 'fetch', connectionId })
+    expect(seen.some((x) => x.server === 'B') && seen.every((x) => !x.auth), `token sent to another host: ${JSON.stringify(seen)}`)
+    expect(!(await call('git:remote', { projectId: authId, repo: authRepo, action: 'fetch', connectionId: 'nope' })).data?.ok, 'unknown connection accepted')
+
+    // Private repository download with the connection.
+    safeExec.setGitTestConfig([`url.${A.url}/ddcc-auth/.insteadOf=https://github.com/ddcc-auth/`, 'protocol.http.allow=always'])
+    fs.mkdirSync(join(base, 'downloads'))
+    seen.length = 0
+    const job = (await call('projects:clone', { url: 'https://github.com/ddcc-auth/private-one', branch: '', parentFolder: join(base, 'downloads'), folderName: 'private-one', connectionId })).data
+    expect(job?.ok, `signed-in download not started: ${JSON.stringify(job)}`)
+    let j: any = job?.job
+    for (let i = 0; i < 120 && j?.state === 'running'; i++) {
+      await sleep(250)
+      j = (await call('projects:cloneJobs')).data?.find((x: any) => x.id === job.job.id)
+    }
+    const cloneReq = seen.filter((x) => x.server === 'A' && x.url.startsWith('/ddcc-auth/private-one'))
+    expect(j?.state === 'failed' && /chosen GitHub connection/.test(j.message) && !j.message.includes(TOKEN), `signed-in download result: ${JSON.stringify(j)}`)
+    expect(cloneReq.length > 0 && cloneReq.every((x) => x.auth.toLowerCase() === basic.toLowerCase()), `download did not sign in: ${JSON.stringify(cloneReq)}`)
+    expect(!(await call('projects:clone', { url: 'https://gitlab.com/a/b', branch: '', parentFolder: join(base, 'downloads'), folderName: 'gl', connectionId })).data?.ok, 'GitHub token offered to GitLab')
+    await call('auth:logout')
+    await call('auth:login', { mode: 'user', login: 'expiring', password: 'Us3r-Passw0rd!' })
+    const uj = (await call('projects:clone', { url: 'https://github.com/ddcc-auth/x', branch: '', parentFolder: join(base, 'downloads'), folderName: 'ux', connectionId })).data
+    expect(uj?.ok === false && /administrators/.test(uj.error ?? ''), `a user downloaded with the admin's connection: ${JSON.stringify(uj)}`)
+    await call('auth:logout')
+    await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+
+    // UI: Check for new commits, then Pull.
+    expect((await call('git:branch', { projectId: id, repo, action: 'switch', name: 'main' })).data?.ok, 'switch back to main')
+    commitIn(other, 'g.txt', 'later\n', 'G')
+    g(other, 'push', '-q')
+    const slug = (await prisma.project.findUniqueOrThrow({ where: { id } })).slug
+    await win.webContents.reload()
+    let ready = false
+    for (let i = 0; i < 360 && !ready; i++) {
+      await sleep(250)
+      ready = await win.webContents.executeJavaScript(`(() => {
+        const tab = [...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'Projects');
+        if (tab && !document.querySelector('[data-testid=projects-panel]')) tab.click();
+        const card = document.querySelector('[data-testid=project-row-${slug}]');
+        if (card && !document.querySelector('[data-testid=project-details]')) card.querySelector('[data-testid=project-open]')?.click();
+        return !!document.querySelector('[data-testid=git-fetch]');
+      })()`)
+    }
+    const uiMsg = async (re: RegExp): Promise<string> => {
+      let t = ''
+      for (let i = 0; i < 80 && !re.test(t); i++) {
+        await sleep(250)
+        t = await win.webContents.executeJavaScript(`document.querySelector('[data-testid=git-remote-message]')?.textContent ?? ''`)
+      }
+      return t
+    }
+    await win.webContents.executeJavaScript(`document.querySelector('[data-testid=git-fetch]').click()`)
+    const m1 = await uiMsg(/Checked/)
+    expect(/1 commit to pull/.test(m1), `UI check: ${m1}`)
+    let pullLabel = ''
+    for (let i = 0; i < 40 && pullLabel !== 'Pull 1'; i++) {
+      await sleep(250)
+      pullLabel = await win.webContents.executeJavaScript(`document.querySelector('[data-testid=git-pull]')?.textContent ?? ''`)
+    }
+    expect(pullLabel === 'Pull 1', `pull button label: ${pullLabel}`)
+    await win.webContents.executeJavaScript(`document.querySelector('[data-testid=git-pull]').click()`)
+    const m2 = await uiMsg(/Pulled/)
+    expect(/Pulled 1 commit/.test(m2) && fs.existsSync(join(repo, 'g.txt')), `UI pull: ${m2}`)
+    await win.webContents.executeJavaScript(`document.querySelector('[data-testid=git-remote-box]')?.scrollIntoView()`)
+    await screenshot(win, 'git-sync')
+  } finally {
+    gitMod.setGitTestConfig([])
+    safeExec.setGitTestConfig([])
+    setGitHubTestBase(null)
+    setHostingTestRoutes(null)
+    if (connectionId) await call('hosting:remove', { id: connectionId, confirm: true }).catch(() => undefined)
+    await call('auth:logout')
+    A.srv.close()
+    B.srv.close()
+    const unlock = (dir: string): void => {
+      for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+        const f = join(dir, e.name)
+        if (e.isDirectory()) unlock(f)
+        else fs.chmodSync(f, 0o666)
+      }
+    }
+    try {
+      await sleep(500)
+      unlock(base)
+      fs.rmSync(base, { recursive: true, force: true, maxRetries: 20, retryDelay: 500 })
+    } catch (e) {
+      console.log(`git sync: test folder not removed: ${(e as Error).message}`)
+    }
+  }
+  console.log(`SMOKE_GITSYNC ${failures.length ? 'issues' : 'ok'}`)
+  return failures
+}
+
 /** Phase 4 step 4: loading project data (SQL files, Prisma migrations) with preview and approval. */
 async function smokeTestProjectData(win: BrowserWindow): Promise<string[]> {
   const failures: string[] = []
@@ -7510,6 +7770,7 @@ async function smokeTestDatabase(win: BrowserWindow): Promise<string[]> {
   if (restarted.state === 'running' && want('GitView')) failures.push(...(await smokeTestGitView(win)).map((f) => `git view: ${f}`))
   if (restarted.state === 'running' && want('GitCommit')) failures.push(...(await smokeTestGitCommit(win)).map((f) => `git commit: ${f}`))
   if (restarted.state === 'running' && want('GitBranch')) failures.push(...(await smokeTestGitBranch(win)).map((f) => `git branch: ${f}`))
+  if (restarted.state === 'running' && want('GitSync')) failures.push(...(await smokeTestGitSync(win)).map((f) => `git sync: ${f}`))
   if (restarted.state === 'running' && want('Computer')) failures.push(...(await smokeTestComputer(win)).map((f) => `computer: ${f}`))
   if (restarted.state === 'running' && want('OneClick')) failures.push(...(await smokeTestOneClick(win)).map((f) => `one-click setup: ${f}`))
   if (restarted.state === 'running' && want('Readiness')) failures.push(...(await smokeTestReadiness(win)).map((f) => `readiness: ${f}`))
@@ -7681,6 +7942,7 @@ function registerHandlers(): void {
   handle('projects:autoFill', (req, { actor }) => autoFillRunSettings(actor!, req))
   handle('git:commit', (req, { actor }) => commitFiles(actor!, req))
   handle('git:branch', (req, { actor }) => branchAction(actor!, req))
+  handle('git:remote', (req, { actor }) => remoteAction(actor!, req))
   handle('runner:stopAll', (_req, { actor }) => stopEverything(actor!))
   handle('security:report', (_req, { actor }) => securityReport(actor!))
   handle('security:audit', (req) => auditLog(req))

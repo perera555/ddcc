@@ -8,9 +8,10 @@ import { listResources, resourceFacts, verifyToken, type ProviderHit } from './h
 
 /**
  * Hosting connections: tokens are checked with the provider, then stored encrypted with Windows DPAPI
- * (safeStorage) in the Secret table. They are never sent to the interface, never logged, and only
- * used for read-only requests. A token saved on another computer cannot be decrypted here: it must be
- * entered again on this computer.
+ * (safeStorage) in the Secret table. They are never sent to the interface, never logged, and used for
+ * read-only API requests – and a GitHub token also for Git (download, pull, push) when an administrator
+ * chooses it for that (see git/github-auth.ts). A token saved on another computer cannot be decrypted
+ * here: it must be entered again on this computer.
  */
 
 const isProvider = (p: unknown): p is HostingProviderKey => HOSTING_PROVIDERS.some((x) => x.key === p)
@@ -86,6 +87,19 @@ async function load(id: unknown): Promise<{ c: ConnRecord; token: string } | { e
   const token = tokenOf(c.secret.encryptedValue)
   if (!token) return { error: 'The token was saved on another computer and cannot be read here (Windows protects it per computer and user). Remove this connection and add it again on this computer.' }
   return { c, token }
+}
+
+/** A GitHub connection's token, for Git sign-in (main process only; never returned to the interface). */
+export async function githubToken(id: unknown): Promise<{ token: string; label: string } | { error: string }> {
+  const l = await load(id)
+  if ('error' in l) return l
+  if (l.c.provider !== 'GITHUB') return { error: 'That connection is not a GitHub account.' }
+  return { token: l.token, label: l.c.label }
+}
+
+/** GitHub connections whose token can be read on this computer. */
+export async function githubAccounts(): Promise<Array<{ id: string; label: string; accountName: string | null }>> {
+  return (await listConnections()).filter((c) => c.provider === 'GITHUB' && c.usableHere).map((c) => ({ id: c.id, label: c.label, accountName: c.accountName }))
 }
 
 /** Checks that the token still works. */

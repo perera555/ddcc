@@ -446,6 +446,8 @@ export interface CloneRequest {
   /** Existing folder the new project folder is created in. */
   parentFolder: string
   folderName: string
+  /** administrators: a GitHub connection whose token signs in (private repositories) */
+  connectionId?: string
 }
 
 export type CloneState = 'running' | 'done' | 'failed'

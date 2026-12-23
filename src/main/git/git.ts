@@ -2,7 +2,9 @@ import { spawn } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
-import type { GitBranch, GitBranchRequest, GitBranchResult, GitChange, GitCommitRequest, GitCommitResult, GitCommitRow, GitCommitWarning, GitProjectView, GitRepoView } from '../../shared/git'
+import type { GitBranch, GitBranchRequest, GitBranchResult, GitChange, GitCommitRequest, GitCommitResult, GitCommitRow, GitCommitWarning, GitProjectView, GitRemoteRequest, GitRemoteResult, GitRepoView } from '../../shared/git'
+import { githubAccounts } from '../hosting/hosting'
+import { githubAuth, maskToken, type GitAuth } from './github-auth'
 import { activeAppFolders } from '../runner/app-runner'
 import type { Actor } from '../auth/auth-service'
 import { paths } from '../core/paths'
@@ -350,6 +352,101 @@ export async function branchAction(actor: Actor, req: Partial<GitBranchRequest> 
   return { ok: true, branch: now, message }
 }
 
+const REMOTE_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/
+
+/** Git's message about a network command in plain words (with any token removed). */
+function explainRemote(r: GitRun, auth: GitAuth | null): string {
+  const text = maskToken(`${r.err}\n${r.out}`, auth)
+  if (/Authentication failed|could not read Username|terminal prompts disabled|Permission to .* denied|returned error: 40[13]|Invalid username or (password|token)/i.test(text))
+    return auth
+      ? 'GitHub refused the sign-in: the token may be expired, or lack "Contents" access to this repository (Read for pull, Read and write for push). Check it in Websites › Hosting accounts.'
+      : 'GitHub wants a sign-in for this repository. Choose a GitHub connection (Websites › Hosting accounts) and try again.'
+  if (/Repository not found|returned error: 404|does not appear to be a git repository/i.test(text)) return 'The repository was not found – or it is private and the chosen sign-in cannot see it.'
+  if (/Could not resolve host|Failed to connect|unable to access|timed out|Connection refused/i.test(text)) return 'Could not reach the server. Check the internet connection and try again.'
+  if (/\[rejected\]|non-fast-forward|fetch first/i.test(text)) return 'GitHub has commits that this computer does not have. Pull first, then push again.'
+  if (/transport '.*' not allowed|protocol '.*' is not supported/i.test(text)) return 'This remote does not use https. DDCC only talks to remotes over https.'
+  const last = text.trim().split(/\r?\n/).filter((l) => l.trim()).pop()
+  return last ? `Git said: ${last.slice(0, 300)}` : 'Git did not finish.'
+}
+
+/**
+ * Fetch, pull and push for the current branch. Pull is fast-forward only: when both sides have new commits DDCC
+ * does not merge, and Git itself stops (changing nothing) when local edits or new files would be overwritten.
+ * Push never forces and is refused while the remote has commits this computer lacks. Hooks never run.
+ */
+export async function remoteAction(actor: Actor, req: Partial<GitRemoteRequest> | undefined): Promise<GitRemoteResult> {
+  if (!isAdmin(actor)) return { ok: false, error: 'Only administrators pull and push.' }
+  const action = req?.action
+  if (action !== 'fetch' && action !== 'pull' && action !== 'push') return { ok: false, error: 'Unknown action.' }
+  const top = await chosenRepo(req?.projectId, req?.repo)
+  if (typeof top !== 'string') return { ok: false, error: top.error }
+  let auth: GitAuth | null = null
+  if (req?.connectionId) {
+    const a = await githubAuth(req.connectionId)
+    if ('error' in a) return { ok: false, error: a.error }
+    auth = a
+  }
+  const env = auth?.env ?? {}
+  const branch = (await runGit(top, ['symbolic-ref', '--quiet', '--short', 'HEAD'])).out.trim()
+  if (!branch) return { ok: false, error: 'No branch is checked out (detached HEAD). Switch to a branch first.' }
+  const cfg = async (key: string): Promise<string> => (await runGit(top, ['config', '--get', key])).out.trim()
+  const remotes = (await runGit(top, ['remote'])).out.split(/\r?\n/).map((x) => x.trim()).filter(Boolean)
+  const upRemote = await cfg(`branch.${branch}.remote`)
+  const upMerge = await cfg(`branch.${branch}.merge`)
+  const hasUpstream = !!upRemote && upRemote !== '.' && /^refs\/heads\/./.test(upMerge) && remotes.includes(upRemote)
+  const remote = hasUpstream ? upRemote : remotes.includes('origin') ? 'origin' : remotes.length === 1 ? remotes[0]! : ''
+  if (!remote) return { ok: false, error: remotes.length ? `This branch does not follow a remote branch and there is no "origin" (remotes: ${remotes.join(', ')}).` : 'This repository has no remote (such as GitHub) to pull from or push to.' }
+  if (!REMOTE_NAME.test(remote)) return { ok: false, error: 'DDCC does not use a remote with that name.' }
+  if (action === 'pull' && !hasUpstream) return { ok: false, error: `${branch} does not follow a remote branch yet, so there is nothing to pull. Push it first.` }
+
+  const fetched = await runGit(top, ['fetch', '--no-recurse-submodules', '--no-write-fetch-head', '--', remote], env, 600000)
+  if (!fetched.ok) return { ok: false, error: explainRemote(fetched, auth) }
+  let upstream = hasUpstream ? `${remote}/${upMerge.slice('refs/heads/'.length)}` : null
+  let ahead = 0
+  let behind = 0
+  if (upstream) {
+    const c = await runGit(top, ['rev-list', '--left-right', '--count', `HEAD...refs/remotes/${upstream}`])
+    if (c.ok) [ahead, behind] = c.out.trim().split(/\s+/).map((n) => Number(n) || 0) as [number, number]
+    else if (action === 'push') upstream = null // deleted on the remote: pushing creates it again
+    else return { ok: false, error: `${upstream} was not found on the remote. It may have been deleted there.` }
+  }
+  const audit = async (what: string, details: Record<string, unknown>): Promise<void> => {
+    await getPrisma().auditLog.create({ data: { actorId: actor.id, action: what, targetType: 'Project', targetId: String(req?.projectId), details: { repo: top, branch, remote, signedIn: !!auth, ...details } } })
+  }
+  const plural = (n: number): string => `${n} commit${n === 1 ? '' : 's'}`
+
+  if (action === 'fetch') {
+    if (!upstream) return { ok: true, message: `Checked ${remote}. ${branch} is not on the remote yet.` }
+    return { ok: true, message: behind || ahead ? `Checked ${remote}: ${behind ? `${plural(behind)} to pull` : 'nothing to pull'}, ${ahead ? `${plural(ahead)} to push` : 'nothing to push'}.` : `Checked ${remote}: up to date with ${upstream}.` }
+  }
+
+  if (action === 'pull') {
+    if (!behind) return { ok: true, message: `Already up to date with ${upstream}.` }
+    if (ahead) return { ok: false, error: `Both sides have new commits (${plural(ahead)} here, ${plural(behind)} on ${upstream}). DDCC only pulls when nothing has to be merged, so nothing was changed. Merge them in your editor or with Git.` }
+    const m = await runGit(top, ['merge', '--ff-only', '--no-edit', '--no-verify', `refs/remotes/${upstream}`])
+    if (!m.ok) {
+      const text = `${m.err}\n${m.out}`
+      const files = [...text.matchAll(/^\t(.+)$/gm)].map((x) => x[1]!.trim())
+      if (/would be overwritten|untracked working tree files/i.test(text))
+        return { ok: false, error: `Nothing was changed: the new commits touch files with uncommitted work here (${files.slice(0, 5).join(', ') || 'see Git'}${files.length > 5 ? ' …' : ''}). Commit that work first (or move new files away), then pull again.` }
+      return { ok: false, error: explainRemote(m, auth) }
+    }
+    await audit('git.pulled', { commits: behind, from: upstream })
+    return { ok: true, message: `Pulled ${plural(behind)} from ${upstream}.` }
+  }
+
+  // push
+  if (!(await runGit(top, ['rev-parse', '--verify', '--quiet', 'HEAD'])).ok) return { ok: false, error: 'There are no commits to push yet.' }
+  if (behind) return { ok: false, error: `${upstream} has ${plural(behind)} that this computer does not have. Pull first, then push.` }
+  if (upstream && !ahead) return { ok: true, message: `Nothing to push: ${upstream} already has every commit.` }
+  const target = hasUpstream ? upMerge : `refs/heads/${branch}`
+  const p = await runGit(top, ['push', '--no-verify', '--no-follow-tags', ...(hasUpstream ? [] : ['--set-upstream']), remote, `refs/heads/${branch}:${target}`], env, 600000)
+  if (!p.ok) return { ok: false, error: explainRemote(p, auth) }
+  const dest = `${remote}/${target.slice('refs/heads/'.length)}`
+  await audit('git.pushed', { commits: upstream ? ahead : null, to: dest, newBranch: !hasUpstream })
+  return { ok: true, message: upstream ? `Pushed ${plural(ahead)} to ${dest}.` : `Pushed ${branch} to ${dest} (new there); it now follows it.` }
+}
+
 async function identityOf(top: string): Promise<{ name: string; email: string } | null> {
   const name = (await runGit(top, ['config', '--get', 'user.name'])).out.trim()
   const email = (await runGit(top, ['config', '--get', 'user.email'])).out.trim()
@@ -388,7 +485,7 @@ export async function projectGit(actor: Actor, req: { projectId?: unknown } | un
   const git = findOnPath('git')
   const version = git ? (await runGit(paths.root, ['--version'])).out.trim() || null : null
   const repos = git ? await Promise.all([...found.tops.entries()].map(([top, apps]) => repoView(top, apps))) : []
-  return { gitFound: !!git, gitVersion: version, repos, notInGit: found.notInGit }
+  return { gitFound: !!git, gitVersion: version, repos, notInGit: found.notInGit, githubAccounts: await githubAccounts() }
 }
 
 /** Finds the repository folder of a request among the project's own repositories (never any other folder). */

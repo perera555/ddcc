@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { formatBytes } from '../../../shared/overview'
 import { APP_ROLES, APP_ROLE_LABELS, type AppRoleKey, type CodeCheckView, type CodeProblem, type DataPreview, type DataSourcesView, type ProjectAppDetail, type ProjectDetail } from '../../../shared/projects'
-import type { GitCommitWarning, GitProjectView, GitRepoView } from '../../../shared/git'
+import type { GitCommitWarning, GitHubAccount, GitProjectView, GitRepoView } from '../../../shared/git'
 import type { InstallPlan, ProjectRun, ProjectStepState, RunningApp } from '../../../shared/runner'
 import type { ProjectReadiness, SettingSource } from '../../../shared/readiness'
 import type { MariaInstallPlan } from '../../../shared/mariadb'
@@ -1330,6 +1330,56 @@ function ReadinessSection(props: { projectId: string; projectName: string; stamp
   )
 }
 
+/** Phase 9 step 4: check for new commits, pull (fast-forward only) and push (never forced), signed in with a saved GitHub connection. */
+function SyncBox(props: { projectId: string; repo: GitRepoView; accounts: GitHubAccount[]; onDone: () => void }) {
+  const r = props.repo
+  const onGitHub = r.remotes.some((m) => /github\.com/i.test(m.url))
+  const [account, setAccount] = useState(onGitHub ? (props.accounts[0]?.id ?? '') : '')
+  const [busy, setBusy] = useState<string | null>(null)
+  const [msg, setMsg] = useState<{ text: string; error: boolean } | null>(null)
+  const act = async (action: 'fetch' | 'pull' | 'push'): Promise<void> => {
+    setBusy(action)
+    setMsg(null)
+    const res = await callBackend('git:remote', { projectId: props.projectId, repo: r.path, action, connectionId: account })
+    setBusy(null)
+    if (!res.ok) return setMsg({ text: res.error, error: true })
+    if (!res.data.ok) return setMsg({ text: res.data.error, error: true })
+    setMsg({ text: res.data.message, error: false })
+    props.onDone()
+  }
+  const noBranch = r.detached || !r.branch
+  return (
+    <div className="mt-2 flex flex-wrap items-center gap-2" data-testid="git-remote-box">
+      <label className="flex items-center gap-1 text-slate-400">
+        Sign in with
+        <select className={`${inputCompact} w-48`} value={account} onChange={(e) => setAccount(e.target.value)} data-testid="git-account">
+          <option value="">no saved connection</option>
+          {props.accounts.map((a) => (
+            <option key={a.id} value={a.id}>
+              {a.label}
+            </option>
+          ))}
+        </select>
+      </label>
+      <button className="btn-secondary text-xs" disabled={!!busy || noBranch} onClick={() => void act('fetch')} data-testid="git-fetch">
+        {busy === 'fetch' ? 'Checking…' : 'Check for new commits'}
+      </button>
+      <button className="btn-secondary text-xs" disabled={!!busy || noBranch || !r.upstream} onClick={() => void act('pull')} data-testid="git-pull" title="Brings in new commits only when nothing has to be merged; never overwrites your uncommitted work.">
+        {busy === 'pull' ? 'Pulling…' : r.behind ? `Pull ${r.behind}` : 'Pull'}
+      </button>
+      <button className="btn-secondary text-xs" disabled={!!busy || noBranch} onClick={() => void act('push')} data-testid="git-push" title="Sends your commits; never forced.">
+        {busy === 'push' ? 'Pushing…' : !r.upstream ? 'Push (new on remote)' : r.ahead ? `Push ${r.ahead}` : 'Push'}
+      </button>
+      {props.accounts.length === 0 && onGitHub && <span className="text-slate-500">Private repositories: add a GitHub connection in Websites › Hosting accounts.</span>}
+      {msg && (
+        <span className={`w-full ${msg.error ? 'text-red-300' : 'text-emerald-300'}`} data-testid="git-remote-message">
+          {msg.text}
+        </span>
+      )}
+    </div>
+  )
+}
+
 /** Phase 9 step 3: switch to another branch (refused with uncommitted work) or create one. */
 function BranchBox(props: { projectId: string; repo: GitRepoView; onDone: () => void }) {
   const r = props.repo
@@ -1589,6 +1639,7 @@ function GitSection(props: { projectId: string }) {
                   ))}
                 </div>
                 <BranchBox projectId={props.projectId} repo={r} onDone={() => void load()} />
+                {r.remotes.length > 0 && <SyncBox projectId={props.projectId} repo={r} accounts={v?.githubAccounts ?? []} onDone={() => void load()} />}
                 <div className="mt-2 grid gap-3 lg:grid-cols-2">
                   <div>
                     <div className="mb-1 text-slate-400" data-testid="git-changes-count">

@@ -49,7 +49,7 @@ export const HOSTING_PROVIDERS: HostingProviderMeta[] = [
     label: 'GitHub',
     resource: 'repository',
     tokenUrl: 'https://github.com/settings/personal-access-tokens/new',
-    tokenHelp: 'Settings › Developer settings › Fine-grained tokens › Generate. Repository access: the repos you want. Permissions (all Read-only): Metadata, Dependabot alerts, Secret scanning alerts, Code scanning alerts.',
+    tokenHelp: 'Settings › Developer settings › Fine-grained tokens › Generate. Repository access: the repos you want. Permissions (Read-only): Metadata, Dependabot alerts, Secret scanning alerts, Code scanning alerts. To download private repositories add Contents: Read-only; to push from DDCC, Contents: Read and write.',
     reads: 'Repositories and their open security alerts (Dependabot, secret scanning, code scanning).',
     hosting: 'GitHub Pages'
   }

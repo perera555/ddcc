@@ -70,7 +70,26 @@ export interface GitProjectView {
   repos: GitRepoView[]
   /** project folders that are not inside any Git repository */
   notInGit: string[]
+  /** GitHub connections (Websites › Hosting accounts) whose token can be used on this computer */
+  githubAccounts: GitHubAccount[]
 }
+
+export interface GitHubAccount {
+  id: string
+  label: string
+  accountName: string | null
+}
+
+export interface GitRemoteRequest {
+  projectId: string
+  repo: string
+  /** fetch = look for new commits (changes no files) · pull = bring them in (fast-forward only) · push = send local commits (never forced) */
+  action: 'fetch' | 'pull' | 'push'
+  /** a GitHub connection to sign in with; empty = none (public repositories, or a sign-in Git already has) */
+  connectionId?: string
+}
+
+export type GitRemoteResult = { ok: true; message: string } | { ok: false; error: string }
 
 /** Something in the chosen files that should not usually be committed. Secrets are never shown, only a masked hint. */
 export interface GitCommitWarning {

@@ -374,6 +374,25 @@ function GitHubDialog(props: { onClose: () => void; onDownloaded: (a: ProjectAna
   const [error, setError] = useState<string | null>(null)
   const [job, setJob] = useState<CloneJob | null>(null)
   const [busy, setBusy] = useState(false)
+  // Administrators: sign in with a saved GitHub connection and pick from its repositories.
+  const [accounts, setAccounts] = useState<Array<{ id: string; label: string }>>([])
+  const [account, setAccount] = useState('')
+  const [repos, setRepos] = useState<Array<{ id: string; detail: string }> | null>(null)
+  const [reposNote, setReposNote] = useState<string | null>(null)
+  useEffect(() => {
+    void callBackend('hosting:list').then((r) => {
+      if (r.ok) setAccounts(r.data.filter((c) => c.provider === 'GITHUB' && c.usableHere).map((c) => ({ id: c.id, label: c.label })))
+    })
+  }, [])
+  const showRepos = async (): Promise<void> => {
+    setRepos(null)
+    setReposNote('Reading…')
+    const r = await callBackend('hosting:resources', { id: account })
+    if (!r.ok) return setReposNote(r.error)
+    if (!r.data.ok) return setReposNote(r.data.error)
+    setRepos(r.data.resources.map((x) => ({ id: x.id, detail: x.detail })))
+    setReposNote(r.data.note)
+  }
 
   const ref = url.trim() ? parseRepoUrl(url) : null
   const refOk = ref && !('error' in ref) ? ref : null
@@ -404,7 +423,7 @@ function GitHubDialog(props: { onClose: () => void; onDownloaded: (a: ProjectAna
   const start = async (): Promise<void> => {
     setError(null)
     setBusy(true)
-    const r = await callBackend('projects:clone', { url, branch, parentFolder: parent, folderName })
+    const r = await callBackend('projects:clone', { url, branch, parentFolder: parent, folderName, connectionId: account && refOk?.host === 'github.com' ? account : undefined })
     setBusy(false)
     if (!r.ok) return setError(r.error)
     if (!r.data.ok) return setError(r.data.error)
@@ -421,8 +440,52 @@ function GitHubDialog(props: { onClose: () => void; onDownloaded: (a: ProjectAna
         <h3 className="mb-1 text-lg font-semibold">Import from GitHub</h3>
         <p className="mb-4 text-xs text-slate-400">
           DDCC downloads the repository into a new folder with Git, then reads it and fills in the details. Nothing from the repository is run, and existing
-          folders are never overwritten. Public repositories work now; private ones need the GitHub connection (Phase 9). GitLab and Bitbucket addresses work too.
+          folders are never overwritten. GitLab and Bitbucket addresses work too. Private GitHub repositories: an administrator chooses a GitHub connection (Websites › Hosting
+          accounts) to sign in with.
         </p>
+        {accounts.length > 0 && (
+          <div className="mb-3 rounded-md border border-slate-600 bg-slate-900/60 p-2 text-xs" data-testid="github-accounts">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-slate-300">Sign in with</span>
+              <select
+                className="rounded-md border border-slate-600 bg-slate-900 px-2 py-1"
+                value={account}
+                onChange={(e) => {
+                  setAccount(e.target.value)
+                  setRepos(null)
+                  setReposNote(null)
+                }}
+                disabled={running}
+                data-testid="github-account"
+              >
+                <option value="">no saved connection (public repositories)</option>
+                {accounts.map((a) => (
+                  <option key={a.id} value={a.id}>
+                    {a.label}
+                  </option>
+                ))}
+              </select>
+              {account && (
+                <button className="btn-secondary text-xs" onClick={() => void showRepos()} disabled={running} data-testid="github-show-repos">
+                  Show my repositories
+                </button>
+              )}
+            </div>
+            {reposNote && <p className="mt-1 text-slate-400">{reposNote}</p>}
+            {repos && (
+              <ul className="mt-2 max-h-40 overflow-auto" data-testid="github-repos">
+                {repos.length === 0 && <li className="text-slate-500">This token cannot see any repositories.</li>}
+                {repos.map((x) => (
+                  <li key={x.id}>
+                    <button className="w-full rounded px-1 py-0.5 text-left hover:bg-slate-700" onClick={() => setUrl(`https://github.com/${x.id}`)} disabled={running} data-testid="github-repo-pick">
+                      <span className="font-mono text-slate-100">{x.id}</span> <span className="text-slate-500">{x.detail}</span>
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        )}
         <label className="mb-1 block text-sm text-slate-300">Repository address</label>
         <input className={`${input} mb-1 font-mono`} placeholder="https://github.com/owner/repository" value={url} onChange={(e) => setUrl(e.target.value)} disabled={running} data-testid="github-url" />
         <p className="mb-3 min-h-4 text-xs text-slate-400">{ref && 'error' in ref ? <span className="text-amber-300">! {ref.error}</span> : refOk ? `${refOk.owner}/${refOk.repo} on ${refOk.host}` : ''}</p>

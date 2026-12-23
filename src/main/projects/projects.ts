@@ -26,6 +26,7 @@ import {
 } from '../../shared/projects'
 import type { Actor } from '../auth/auth-service'
 import { runGitClone } from '../core/safe-exec'
+import { githubAuth, maskToken, type GitAuth } from '../git/github-auth'
 import { getPrisma } from '../database/client'
 import { createLocalDatabase } from '../database/project-databases'
 import { autoFillRunSettings } from './readiness'
@@ -312,12 +313,16 @@ interface CloneJobInternal extends CloneJob {
 }
 const cloneJobs: CloneJobInternal[] = []
 
-function explainCloneError(tail: string, error: string | null, branch: string | null): string {
+function explainCloneError(tail: string, error: string | null, branch: string | null, signedIn = false): string {
   if (/Repository not found|not found\s*$|returned error: 404/im.test(tail)) {
-    return 'Repository not found. Check the address. A private repository needs a GitHub sign-in on this computer (GitHub connection comes in Phase 9).'
+    return signedIn
+      ? 'Repository not found, or the chosen GitHub connection cannot see it. Check the address and that the token has access to this repository (Contents: Read-only).'
+      : 'Repository not found. Check the address. For a private repository an administrator chooses a GitHub connection ("Sign in with") first.'
   }
   if (/Authentication failed|could not read Username|terminal prompts disabled|Logon failed|403/i.test(tail)) {
-    return 'This repository needs a sign-in. Private repositories will work once GitHub is connected (Phase 9).'
+    return signedIn
+      ? 'GitHub refused the sign-in: the token may be expired or lack Contents access to this repository. Check it in Websites › Hosting accounts.'
+      : 'This repository needs a sign-in. An administrator can choose a GitHub connection ("Sign in with") and download it.'
   }
   if (/Could not resolve host|unable to access.*(Failed to connect|Couldn't connect|timed out)/i.test(tail)) return 'Could not reach the server. Check the internet connection and try again.'
   if (/Remote branch .* not found/i.test(tail)) return `The branch "${branch}" does not exist in this repository.`
@@ -359,6 +364,15 @@ export async function startClone(actor: Actor, raw: CloneRequest | undefined): P
   const dest = join(parent.path, folderName)
   if (existsSync(dest)) return { ok: false, error: `"${dest}" already exists. DDCC never downloads into or over an existing folder; choose another name.` }
   if (cloneJobs.some((j) => j.actorId === actor.id && j.state === 'running')) return { ok: false, error: 'A download is still running. Wait for it to finish.' }
+  // Private repositories: an administrator signs in with a saved GitHub connection (token only for github.com).
+  let auth: GitAuth | null = null
+  if (raw?.connectionId) {
+    if (!isAdmin(actor)) return { ok: false, error: 'Only administrators can download with a saved GitHub connection.' }
+    if (ref.host !== 'github.com') return { ok: false, error: 'A GitHub connection only signs in to github.com addresses.' }
+    const a = await githubAuth(raw.connectionId)
+    if ('error' in a) return { ok: false, error: a.error }
+    auth = a
+  }
   if (!isAdmin(actor)) {
     const used = await getPrisma().project.count({ where: { ownerId: actor.id } })
     const limit = await limitDenied(actor.id, 'maxProjects', used)
@@ -382,13 +396,13 @@ export async function startClone(actor: Actor, raw: CloneRequest | undefined): P
   cloneJobs.unshift(job)
   cloneJobs.splice(20)
   await getPrisma().auditLog.create({
-    data: { actorId: actor.id, action: 'project.cloneStarted', targetType: 'Repository', targetId: ref.url, details: { url: ref.url, branch: job.branch, path: dest } }
+    data: { actorId: actor.id, action: 'project.cloneStarted', targetType: 'Repository', targetId: ref.url, details: { url: ref.url, branch: job.branch, path: dest, signedIn: !!auth } }
   })
 
-  void runGitClone({ url: ref.url, branch: job.branch, dest }, (line) => progressFromLine(job, line)).then(async (res) => {
+  void runGitClone({ url: ref.url, branch: job.branch, dest, authEnv: auth?.env }, (line) => progressFromLine(job, maskToken(line, auth))).then(async (res) => {
     let final: Partial<CloneJobInternal>
     if (!res.ok) {
-      final = { state: 'failed', percent: null, stage: 'Failed', message: explainCloneError(res.outputTail, res.error, job.branch) }
+      final = { state: 'failed', percent: null, stage: 'Failed', message: maskToken(explainCloneError(res.outputTail, res.error, job.branch, !!auth), auth) }
     } else {
       Object.assign(job, { stage: 'Reading the project', percent: 99 })
       const scan = await analyzeFolder(dest)

@@ -157,6 +157,8 @@ export interface CloneOptions {
   branch: string | null
   /** New folder; must not exist yet. */
   dest: string
+  /** GitHub sign-in (GIT_CONFIG_* header settings from git/github-auth.ts); never on the command line */
+  authEnv?: Record<string, string>
 }
 
 export interface CloneResult {
@@ -208,7 +210,7 @@ export function runGitClone(opts: CloneOptions, onProgress: (line: string) => vo
     const child = spawn(git, args, {
       windowsHide: true,
       shell: false,
-      env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never', GIT_ASKPASS: '', SSH_ASKPASS: '' }
+      env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never', GIT_ASKPASS: '', SSH_ASKPASS: '', ...(opts.authEnv ?? {}) }
     })
     const timer = setTimeout(() => child.kill(), CLONE_TIMEOUT_MS)
     const onData = (chunk: Buffer): void => {
