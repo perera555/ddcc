@@ -123,7 +123,7 @@ export async function projectDeployPlan(actor: Actor, req: { projectId?: unknown
   if (!isAdmin(actor)) return null
   const p = await getPrisma().project.findUnique({
     where: { id: String(req?.projectId ?? '') },
-    select: { id: true, apps: { orderBy: [{ startOrder: 'asc' }, { name: 'asc' }], select: { id: true, name: true, path: true, framework: true, buildCommand: true } }, databases: { select: { database: true, engine: true, kind: true } } }
+    select: { id: true, apps: { orderBy: [{ startOrder: 'asc' }, { name: 'asc' }], select: { id: true, name: true, role: true, path: true, framework: true, buildCommand: true } }, databases: { select: { database: true, engine: true, kind: true } } }
   })
   if (!p) return null
   const connected = new Set((await listConnections()).filter((c) => c.usableHere).map((c) => c.provider))
@@ -139,7 +139,7 @@ export async function projectDeployPlan(actor: Actor, req: { projectId?: unknown
       const [fit, why] = FIT[t.key][k.kind]
       return { key: t.key, fit, why, connected: t.hostingProvider ? connected.has(t.hostingProvider) : false }
     })
-    return { appId: a.id, name: a.name, framework: a.framework, kind: k.kind, kindText: KIND_TEXT[k.kind], buildCommand: k.kind === 'static' || k.kind === 'not-web' ? null : a.buildCommand, outputDir: k.outputDir, notes, targets }
+    return { appId: a.id, name: a.name, role: a.role, framework: a.framework, kind: k.kind, kindText: KIND_TEXT[k.kind], buildCommand: k.kind === 'static' || k.kind === 'not-web' ? null : a.buildCommand, outputDir: k.outputDir, notes, targets }
   })
   return { projectId: p.id, localDatabases, apps }
 }

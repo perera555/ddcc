@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import type { AccountStatus, AppInfo, CurrentUser, DbStatus, SetupStatus } from '../../shared/ipc'
 import type { AdminTab, IssueFix } from '../../shared/overview'
 import AdminOverview from './components/AdminOverview'
+import MarketingPanel from './components/MarketingPanel'
 import ChangePasswordScreen from './components/ChangePasswordScreen'
 import DatabasePanel from './components/DatabasePanel'
 import LoginScreen from './components/LoginScreen'
@@ -20,13 +21,56 @@ import SystemPanel from './components/SystemPanel'
 import UsersPanel from './components/UsersPanel'
 import { callBackend } from './lib/backend'
 
+const TAB_LABELS: Record<AdminTab, string> = {
+  overview: 'Overview',
+  projects: 'Projects',
+  users: 'Users',
+  plans: 'Plans',
+  payments: 'Payments',
+  system: 'System',
+  databases: 'Databases',
+  websites: 'Websites',
+  security: 'Security',
+  computers: 'Computers',
+  backups: 'Backups',
+  running: 'Running apps',
+  resources: 'Resources',
+  marketing: 'Marketing'
+}
+
+/**
+ * DDCC's three parts, each its own tab so they do not mix: the web manager (projects, websites, security), setup
+ * (this computer, the other computers, users and payments) and marketing (Phase 18, not built yet). Each part shows
+ * only its own pages.
+ */
+type PartKey = 'web' | 'setup' | 'marketing'
+const PARTS: Array<{ key: PartKey; label: string; groups: Array<{ label: string; tabs: AdminTab[] }> }> = [
+  { key: 'web', label: 'Web manager', groups: [{ label: '', tabs: ['overview', 'projects', 'running', 'databases', 'websites', 'security'] }] },
+  {
+    key: 'setup',
+    label: 'Setup',
+    groups: [
+      { label: 'Computers', tabs: ['system', 'computers', 'resources', 'backups'] },
+      { label: 'Users & payments', tabs: ['users', 'plans', 'payments'] }
+    ]
+  },
+  { key: 'marketing', label: 'Marketing', groups: [{ label: '', tabs: ['marketing'] }] }
+]
+const partOf = (t: AdminTab): PartKey => PARTS.find((p) => p.groups.some((g) => g.tabs.includes(t)))!.key
+
 export default function App() {
   const [info, setInfo] = useState<AppInfo | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [db, setDb] = useState<DbStatus | null>(null)
   const [setup, setSetup] = useState<SetupStatus | null>(null)
   const [user, setUser] = useState<CurrentUser | null>(null)
-  const [tab, setTab] = useState<AdminTab>('overview')
+  const [tab, setTabRaw] = useState<AdminTab>('overview')
+  // The page last open in each part, so switching parts comes back to it.
+  const [lastTab, setLastTab] = useState<Partial<Record<PartKey, AdminTab>>>({})
+  const setTab = (t: AdminTab): void => {
+    setTabRaw(t)
+    setLastTab((m) => ({ ...m, [partOf(t)]: t }))
+  }
   /** Set by an overview "Fix" button: which users to show when the Users tab opens. */
   const [usersView, setUsersView] = useState<{ filter?: AccountStatus; search?: string; n: number }>({ n: 0 })
 
@@ -106,19 +150,41 @@ export default function App() {
         </header>
         {isAdmin ? (
           <main className="flex flex-1 flex-col items-center gap-6 overflow-y-auto p-6">
-            <nav className="flex w-full max-w-6xl flex-wrap gap-x-1 gap-y-1 border-b border-slate-700" data-testid="admin-tabs">
-              {(['overview', 'projects', 'websites', 'users', 'plans', 'payments', 'system', 'databases', 'security', 'computers', 'backups', 'running', 'resources'] as const).map((t) => (
+            <div className="flex w-full max-w-6xl gap-2" data-testid="part-tabs">
+              {PARTS.map((p) => (
                 <button
-                  key={t}
-                  onClick={() => {
-                    if (t === 'users') setUsersView((v) => ({ n: v.n + 1 }))
-                    setTab(t)
-                  }}
-                  className={`-mb-px border-b-2 px-3 py-2 text-sm ${tab === t ? 'border-sky-500 text-white' : 'border-transparent text-slate-400 hover:text-slate-200'}`}
+                  key={p.key}
+                  onClick={() => setTab(lastTab[p.key] ?? p.groups[0]!.tabs[0]!)}
+                  className={`rounded-lg border px-5 py-2 text-sm font-semibold ${partOf(tab) === p.key ? 'border-sky-500 bg-sky-500/15 text-white' : 'border-slate-700 bg-slate-800/60 text-slate-400 hover:text-slate-200'}`}
+                  data-testid={`part-tab-${p.key}`}
                 >
-                  {{ overview: 'Overview', projects: 'Projects', users: 'Users', plans: 'Plans', payments: 'Payments', system: 'System', databases: 'Databases', websites: 'Websites', security: 'Security', computers: 'Computers', backups: 'Backups', running: 'Running apps', resources: 'Resources' }[t]}
+                  {p.label}
                 </button>
               ))}
+            </div>
+            {/* All page buttons stay in the page (other parts hidden), so links and shortcuts to any page keep working. */}
+            <nav className="flex w-full max-w-6xl flex-wrap items-end gap-x-4 gap-y-2 border-b border-slate-700" data-testid="admin-tabs">
+              {PARTS.map((p) =>
+                p.groups.map((g) => (
+                  <div key={`${p.key}-${g.label}`} className={partOf(tab) === p.key && !(p.key === 'marketing') ? 'flex flex-col' : 'hidden'} data-testid="admin-tab-group" data-part={p.key}>
+                    {g.label && <span className="px-3 text-[10px] font-semibold tracking-wider text-slate-500 uppercase">{g.label}</span>}
+                    <div className="flex flex-wrap">
+                      {g.tabs.map((t) => (
+                        <button
+                          key={t}
+                          onClick={() => {
+                            if (t === 'users') setUsersView((v) => ({ n: v.n + 1 }))
+                            setTab(t)
+                          }}
+                          className={`-mb-px border-b-2 px-3 py-2 text-sm ${tab === t ? 'border-sky-500 text-white' : 'border-transparent text-slate-400 hover:text-slate-200'}`}
+                        >
+                          {TAB_LABELS[t]}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                ))
+              )}
             </nav>
             {tab === 'overview' && <AdminOverview onOpen={openFrom} />}
             {tab === 'projects' && <ProjectsPanel isAdmin />}
@@ -133,6 +199,7 @@ export default function App() {
             {tab === 'backups' && <BackupsPanel />}
             {tab === 'running' && <RunningAppsPanel />}
             {tab === 'resources' && <ResourcesPanel />}
+            {tab === 'marketing' && <MarketingPanel />}
             {status}
           </main>
         ) : (

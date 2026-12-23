@@ -140,6 +140,8 @@ export interface DeployTargetFit {
 export interface AppDeployPlan {
   appId: string
   name: string
+  /** the app's part of the project: ADMIN, USER, BACKEND … */
+  role: 'ADMIN' | 'USER' | 'BACKEND' | 'API' | 'WORKER' | 'SHARED' | 'CUSTOM'
   framework: string | null
   kind: AppDeployKind
   kindText: string

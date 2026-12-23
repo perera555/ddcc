@@ -2,7 +2,7 @@
 import type { AccountStatus } from './ipc'
 import type { PaymentStatus } from './payments'
 
-export type AdminTab = 'overview' | 'projects' | 'users' | 'plans' | 'payments' | 'system' | 'databases' | 'websites' | 'security' | 'computers' | 'backups' | 'running' | 'resources'
+export type AdminTab = 'overview' | 'projects' | 'users' | 'plans' | 'payments' | 'system' | 'databases' | 'websites' | 'security' | 'computers' | 'backups' | 'running' | 'resources' | 'marketing'
 
 /** What a "Fix" button does. Changes go through the normal, permission-checked channels. */
 export type IssueFix =

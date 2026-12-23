@@ -12,6 +12,20 @@ import { FixDialog } from './SystemPanel'
 const input = 'w-full rounded-md border border-slate-600 bg-slate-900 px-2 py-1.5 text-sm outline-none focus:border-sky-500'
 const inputCompact = 'rounded-md border border-slate-600 bg-slate-900 px-2 py-1 text-xs outline-none focus:border-sky-500'
 
+type DetailTab = 'overview' | 'apps' | 'data' | 'git' | 'publish'
+const DETAIL_TABS: Array<{ key: DetailTab; label: string; adminOnly: boolean }> = [
+  { key: 'overview', label: 'Overview & ready to run', adminOnly: false },
+  { key: 'apps', label: 'Apps', adminOnly: false },
+  { key: 'data', label: 'Data & code', adminOnly: false },
+  { key: 'git', label: 'Version control', adminOnly: true },
+  { key: 'publish', label: 'Publish online', adminOnly: true }
+]
+
+/** Apps under their part of the project (Admin panel, User app, Backend, …), in the usual order. */
+function byRole<T extends { role: AppRoleKey }>(apps: T[]): Array<[AppRoleKey, T[]]> {
+  return APP_ROLES.map((r) => [r, apps.filter((a) => a.role === r)] as [AppRoleKey, T[]]).filter(([, list]) => list.length > 0)
+}
+
 /**
  * Project details (Phase 4 step 3): rename the project, edit each app, read the folders again, and
  * approve exactly which scripts DDCC may run. Nothing here runs a script or changes a project file.
@@ -24,6 +38,7 @@ export default function ProjectDetailsDialog(props: { id: string; onClose: () =>
   const [message, setMessage] = useState<{ ok: boolean; text: string } | null>(null)
   const [changes, setChanges] = useState<string[] | null>(null)
   const [busy, setBusy] = useState<string | null>(null)
+  const [detailTab, setDetailTab] = useState<DetailTab>('overview')
 
   const load = useCallback(async () => {
     const r = await callBackend('projects:detail', { id: props.id })
@@ -108,7 +123,21 @@ export default function ProjectDetailsDialog(props: { id: string; onClose: () =>
         )}
 
         {d && p && (
-          <div className="space-y-5">
+          <div>
+            <nav className="mb-4 flex flex-wrap gap-1 border-b border-slate-700" data-testid="detail-tabs">
+              {DETAIL_TABS.filter((t) => d.canApprove || !t.adminOnly).map((t) => (
+                <button
+                  key={t.key}
+                  className={`-mb-px border-b-2 px-3 py-1.5 text-sm ${detailTab === t.key ? 'border-sky-500 text-white' : 'border-transparent text-slate-400 hover:text-slate-200'}`}
+                  onClick={() => setDetailTab(t.key)}
+                  data-testid={`detail-tab-${t.key}`}
+                >
+                  {t.label}
+                </button>
+              ))}
+            </nav>
+            {/* Every tab stays loaded (work in progress is kept when switching); clicking inside a tab shows it. */}
+            <div className={detailTab === 'overview' ? 'space-y-5' : 'hidden'} onClickCapture={() => setDetailTab('overview')} data-testid="detail-panel-overview">
             <section className="rounded-lg border border-slate-700 p-4">
               <div className="grid gap-3 md:grid-cols-[1fr_2fr_auto] md:items-end">
                 <label className="text-xs text-slate-400">
@@ -143,7 +172,8 @@ export default function ProjectDetailsDialog(props: { id: string; onClose: () =>
             </section>
 
             {d.canApprove && <ReadinessSection projectId={props.id} projectName={d.project.name} stamp={d.apps.map((a) => `${a.commandsApproved}${a.startCommand}`).join()} />}
-
+            </div>
+            <div className={detailTab === 'apps' ? 'space-y-5' : 'hidden'} onClickCapture={() => setDetailTab('apps')} data-testid="detail-panel-apps">
             <div>
               <h4 className="mb-1 text-sm font-semibold">Apps</h4>
               <p className="mb-2 text-xs text-slate-400">
@@ -152,15 +182,31 @@ export default function ProjectDetailsDialog(props: { id: string; onClose: () =>
               </p>
               {d.canApprove && <ProjectRunBar projectId={props.id} />}
               <div className="space-y-3">
-                {d.apps.map((a) => (
-                  <AppEditor key={`${a.id}-${a.startCommand}-${a.buildCommand}-${a.commandsApproved}-${a.needsIds.join()}-${a.port}-${a.name}-${a.role}-${a.startOrder}-${a.ownsMigrations}`} app={a} all={d.apps} canApprove={d.canApprove} busy={busy} act={act} />
+                {byRole(d.apps).map(([role, list]) => (
+                  <div key={role} className="space-y-3" data-testid="apps-role-group" data-role={role}>
+                    <h5 className="text-xs font-semibold tracking-wider text-sky-300 uppercase">{APP_ROLE_LABELS[role]}</h5>
+                    {list.map((a) => (
+                      <AppEditor key={`${a.id}-${a.startCommand}-${a.buildCommand}-${a.commandsApproved}-${a.needsIds.join()}-${a.port}-${a.name}-${a.role}-${a.startOrder}-${a.ownsMigrations}`} app={a} all={d.apps} canApprove={d.canApprove} busy={busy} act={act} />
+                    ))}
+                  </div>
                 ))}
               </div>
             </div>
-            <DataSection projectId={props.id} />
-            <CodeSection projectId={props.id} />
-            {d.canApprove && <GitSection projectId={props.id} />}
-            {d.canApprove && <DeploySection projectId={props.id} />}
+            </div>
+            <div className={detailTab === 'data' ? 'space-y-5' : 'hidden'} onClickCapture={() => setDetailTab('data')} data-testid="detail-panel-data">
+              <DataSection projectId={props.id} />
+              <CodeSection projectId={props.id} />
+            </div>
+            {d.canApprove && (
+              <div className={detailTab === 'git' ? 'space-y-5' : 'hidden'} onClickCapture={() => setDetailTab('git')} data-testid="detail-panel-git">
+                <GitSection projectId={props.id} />
+              </div>
+            )}
+            {d.canApprove && (
+              <div className={detailTab === 'publish' ? 'space-y-5' : 'hidden'} onClickCapture={() => setDetailTab('publish')} data-testid="detail-panel-publish">
+                <DeploySection projectId={props.id} />
+              </div>
+            )}
           </div>
         )}
       </div>
@@ -1701,8 +1747,11 @@ function DeploySection(props: { projectId: string }) {
         the providers&apos; published terms with the date they were read – confirm on the linked pages before relying on them.
       </p>
       {plan.apps.length === 0 && <p className="text-xs text-slate-500">This project has no apps.</p>}
-      <div className="space-y-3">
-        {plan.apps.map((a) => {
+      <div className="space-y-4">
+        {byRole(plan.apps).map(([role, list]) => (
+          <div key={role} className="space-y-3" data-testid="deploy-role-group" data-role={role}>
+            <h5 className="text-xs font-semibold tracking-wider text-sky-300 uppercase">{APP_ROLE_LABELS[role]}</h5>
+            {list.map((a) => {
           const shown = open?.appId === a.appId ? DEPLOY_TARGETS.find((t) => t.key === open.key) : null
           const fit = shown ? a.targets.find((t) => t.key === shown.key) : null
           return (
@@ -1792,6 +1841,8 @@ function DeploySection(props: { projectId: string }) {
             </div>
           )
         })}
+          </div>
+        ))}
       </div>
     </section>
   )

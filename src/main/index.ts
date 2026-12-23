@@ -5833,6 +5833,94 @@ async function smokeTestDeployPlan(win: BrowserWindow): Promise<string[]> {
   return failures
 }
 
+/** The owner's three parts as main tabs (Web manager, Setup, Marketing); Details in tabs; apps grouped Admin / User / Backend. */
+async function smokeTestLayout(win: BrowserWindow): Promise<string[]> {
+  const failures: string[] = []
+  const call = (channel: string, req?: unknown): Promise<any> =>
+    win.webContents.executeJavaScript(`window.ddcc.invoke(${JSON.stringify(channel)}, ${JSON.stringify(req ?? null)})`)
+  const expect = (cond: boolean, msg: string): void => {
+    if (!cond) failures.push(msg)
+  }
+  const js = (code: string): Promise<any> => win.webContents.executeJavaScript(code)
+  const fs = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms))
+  const base = join(tmpdir(), `ddcc-layout-${process.pid}`)
+  fs.rmSync(base, { recursive: true, force: true })
+  const put = (rel: string, data: string): void => {
+    fs.mkdirSync(dirname(join(base, rel)), { recursive: true })
+    fs.writeFileSync(join(base, rel), data)
+  }
+  try {
+    put('admin/package.json', JSON.stringify({ name: 'admin', scripts: { build: 'x' }, dependencies: { vite: '5', react: '18' } }))
+    put('frontend/package.json', JSON.stringify({ name: 'frontend', scripts: { build: 'x' }, dependencies: { vite: '5', react: '18' } }))
+    put('backend/package.json', JSON.stringify({ name: 'backend', scripts: { start: 'x' }, dependencies: { express: '4' } }))
+    await call('auth:logout')
+    await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+    const id = (await call('projects:add', { path: base, name: 'Layout Shop' })).data?.id
+    const d = (await call('projects:detail', { id })).data
+    for (const a of d?.apps ?? []) {
+      const role = a.name.startsWith('admin') ? 'ADMIN' : a.name.startsWith('front') ? 'USER' : 'BACKEND'
+      if (a.role !== role) await call('projects:updateApp', { id: a.id, name: a.name, role, port: a.port, startOrder: a.startOrder, startScript: a.startScript, buildScript: a.buildScript, ownsMigrations: false, needs: [] })
+    }
+    await win.webContents.reload()
+    let ready = false
+    for (let i = 0; i < 240 && !ready; i++) {
+      await sleep(250)
+      ready = await js(`!!document.querySelector('[data-testid=part-tab-web]')`)
+    }
+    expect((await js(`[...document.querySelectorAll('[data-testid=part-tabs] button')].map(b => b.textContent).join('|')`)) === 'Web manager|Setup|Marketing', 'the three part tabs are not there')
+    const visibleTabs = async (): Promise<string> => js(`[...document.querySelectorAll('[data-testid=admin-tab-group]:not(.hidden) button')].map(b => b.textContent).join('|')`)
+    expect((await visibleTabs()) === 'Overview|Projects|Running apps|Databases|Websites|Security', `web manager pages: ${await visibleTabs()}`)
+    await js(`document.querySelector('[data-testid=part-tab-setup]').click()`)
+    await sleep(500)
+    expect((await visibleTabs()) === 'System|Computers|Resources|Backups|Users|Plans|Payments', `setup pages: ${await visibleTabs()}`)
+    expect(await js(`!!document.querySelector('[data-testid=system-panel], [data-testid=computer-check]')`), 'setup did not open the System page')
+    await js(`document.querySelector('[data-testid=part-tab-marketing]').click()`)
+    await sleep(500)
+    const mk: string = await js(`document.querySelector('[data-testid=marketing-status]')?.textContent ?? ''`)
+    expect(/Not built yet/.test(mk) && (await js(`document.querySelectorAll('[data-testid=marketing-panel] button, [data-testid=marketing-panel] input').length`)) === 0, `marketing page wrong: ${mk}`)
+    await screenshot(win, 'parts-marketing')
+    // Going back to Setup returns to the page last open there; a hidden page button still opens its part.
+    await js(`[...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'Payments').click()`)
+    await sleep(400)
+    expect(await js(`document.querySelector('[data-testid=part-tab-setup]').className.includes('border-sky-500')`), 'opening Payments did not switch to Setup')
+    await js(`document.querySelector('[data-testid=part-tab-web]').click()`)
+    await sleep(300)
+    await js(`document.querySelector('[data-testid=part-tab-setup]').click()`)
+    await sleep(300)
+    expect(await js(`[...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'Payments').className.includes('border-sky-500')`), 'Setup did not come back to Payments')
+
+    // Project details: tabs, and apps under Admin panel / User app / Backend.
+    const prisma = (await import('./database/client')).getPrisma()
+    const slug = (await prisma.project.findUniqueOrThrow({ where: { id } })).slug
+    ready = false
+    for (let i = 0; i < 240 && !ready; i++) {
+      await sleep(250)
+      ready = await js(`(() => {
+        const tab = [...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'Projects');
+        if (tab && !document.querySelector('[data-testid=projects-panel]')) tab.click();
+        const card = document.querySelector('[data-testid=project-row-${slug}]');
+        if (card && !document.querySelector('[data-testid=project-details]')) card.querySelector('[data-testid=project-open]')?.click();
+        return document.querySelectorAll('[data-testid=deploy-role-group]').length === 3;
+      })()`)
+    }
+    expect((await js(`[...document.querySelectorAll('[data-testid=detail-tabs] button')].map(b => b.textContent).join('|')`)) === 'Overview & ready to run|Apps|Data & code|Version control|Publish online', 'details tabs wrong')
+    expect((await js(`[...document.querySelectorAll('[data-testid=apps-role-group]')].map(g => g.dataset.role).join()`)) === 'ADMIN,USER,BACKEND', 'apps not grouped Admin/User/Backend')
+    expect((await js(`[...document.querySelectorAll('[data-testid=deploy-role-group]')].map(g => g.dataset.role).join()`)) === 'ADMIN,USER,BACKEND', 'publish list not grouped')
+    expect(await js(`document.querySelector('[data-testid=detail-panel-apps]').classList.contains('hidden') && !document.querySelector('[data-testid=detail-panel-overview]').classList.contains('hidden')`), 'details does not open on Overview')
+    await js(`document.querySelector('[data-testid=detail-tab-apps]').click()`)
+    await sleep(400)
+    expect(await js(`!document.querySelector('[data-testid=detail-panel-apps]').classList.contains('hidden') && document.querySelector('[data-testid=detail-panel-overview]').classList.contains('hidden')`), 'Apps tab did not show')
+    await screenshot(win, 'details-apps-tab')
+  } finally {
+    await call('auth:logout')
+    fs.rmSync(base, { recursive: true, force: true })
+  }
+  console.log(`SMOKE_LAYOUT ${failures.length ? 'issues' : 'ok'}`)
+  return failures
+}
+
 /** Phase 4 step 4: loading project data (SQL files, Prisma migrations) with preview and approval. */
 async function smokeTestProjectData(win: BrowserWindow): Promise<string[]> {
   const failures: string[] = []
@@ -8032,6 +8120,7 @@ async function smokeTestDatabase(win: BrowserWindow): Promise<string[]> {
   if (restarted.state === 'running' && want('GitSync')) failures.push(...(await smokeTestGitSync(win)).map((f) => `git sync: ${f}`))
   if (restarted.state === 'running' && want('GitTag')) failures.push(...(await smokeTestGitTag(win)).map((f) => `git tag: ${f}`))
   if (restarted.state === 'running' && want('DeployPlan')) failures.push(...(await smokeTestDeployPlan(win)).map((f) => `deploy plan: ${f}`))
+  if (restarted.state === 'running' && want('Layout')) failures.push(...(await smokeTestLayout(win)).map((f) => `layout: ${f}`))
   if (restarted.state === 'running' && want('Computer')) failures.push(...(await smokeTestComputer(win)).map((f) => `computer: ${f}`))
   if (restarted.state === 'running' && want('OneClick')) failures.push(...(await smokeTestOneClick(win)).map((f) => `one-click setup: ${f}`))
   if (restarted.state === 'running' && want('Readiness')) failures.push(...(await smokeTestReadiness(win)).map((f) => `readiness: ${f}`))
