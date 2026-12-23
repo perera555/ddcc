@@ -5105,7 +5105,8 @@ async function smokeTestMysqlProject(win: BrowserWindow): Promise<string[]> {
     expect(/^mysql:\/\/[^:]+:[^@]+@127\.0\.0\.1:\d+\/\w+$/.test(env['DATABASE_URL'] ?? '') && env['DB_CONNECTION'] === 'mysql' && env['MYSQL_DATABASE'] === r?.database?.name && !('PGPASSWORD' in env), `app settings wrong: ${Object.keys(env).join(',')}`)
 
     // The project's login: its own database only.
-    const c = await mysql.createConnection({ uri: env['DATABASE_URL']! })
+    if (!env['DATABASE_URL']) throw new Error(`no DATABASE_URL for the app (earlier findings: ${failures.join(' | ')})`)
+    const c = await mysql.createConnection({ uri: env['DATABASE_URL'] })
     try {
       const [[cur]] = (await c.query('SELECT DATABASE() AS db')) as any
       const [dbs] = (await c.query('SHOW DATABASES')) as any
@@ -5132,7 +5133,7 @@ async function smokeTestMysqlProject(win: BrowserWindow): Promise<string[]> {
     const bk = (await call('backups:runProject', { databaseId: dbId })).data
     expect(bk && !bk.ok && /not backed up by DDCC yet/.test(bk.error ?? ''), `MariaDB backup not refused clearly: ${JSON.stringify(bk)}`)
     // Name clash: refused, nothing created.
-    const again = (await call('dbs:create', { label: 'x', name: r?.database?.name, projectId: id, engine: 'mariadb' })).data
+    const again = (await call('dbs:create', { label: 'Copy test', name: r?.database?.name, projectId: id, engine: 'mariadb' })).data
     expect(!again?.ok && /already exists/.test(again?.fieldErrors?.name ?? ''), `duplicate name not refused: ${JSON.stringify(again)}`)
     await call('auth:logout')
     await call('auth:login', { mode: 'user', login: 'expiring', password: 'Us3r-Passw0rd!' })

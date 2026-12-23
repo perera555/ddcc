@@ -294,7 +294,8 @@ export async function autoFillRunSettings(actor: Actor, req: { projectId?: unkno
   const useDatabase = !!dbOf(p, analysisOf(p).engine) && stored?.useDatabase !== false
   const before = await projectReadiness(actor, { projectId: p.id })
   const toGenerate = (before?.settings ?? []).filter((s) => s.canGenerate && (s.source === 'missing' || s.source === 'projectFile')).map((s) => s.key)
-  const r = await saveProjectRunSettings(actor, { projectId: p.id, useDatabase, generate: toGenerate })
+  // Only ever switched ON here (when the project has a database); switching off stays the administrator's choice.
+  const r = await saveProjectRunSettings(actor, { projectId: p.id, ...(useDatabase ? { useDatabase: true } : {}), generate: toGenerate })
   if (!r.ok) return r
   const after = await projectReadiness(actor, { projectId: p.id })
   return { ok: true, result: { generated: toGenerate, useDatabase, stillMissing: (after?.settings ?? []).filter((s) => s.source === 'missing').map((s) => s.key) } }
