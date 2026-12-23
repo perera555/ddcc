@@ -37,7 +37,7 @@ import { backupsView, pickBackupFolder, inspectBackup, restoreBackup, runBackupN
 import { resourcesView, startResourceMonitor, stopResourceMonitor } from './resources/monitor'
 import { saveResourceLimits } from './resources/resource-alerts'
 import { cleanupItems, exportStorageReport, startStorageScan, storageState } from './resources/storage'
-import { branchAction, commitFiles, projectGit, remoteAction } from './git/git'
+import { branchAction, commitFiles, projectGit, remoteAction, tagAction } from './git/git'
 import { checkComputer } from './system/computer-check'
 import { mariaInstallPlan, mariaStartStop, mariaStatus, startMaria, startMariaInstall, stopMaria } from './database/mariadb-manager'
 import { autoFillRunSettings, projectReadiness, saveProjectRunSettings } from './projects/readiness'
@@ -5574,6 +5574,161 @@ async function smokeTestGitSync(win: BrowserWindow): Promise<string[]> {
   return failures
 }
 
+/** Phase 9 step 5: release tags – annotated, never moved or replaced, sent to the remote without force. */
+async function smokeTestGitTag(win: BrowserWindow): Promise<string[]> {
+  const failures: string[] = []
+  const call = (channel: string, req?: unknown): Promise<any> =>
+    win.webContents.executeJavaScript(`window.ddcc.invoke(${JSON.stringify(channel)}, ${JSON.stringify(req ?? null)})`)
+  const expect = (cond: boolean, msg: string): void => {
+    if (!cond) failures.push(msg)
+  }
+  const fs = await import('node:fs')
+  const { pathToFileURL } = await import('node:url')
+  const { execFileSync } = await import('node:child_process')
+  const { tmpdir } = await import('node:os')
+  const { findOnPath } = await import('./core/safe-exec')
+  const gitMod = await import('./git/git')
+  const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms))
+  const git = findOnPath('git')
+  if (!git) {
+    console.log('SMOKE_GITTAG issues')
+    return ['git not installed on the test computer']
+  }
+  const base = join(tmpdir(), `ddcc-gittag-${process.pid}`)
+  fs.rmSync(base, { recursive: true, force: true })
+  const remotes = join(base, 'remotes')
+  const remote = join(remotes, 'tag.git')
+  const repo = join(base, 'tag-app')
+  const other = join(base, 'other')
+  const marker = join(base, 'HOOK-RAN.txt')
+  fs.mkdirSync(remotes, { recursive: true })
+  const g = (cwd: string, ...args: string[]): string =>
+    execFileSync(git, ['-c', 'user.name=T', '-c', 'user.email=t@example.invalid', '-c', 'init.defaultBranch=main', '-c', 'core.hooksPath=NUL', '-c', 'protocol.file.allow=always', ...args], { cwd, encoding: 'utf8', windowsHide: true })
+  const commitIn = (dir: string, file: string, text: string, msg: string): void => {
+    fs.writeFileSync(join(dir, file), text)
+    g(dir, 'add', '-A')
+    g(dir, 'commit', '-q', '-m', msg)
+  }
+  try {
+    g(base, 'init', '-q', '--bare', remote)
+    g(base, 'clone', '-q', remote, repo)
+    g(repo, 'config', 'user.name', 'Tag Tester')
+    g(repo, 'config', 'user.email', 'tag@example.invalid')
+    commitIn(repo, 'a.txt', 'one\n', 'First')
+    g(repo, 'push', '-q', '-u', 'origin', 'main')
+    g(repo, 'remote', 'set-url', 'origin', 'https://github.com/ddcc-tag/tag.git')
+    for (const h of ['reference-transaction', 'pre-push', 'post-update']) fs.writeFileSync(join(repo, '.git', 'hooks', h), `#!/bin/sh\necho ${h} >> "${marker.replace(/\\/g, '/')}"\n`)
+    gitMod.setGitTestConfig([`url.${pathToFileURL(remotes).href}/.insteadOf=https://github.com/ddcc-tag/`, 'protocol.file.allow=always'])
+
+    await call('auth:logout')
+    await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+    const id = (await call('projects:add', { path: repo, name: 'Tag App' })).data?.id
+    const tag = async (body: any): Promise<any> => (await call('git:tag', { projectId: id, repo, ...body })).data
+    const rp = (dir: string, ref: string): string => {
+      try {
+        return g(dir, 'rev-parse', '--verify', '--quiet', ref).trim()
+      } catch {
+        return ''
+      }
+    }
+
+    await call('auth:logout')
+    await call('auth:login', { mode: 'user', login: 'expiring', password: 'Us3r-Passw0rd!' })
+    expect(!(await call('git:tag', { projectId: id, repo, action: 'create', name: 'v9.9.9', message: 'x' })).ok, 'a user made a tag')
+    await call('auth:logout')
+    await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+
+    for (const bad of ['-v1', 'a..b', 'with space', '', 'x.lock', 'v1^2', 'v1~1', 'v1:2']) expect(!(await tag({ action: 'create', name: bad, message: 'note' })).ok, `bad tag name accepted: "${bad}"`)
+    expect(!(await tag({ action: 'create', name: 'v1.0.0', message: '  ' })).ok, 'tag without a note accepted')
+    const first = rp(repo, 'HEAD')
+    const t1 = await tag({ action: 'create', name: 'v1.0.0', message: 'First release', push: false })
+    expect(t1?.ok && /Tagged .* as v1\.0\.0\.$/.test(t1.message) && g(repo, 'cat-file', '-t', 'v1.0.0').trim() === 'tag' && rp(repo, 'v1.0.0^{commit}') === first && !rp(remote, 'refs/tags/v1.0.0'), `tag wrong: ${JSON.stringify(t1)}`)
+    let v = (await call('git:project', { projectId: id })).data?.repos?.[0]
+    expect(v?.tags?.[0]?.name === 'v1.0.0' && v.tags[0].message === 'First release' && v.tags[0].atHead === true, `tag list wrong: ${JSON.stringify(v?.tags)}`)
+    commitIn(repo, 'b.txt', 'two\n', 'Second')
+    const dup = await tag({ action: 'create', name: 'v1.0.0', message: 'again' })
+    expect(!dup?.ok && /never moves/.test(dup?.error ?? '') && rp(repo, 'v1.0.0^{commit}') === first, `existing tag moved or accepted: ${JSON.stringify(dup)}`)
+
+    // Send an existing tag; make and send in one go (the branch commit is not pushed with it).
+    const s1 = await tag({ action: 'push', name: 'v1.0.0' })
+    expect(s1?.ok && /Sent v1\.0\.0 to origin/.test(s1.message) && rp(remote, 'refs/tags/v1.0.0^{commit}') === first, `send wrong: ${JSON.stringify(s1)}`)
+    expect(!(await tag({ action: 'push', name: 'v7.7.7' })).ok, 'sent a tag that does not exist')
+    fs.writeFileSync(join(repo, 'a.txt'), 'unsaved\n')
+    const t2 = await tag({ action: 'create', name: 'v1.1.0', message: 'Second release', push: true })
+    expect(t2?.ok && /Uncommitted changes are not part of it/.test(t2.message) && /Sent v1\.1\.0/.test(t2.message) && rp(remote, 'refs/tags/v1.1.0^{commit}') === rp(repo, 'HEAD'), `create+send wrong: ${JSON.stringify(t2)}`)
+    g(repo, 'checkout', '--', 'a.txt')
+
+    // The remote already has v2.0.0 on another commit: never replaced.
+    g(base, 'clone', '-q', remote, other)
+    commitIn(other, 'c.txt', 'theirs\n', 'Theirs')
+    g(other, 'tag', '-a', '-m', 'their v2', 'v2.0.0')
+    g(other, 'push', '-q', 'origin', 'v2.0.0')
+    const theirs = rp(remote, 'refs/tags/v2.0.0')
+    const t3 = await tag({ action: 'create', name: 'v2.0.0', message: 'Mine', push: true })
+    expect(t3?.ok && /Not sent: origin already has a tag called v2\.0\.0/.test(t3.message) && rp(remote, 'refs/tags/v2.0.0') === theirs && !!rp(repo, 'refs/tags/v2.0.0'), `remote tag replaced or wrong message: ${JSON.stringify(t3)}`)
+    const s2 = await tag({ action: 'push', name: 'v2.0.0' })
+    expect(!s2?.ok && /does not replace/.test(s2?.error ?? '') && rp(remote, 'refs/tags/v2.0.0') === theirs, `second send replaced: ${JSON.stringify(s2)}`)
+    expect(!fs.existsSync(marker), `a hook ran: ${fs.existsSync(marker) ? fs.readFileSync(marker, 'utf8') : ''}`)
+
+    const prisma = (await import('./database/client')).getPrisma()
+    const made = await prisma.auditLog.count({ where: { action: 'git.tagged', targetId: id } })
+    const sent = await prisma.auditLog.count({ where: { action: 'git.tagPushed', targetId: id } })
+    expect(made === 3 && sent === 2, `tag audit wrong: ${made} made, ${sent} sent`)
+
+    // UI: "next patch" button, release note, Tag this version (sent to origin).
+    const slug = (await prisma.project.findUniqueOrThrow({ where: { id } })).slug
+    await win.webContents.reload()
+    let ready = false
+    for (let i = 0; i < 360 && !ready; i++) {
+      await sleep(250)
+      ready = await win.webContents.executeJavaScript(`(() => {
+        const tab = [...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'Projects');
+        if (tab && !document.querySelector('[data-testid=projects-panel]')) tab.click();
+        const card = document.querySelector('[data-testid=project-row-${slug}]');
+        if (card && !document.querySelector('[data-testid=project-details]')) card.querySelector('[data-testid=project-open]')?.click();
+        return !!document.querySelector('[data-testid=git-tag-list] [data-tag="v2.0.0"]');
+      })()`)
+    }
+    const patchLabel: string = await win.webContents.executeJavaScript(`document.querySelector('[data-testid=git-tag-patch]')?.textContent ?? ''`)
+    expect(patchLabel === 'v2.0.1', `next patch suggestion: ${patchLabel}`)
+    await win.webContents.executeJavaScript(`(() => {
+      document.querySelector('[data-testid=git-tag-patch]').click();
+      const n = document.querySelector('[data-testid=git-tag-note]');
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(n, 'Small fixes');
+      n.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`)
+    await sleep(300)
+    await win.webContents.executeJavaScript(`document.querySelector('[data-testid=git-tag-create]').click()`)
+    let shown = ''
+    for (let i = 0; i < 80 && !/Sent|Not sent|already|Git/.test(shown); i++) {
+      await sleep(250)
+      shown = await win.webContents.executeJavaScript(`document.querySelector('[data-testid=git-tag-message]')?.textContent ?? ''`)
+    }
+    expect(/Tagged .* as v2\.0\.1\. Sent v2\.0\.1 to origin/.test(shown) && !!rp(remote, 'refs/tags/v2.0.1'), `UI tag wrong: ${shown}`)
+    await win.webContents.executeJavaScript(`document.querySelector('[data-testid=git-tags]')?.scrollIntoView()`)
+    await screenshot(win, 'git-tags')
+  } finally {
+    gitMod.setGitTestConfig([])
+    await call('auth:logout')
+    const unlock = (dir: string): void => {
+      for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+        const f = join(dir, e.name)
+        if (e.isDirectory()) unlock(f)
+        else fs.chmodSync(f, 0o666)
+      }
+    }
+    try {
+      await sleep(500)
+      unlock(base)
+      fs.rmSync(base, { recursive: true, force: true, maxRetries: 20, retryDelay: 500 })
+    } catch (e) {
+      console.log(`git tag: test folder not removed: ${(e as Error).message}`)
+    }
+  }
+  console.log(`SMOKE_GITTAG ${failures.length ? 'issues' : 'ok'}`)
+  return failures
+}
+
 /** Phase 4 step 4: loading project data (SQL files, Prisma migrations) with preview and approval. */
 async function smokeTestProjectData(win: BrowserWindow): Promise<string[]> {
   const failures: string[] = []
@@ -7771,6 +7926,7 @@ async function smokeTestDatabase(win: BrowserWindow): Promise<string[]> {
   if (restarted.state === 'running' && want('GitCommit')) failures.push(...(await smokeTestGitCommit(win)).map((f) => `git commit: ${f}`))
   if (restarted.state === 'running' && want('GitBranch')) failures.push(...(await smokeTestGitBranch(win)).map((f) => `git branch: ${f}`))
   if (restarted.state === 'running' && want('GitSync')) failures.push(...(await smokeTestGitSync(win)).map((f) => `git sync: ${f}`))
+  if (restarted.state === 'running' && want('GitTag')) failures.push(...(await smokeTestGitTag(win)).map((f) => `git tag: ${f}`))
   if (restarted.state === 'running' && want('Computer')) failures.push(...(await smokeTestComputer(win)).map((f) => `computer: ${f}`))
   if (restarted.state === 'running' && want('OneClick')) failures.push(...(await smokeTestOneClick(win)).map((f) => `one-click setup: ${f}`))
   if (restarted.state === 'running' && want('Readiness')) failures.push(...(await smokeTestReadiness(win)).map((f) => `readiness: ${f}`))
@@ -7943,6 +8099,7 @@ function registerHandlers(): void {
   handle('git:commit', (req, { actor }) => commitFiles(actor!, req))
   handle('git:branch', (req, { actor }) => branchAction(actor!, req))
   handle('git:remote', (req, { actor }) => remoteAction(actor!, req))
+  handle('git:tag', (req, { actor }) => tagAction(actor!, req))
   handle('runner:stopAll', (_req, { actor }) => stopEverything(actor!))
   handle('security:report', (_req, { actor }) => securityReport(actor!))
   handle('security:audit', (req) => auditLog(req))

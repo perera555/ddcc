@@ -43,7 +43,37 @@ export interface GitRepoView {
   branches: GitBranch[]
   /** branches on the remotes (as of the last fetch), e.g. origin/feature */
   remoteBranches: string[]
+  /** release tags, newest first (up to 50) */
+  tags: GitTag[]
 }
+
+export interface GitTag {
+  name: string
+  /** the commit it marks */
+  commit: string
+  date: string
+  /** the tag's message (annotated tags); empty for a plain tag */
+  message: string
+  /** true when HEAD is exactly this commit */
+  atHead: boolean
+}
+
+export interface GitTagRequest {
+  projectId: string
+  repo: string
+  /** create = tag the current commit · push = send an existing tag to the remote */
+  action: 'create' | 'push'
+  name: string
+  /** create: release notes (required: tags are annotated) */
+  message?: string
+  /** create: send it to the remote straight away */
+  push?: boolean
+  connectionId?: string
+  /** only when Git has no user.name / user.email */
+  identity?: { name: string; email: string }
+}
+
+export type GitTagResult = { ok: true; message: string } | { ok: false; error: string; needIdentity?: boolean }
 
 export interface GitBranch {
   name: string

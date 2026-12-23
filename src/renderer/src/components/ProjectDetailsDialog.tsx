@@ -1331,10 +1331,11 @@ function ReadinessSection(props: { projectId: string; projectName: string; stamp
 }
 
 /** Phase 9 step 4: check for new commits, pull (fast-forward only) and push (never forced), signed in with a saved GitHub connection. */
-function SyncBox(props: { projectId: string; repo: GitRepoView; accounts: GitHubAccount[]; onDone: () => void }) {
+function SyncBox(props: { projectId: string; repo: GitRepoView; accounts: GitHubAccount[]; account: string; setAccount: (id: string) => void; onDone: () => void }) {
   const r = props.repo
   const onGitHub = r.remotes.some((m) => /github\.com/i.test(m.url))
-  const [account, setAccount] = useState(onGitHub ? (props.accounts[0]?.id ?? '') : '')
+  const account = props.account
+  const setAccount = props.setAccount
   const [busy, setBusy] = useState<string | null>(null)
   const [msg, setMsg] = useState<{ text: string; error: boolean } | null>(null)
   const act = async (action: 'fetch' | 'pull' | 'push'): Promise<void> => {
@@ -1375,6 +1376,101 @@ function SyncBox(props: { projectId: string; repo: GitRepoView; accounts: GitHub
         <span className={`w-full ${msg.error ? 'text-red-300' : 'text-emerald-300'}`} data-testid="git-remote-message">
           {msg.text}
         </span>
+      )}
+    </div>
+  )
+}
+
+/** Phase 9 step 5: release tags – an annotated tag on the current commit (never moved or replaced), sent to the remote if wanted. */
+function TagBox(props: { projectId: string; repo: GitRepoView; connectionId: string; onDone: () => void }) {
+  const r = props.repo
+  const latest = r.tags.find((t) => /^v?\d+\.\d+\.\d+$/.test(t.name))
+  const next = (part: 0 | 1 | 2): string => {
+    if (!latest) return ['v1.0.0', 'v0.1.0', 'v0.0.1'][part]!
+    const prefix = latest.name.startsWith('v') ? 'v' : ''
+    const [a, b, c] = latest.name.replace(/^v/, '').split('.').map(Number) as [number, number, number]
+    return prefix + (part === 0 ? `${a + 1}.0.0` : part === 1 ? `${a}.${b + 1}.0` : `${a}.${b}.${c + 1}`)
+  }
+  const [name, setName] = useState('')
+  const [note, setNote] = useState('')
+  const [send, setSend] = useState(r.remotes.length > 0)
+  const [idName, setIdName] = useState('')
+  const [idEmail, setIdEmail] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [msg, setMsg] = useState<{ text: string; error: boolean } | null>(null)
+  const act = async (action: 'create' | 'push', tag: string): Promise<void> => {
+    setBusy(true)
+    setMsg(null)
+    const res = await callBackend('git:tag', {
+      projectId: props.projectId,
+      repo: r.path,
+      action,
+      name: tag,
+      message: note,
+      push: send,
+      connectionId: props.connectionId,
+      identity: r.identity ? undefined : { name: idName, email: idEmail }
+    })
+    setBusy(false)
+    if (!res.ok) return setMsg({ text: res.error, error: true })
+    if (!res.data.ok) return setMsg({ text: res.data.error, error: true })
+    setMsg({ text: res.data.message, error: false })
+    if (action === 'create') {
+      setName('')
+      setNote('')
+    }
+    props.onDone()
+  }
+  return (
+    <div className="mt-3 border-t border-slate-700/70 pt-2" data-testid="git-tags">
+      <div className="mb-1 text-slate-400">Release tags</div>
+      <div className="flex flex-wrap items-center gap-2">
+        <input className={`${inputCompact} w-32 font-mono`} placeholder={next(2)} value={name} onChange={(e) => setName(e.target.value)} data-testid="git-tag-name" />
+        {(['major', 'minor', 'patch'] as const).map((k, i) => (
+          <button key={k} className="rounded border border-slate-600 px-1.5 py-0.5 text-slate-300 hover:bg-slate-700" onClick={() => setName(next(i as 0 | 1 | 2))} title={`Next ${k} version`} data-testid={`git-tag-${k}`}>
+            {next(i as 0 | 1 | 2)}
+          </button>
+        ))}
+        <input className={`${inputCompact} min-w-48 flex-1`} placeholder="Release note: what is in this version" value={note} onChange={(e) => setNote(e.target.value)} data-testid="git-tag-note" />
+        {!r.identity && (
+          <>
+            <input className={`${inputCompact} w-32`} placeholder="Your name" value={idName} onChange={(e) => setIdName(e.target.value)} />
+            <input className={`${inputCompact} w-44`} placeholder="Email" value={idEmail} onChange={(e) => setIdEmail(e.target.value)} />
+          </>
+        )}
+        {r.remotes.length > 0 && (
+          <label className="flex items-center gap-1 text-slate-400">
+            <input type="checkbox" checked={send} onChange={(e) => setSend(e.target.checked)} data-testid="git-tag-send" />
+            send to {r.remotes[0]!.name}
+          </label>
+        )}
+        <button className="btn-secondary text-xs" disabled={busy || !name.trim() || !note.trim()} onClick={() => void act('create', name.trim())} data-testid="git-tag-create">
+          {busy ? 'Working…' : 'Tag this version'}
+        </button>
+      </div>
+      <p className="mt-1 text-slate-500">Marks the last commit ({r.commits[0]?.short ?? 'none yet'}). A tag is never moved or replaced.</p>
+      {msg && (
+        <p className={msg.error ? 'text-red-300' : 'text-emerald-300'} data-testid="git-tag-message">
+          {msg.text}
+        </p>
+      )}
+      {r.tags.length > 0 && (
+        <ul className="mt-1 max-h-32 space-y-0.5 overflow-auto" data-testid="git-tag-list">
+          {r.tags.map((t) => (
+            <li key={t.name} className="flex items-center gap-2" data-tag={t.name}>
+              <span className="font-mono text-amber-200">{t.name}</span>
+              <span className="font-mono text-slate-500">{t.commit}</span>
+              {t.atHead && <span className="text-emerald-400">current commit</span>}
+              <span className="truncate text-slate-300">{t.message}</span>
+              <span className="ml-auto shrink-0 text-slate-500">{t.date ? new Date(t.date).toLocaleDateString() : ''}</span>
+              {r.remotes.length > 0 && (
+                <button className="rounded border border-slate-600 px-1.5 text-slate-300 hover:bg-slate-700" disabled={busy} onClick={() => void act('push', t.name)} title="Send this tag to the remote (never replaces one there)" data-testid="git-tag-push">
+                  Send
+                </button>
+              )}
+            </li>
+          ))}
+        </ul>
       )}
     </div>
   )
@@ -1586,6 +1682,9 @@ function CommitBox(props: { projectId: string; repo: GitRepoView; onDone: () => 
 function GitSection(props: { projectId: string }) {
   const [v, setV] = useState<GitProjectView | null>(null)
   const [busy, setBusy] = useState(false)
+  // Per repository: the GitHub connection to sign in with (first one by default for GitHub remotes).
+  const [signIn, setSignIn] = useState<Record<string, string>>({})
+  const signInOf = (r: GitRepoView): string => signIn[r.path] ?? (r.remotes.some((m) => /github\.com/i.test(m.url)) ? (v?.githubAccounts[0]?.id ?? '') : '')
   const load = useCallback(async () => {
     setBusy(true)
     const r = await callBackend('git:project', { projectId: props.projectId })
@@ -1639,7 +1738,9 @@ function GitSection(props: { projectId: string }) {
                   ))}
                 </div>
                 <BranchBox projectId={props.projectId} repo={r} onDone={() => void load()} />
-                {r.remotes.length > 0 && <SyncBox projectId={props.projectId} repo={r} accounts={v?.githubAccounts ?? []} onDone={() => void load()} />}
+                {r.remotes.length > 0 && (
+                  <SyncBox projectId={props.projectId} repo={r} accounts={v?.githubAccounts ?? []} account={signInOf(r)} setAccount={(id) => setSignIn((m) => ({ ...m, [r.path]: id }))} onDone={() => void load()} />
+                )}
                 <div className="mt-2 grid gap-3 lg:grid-cols-2">
                   <div>
                     <div className="mb-1 text-slate-400" data-testid="git-changes-count">
@@ -1666,6 +1767,7 @@ function GitSection(props: { projectId: string }) {
                     )}
                   </div>
                 </div>
+                <TagBox projectId={props.projectId} repo={r} connectionId={signInOf(r)} onDone={() => void load()} />
               </>
             )}
           </div>

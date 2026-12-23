@@ -82,6 +82,8 @@ export const ACTION_LABELS: Record<string, string> = {
   'git.switched': 'Switched Git branch',
   'git.pulled': 'Pulled commits',
   'git.pushed': 'Pushed commits',
+  'git.tagged': 'Made a release tag',
+  'git.tagPushed': 'Sent a release tag',
   'backup.restoreFailed': 'A restore failed (nothing was changed)',
   'backup.failed': 'A backup failed',
   'backup.verified': 'Checked a backup file',

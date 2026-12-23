@@ -12,7 +12,7 @@ import type { DatabaseCentreResult } from './databases'
 import type { BackupInspect, BackupRunResult, BackupSchedule, BackupSettingsInput, BackupsView, RestoreInput, RestoreResult } from './backups'
 import type { ComputerCheck } from './computer'
 import type { MariaInstallPlan, MariaStatus } from './mariadb'
-import type { GitBranchRequest, GitBranchResult, GitCommitRequest, GitCommitResult, GitProjectView, GitRemoteRequest, GitRemoteResult } from './git'
+import type { GitBranchRequest, GitBranchResult, GitCommitRequest, GitCommitResult, GitProjectView, GitRemoteRequest, GitRemoteResult, GitTagRequest, GitTagResult } from './git'
 import type { CleanupRequest, CleanupResult, ResourceLimits, ResourcesView, StorageScanState } from './resources'
 import type { InstallInput, InstallPlan, ProjectRun, RunningApp, RunningOverview, RunSettingsInput } from './runner'
 import type { AutoFillResult, ProjectReadiness, SaveRunSettingsRequest } from './readiness'
@@ -277,6 +277,7 @@ export interface IpcContract {
   'git:commit': { request: GitCommitRequest; response: GitCommitResult }
   'git:branch': { request: GitBranchRequest; response: GitBranchResult }
   'git:remote': { request: GitRemoteRequest; response: GitRemoteResult }
+  'git:tag': { request: GitTagRequest; response: GitTagResult }
   'storage:cleanup': { request: CleanupRequest; response: CleanupResult }
   'storage:export': { request: { projectId: string; format: 'csv' | 'html' }; response: ActionResult & { path?: string; cancelled?: boolean } }
   'runner:stopAll': { request: void; response: ActionResult & { stopped?: number } }
@@ -455,6 +456,7 @@ export const IPC_ACCESS: Readonly<Record<IpcChannel, Access>> = {
   'git:commit': 'admin',
   'git:branch': 'admin',
   'git:remote': 'admin',
+  'git:tag': 'admin',
   'runner:stopAll': 'admin',
   'security:report': 'admin',
   'security:audit': 'admin',

@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
-import type { GitBranch, GitBranchRequest, GitBranchResult, GitChange, GitCommitRequest, GitCommitResult, GitCommitRow, GitCommitWarning, GitProjectView, GitRemoteRequest, GitRemoteResult, GitRepoView } from '../../shared/git'
+import type { GitBranch, GitBranchRequest, GitBranchResult, GitChange, GitCommitRequest, GitCommitResult, GitCommitRow, GitCommitWarning, GitProjectView, GitRemoteRequest, GitRemoteResult, GitRepoView, GitTag, GitTagRequest, GitTagResult } from '../../shared/git'
 import { githubAccounts } from '../hosting/hosting'
 import { githubAuth, maskToken, type GitAuth } from './github-auth'
 import { activeAppFolders } from '../runner/app-runner'
@@ -232,7 +232,7 @@ export function parseLog(out: string): GitCommitRow[] {
 }
 
 export async function repoView(top: string, apps: string[]): Promise<GitRepoView> {
-  const view: GitRepoView = { path: top, apps, branch: null, detached: false, upstream: null, ahead: 0, behind: 0, changes: [], changesTotal: 0, commits: [], remotes: [], blocked: [], error: null, identity: null, branches: [], remoteBranches: [] }
+  const view: GitRepoView = { path: top, apps, branch: null, detached: false, upstream: null, ahead: 0, behind: 0, changes: [], changesTotal: 0, commits: [], remotes: [], blocked: [], error: null, identity: null, branches: [], remoteBranches: [], tags: [] }
   view.blocked = riskySettings(top)
   if (view.blocked.length) return view
   const st = await runGit(top, ['status', '--porcelain=v2', '--branch', '-z', '--untracked-files=all'])
@@ -262,7 +262,22 @@ export async function repoView(top: string, apps: string[]): Promise<GitRepoView
   const b = await branchesOf(top)
   view.branches = b.local
   view.remoteBranches = b.remote
+  view.tags = await tagsOf(top)
   return view
+}
+
+async function tagsOf(top: string): Promise<GitTag[]> {
+  const head = (await runGit(top, ['rev-parse', '--verify', '--quiet', 'HEAD'])).out.trim()
+  const r = await runGit(top, ['for-each-ref', '--sort=-creatordate', '--count=50', '--format=%(refname:short)%1f%(objectname)%1f%(*objectname)%1f%(creatordate:iso-strict)%1f%(contents:subject)', 'refs/tags'])
+  if (!r.ok) return []
+  return r.out
+    .split(/\r?\n/)
+    .map((l) => l.split('\x1f'))
+    .filter(([n]) => n)
+    .map(([name, obj, peeled, date, subject]) => {
+      const commit = peeled || obj || ''
+      return { name: name!, commit: commit.slice(0, 7), date: date ?? '', message: peeled ? (subject ?? '').trim() : '', atHead: !!head && commit === head }
+    })
 }
 
 async function branchesOf(top: string): Promise<{ local: GitBranch[]; remote: string[] }> {
@@ -445,6 +460,72 @@ export async function remoteAction(actor: Actor, req: Partial<GitRemoteRequest> 
   const dest = `${remote}/${target.slice('refs/heads/'.length)}`
   await audit('git.pushed', { commits: upstream ? ahead : null, to: dest, newBranch: !hasUpstream })
   return { ok: true, message: upstream ? `Pushed ${plural(ahead)} to ${dest}.` : `Pushed ${branch} to ${dest} (new there); it now follows it.` }
+}
+
+/** The remote a branch follows, else "origin", else the only remote. */
+async function remoteFor(top: string): Promise<string> {
+  const branch = (await runGit(top, ['symbolic-ref', '--quiet', '--short', 'HEAD'])).out.trim()
+  const remotes = (await runGit(top, ['remote'])).out.split(/\r?\n/).map((x) => x.trim()).filter(Boolean)
+  const up = branch ? (await runGit(top, ['config', '--get', `branch.${branch}.remote`])).out.trim() : ''
+  const remote = up && remotes.includes(up) ? up : remotes.includes('origin') ? 'origin' : remotes.length === 1 ? remotes[0]! : ''
+  return REMOTE_NAME.test(remote) ? remote : ''
+}
+
+/** Release tags: an annotated tag on the current commit (never moved or replaced), optionally sent to the remote (never forced). */
+export async function tagAction(actor: Actor, req: Partial<GitTagRequest> | undefined): Promise<GitTagResult> {
+  if (!isAdmin(actor)) return { ok: false, error: 'Only administrators make release tags.' }
+  const action = req?.action
+  if (action !== 'create' && action !== 'push') return { ok: false, error: 'Unknown tag action.' }
+  const name = String(req?.name ?? '').trim()
+  if (!BRANCH.test(name)) return { ok: false, error: 'Use a tag name such as v1.2.0: letters, digits, ".", "_", "-" and "/", not starting with "-".' }
+  const top = await chosenRepo(req?.projectId, req?.repo)
+  if (typeof top !== 'string') return { ok: false, error: top.error }
+  const exists = (await runGit(top, ['rev-parse', '--verify', '--quiet', `refs/tags/${name}`])).ok
+  const audit = async (what: string, details: Record<string, unknown>): Promise<void> => {
+    await getPrisma().auditLog.create({ data: { actorId: actor.id, action: what, targetType: 'Project', targetId: String(req?.projectId), details: { repo: top, tag: name, ...details } } })
+  }
+  let created = ''
+  if (action === 'create') {
+    if (!(await runGit(top, ['check-ref-format', `refs/tags/${name}`])).ok) return { ok: false, error: `Git does not accept "${name}" as a tag name.` }
+    if (exists) return { ok: false, error: `A tag called ${name} already exists. DDCC never moves or replaces a release tag; choose the next version.` }
+    const message = String(req?.message ?? '').replace(/\r\n/g, '\n').trim()
+    if (!message) return { ok: false, error: 'Write a short release note (what is in this version).' }
+    if (message.length > 5000 || message.includes('\0')) return { ok: false, error: 'The release note is too long (5000 characters at most).' }
+    const head = (await runGit(top, ['rev-parse', '--verify', '--quiet', 'HEAD'])).out.trim()
+    if (!head) return { ok: false, error: 'The repository has no commits yet: commit once before tagging a release.' }
+    const identityArgs: string[] = []
+    if (!(await identityOf(top))) {
+      const n = String(req?.identity?.name ?? '').trim()
+      const e = String(req?.identity?.email ?? '').trim()
+      if (!n || !e) return { ok: false, error: 'Git does not know who is tagging on this computer. Enter the name and email to record in the tag.', needIdentity: true }
+      if (n.length > 100 || /[<>\n\0]/.test(n) || e.length > 200 || !EMAIL.test(e)) return { ok: false, error: 'Enter a valid name and email address.', needIdentity: true }
+      identityArgs.push('-c', `user.name=${n}`, '-c', `user.email=${e}`)
+    }
+    const t = await runGit(top, [...identityArgs, 'tag', '-a', '--no-sign', '-m', message, name, head])
+    if (!t.ok) return { ok: false, error: `Git did not make the tag: ${(t.err.trim() || t.out.trim()).split('\n').pop()}` }
+    const dirty = parseStatus((await runGit(top, ['status', '--porcelain=v2', '-z', '--untracked-files=no'])).out).changes.length > 0
+    await audit('git.tagged', { commit: head.slice(0, 12), note: message.split('\n')[0]!.slice(0, 200) })
+    created = `Tagged ${head.slice(0, 7)} as ${name}.${dirty ? ' Uncommitted changes are not part of it.' : ''}`
+    if (req?.push !== true) return { ok: true, message: created }
+  } else if (!exists) return { ok: false, error: `There is no tag called ${name}. Read the Git details again.` }
+
+  // Send the tag (never forced: an existing tag with the same name on the remote is not replaced).
+  const remote = await remoteFor(top)
+  if (!remote) return created ? { ok: true, message: `${created} Not sent: this repository has no remote.` } : { ok: false, error: 'This repository has no remote to send the tag to.' }
+  let auth: GitAuth | null = null
+  if (req?.connectionId) {
+    const a = await githubAuth(req.connectionId)
+    if ('error' in a) return created ? { ok: true, message: `${created} Not sent: ${a.error}` } : { ok: false, error: a.error }
+    auth = a
+  }
+  const p = await runGit(top, ['push', '--no-verify', remote, `refs/tags/${name}:refs/tags/${name}`], auth?.env ?? {}, 600000)
+  if (!p.ok) {
+    const text = `${p.err}\n${p.out}`
+    const why = /already exists|\[rejected\]/i.test(text) ? `${remote} already has a tag called ${name} (pointing elsewhere). DDCC does not replace it; use another version number.` : explainRemote(p, auth)
+    return created ? { ok: true, message: `${created} Not sent: ${why}` } : { ok: false, error: why }
+  }
+  await audit('git.tagPushed', { remote, signedIn: !!auth })
+  return { ok: true, message: `${created ? created + ' ' : ''}Sent ${name} to ${remote}.` }
 }
 
 async function identityOf(top: string): Promise<{ name: string; email: string } | null> {
