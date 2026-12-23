@@ -3520,6 +3520,10 @@ async function smokeTestInstall(win: BrowserWindow): Promise<string[]> {
   expect(added?.ok && added.apps === 1, `project not added: ${JSON.stringify(added)}`)
   const id = added?.id as string
   const a = (await call('projects:detail', { id })).data?.apps?.[0]
+  if (!a) {
+    console.log('SMOKE_INSTALL issues')
+    return [...failures, `no app to install: ${JSON.stringify(added)}`]
+  }
   const install = async (allowScripts: boolean, confirm = true): Promise<any> => (await call('runner:install', { appId: a.id, allowScripts, confirm })).data
 
   // Users: refused.
