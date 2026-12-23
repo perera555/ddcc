@@ -5,7 +5,7 @@ import { extname, join } from 'node:path'
 import type { ActionResult } from '../../shared/ipc'
 import { request as httpRequest } from 'node:http'
 import type { InstallInput, InstallPlan, ProjectRun, ProjectRunStep, RunningApp, RunningOverview, RunningOverviewRow, RunSettingsInput, RunStatus } from '../../shared/runner'
-import { sampleProcesses, usageOf } from './resources'
+import { freshProcesses, sampleProcesses, treeOf, usageOf, type Sample } from './resources'
 import type { Actor } from '../auth/auth-service'
 import { findOnPath } from '../core/safe-exec'
 import { getPrisma } from '../database/client'
@@ -51,9 +51,64 @@ interface Run {
   healthFails: number
   /** values DDCC gave the app (passwords, keys): hidden in its output */
   secrets: string[]
+  /** every process seen in its tree (pid → Windows start time), so a program whose parent already ended is still stopped */
+  seen: Map<number, number>
 }
 
 const runs = new Map<string, Run>()
+
+/**
+ * Process tracking. Windows' "end the tree" only follows parent links that still exist: when npm or cmd ends first,
+ * the app below it would keep running. So DDCC remembers each process of an app's tree (pid + start time, never a
+ * process that merely reuses the pid) and ends all of them – and anything they started – when the app stops.
+ */
+function remember(run: Run, sample: Sample): void {
+  if (sample.error) return
+  const since = run.startedAt.getTime() - 2000
+  for (const p of treeOf(run.pid, sample.procs)) if (p.created >= since) run.seen.set(p.pid, p.created)
+  // Programs whose parent was one of ours (also after that parent ended), and what they started.
+  let grew = true
+  while (grew) {
+    grew = false
+    for (const p of sample.procs.values()) {
+      if (run.seen.has(p.pid) || !run.seen.has(p.ppid) || p.created < since || p.created < run.seen.get(p.ppid)!) continue
+      run.seen.set(p.pid, p.created)
+      grew = true
+    }
+  }
+}
+
+let trackTimer: NodeJS.Timeout | null = null
+function startTracking(): void {
+  if (trackTimer || process.platform !== 'win32') return
+  trackTimer = setInterval(() => {
+    const active = [...runs.values()].filter((r) => r.status === 'running' || r.status === 'starting')
+    if (!active.length) {
+      clearInterval(trackTimer!)
+      trackTimer = null
+      return
+    }
+    void sampleProcesses().then((sm) => active.forEach((r) => remember(r, sm)))
+  }, 10000)
+  trackTimer.unref()
+}
+
+/** Ends what is left of an app: every remembered process still alive (same pid and start time) and its tree. */
+async function endLeftovers(run: Run): Promise<number> {
+  if (process.platform !== 'win32') return 0
+  let ended = 0
+  for (let round = 0; round < 3; round++) {
+    const sample = await freshProcesses()
+    if (sample.error) return ended
+    remember(run, sample)
+    const alive = [...run.seen].filter(([pid, created]) => sample.procs.get(pid)?.created === created).map(([pid]) => pid)
+    if (!alive.length) return ended
+    await Promise.all(alive.map((pid) => killTree(pid)))
+    ended += alive.length
+    await new Promise((r) => setTimeout(r, 400))
+  }
+  return ended
+}
 
 /** Hides passwords in addresses like postgres://user:password@host and KEY=value secrets in output. */
 export function maskLine(line: string): string {
@@ -229,13 +284,19 @@ function launch(app: AppRef, task: Run['task'], exe: string, args: string[], com
     return `${app.name} could not be started: ${(err as Error).message}`
   }
   if (!child.pid) return `${app.name} could not be started.`
-  const run: Run = { appId: app.appId, task, child, pid: child.pid, status: task === 'install' ? 'running' : 'starting', command, port: task === 'install' ? null : port, startedAt: new Date(), endedAt: null, exitCode: null, stopRequested: false, lines: [], lineCount: 0, exposure: 'unknown', actorId, ready: false, health: 'unknown', healthNote: null, healthFails: 0, secrets: settings.secrets }
+  const run: Run = { appId: app.appId, task, child, pid: child.pid, status: task === 'install' ? 'running' : 'starting', command, port: task === 'install' ? null : port, startedAt: new Date(), endedAt: null, exitCode: null, stopRequested: false, lines: [], lineCount: 0, exposure: 'unknown', actorId, ready: false, health: 'unknown', healthNote: null, healthFails: 0, secrets: settings.secrets, seen: new Map() }
   runs.set(app.appId, run)
+  startTracking()
   const out = { text: '' }
   const err = { text: '' }
   child.stdout?.setEncoding('utf8').on('data', (c: string) => addOutput(run, c, out))
   child.stderr?.setEncoding('utf8').on('data', (c: string) => addOutput(run, c, err))
   child.once('exit', (code) => {
+    // Stopped by itself (or its first program ended): whatever it left running is ended too.
+    if (!run.stopRequested)
+      void endLeftovers(run).then((n) => {
+        if (n) pushLine(run, `[DDCC] Ended ${n} program(s) ${app.name} left running.`)
+      })
     if (out.text) pushLine(run, out.text)
     if (err.text) pushLine(run, err.text)
     run.endedAt = new Date()
@@ -273,6 +334,7 @@ async function watchReady(run: Run): Promise<void> {
       run.exposure = exposureOf(addrs)
       run.status = 'running'
       run.ready = true
+      void freshProcesses().then((sm) => remember(run, sm))
       pushLine(run, run.exposure === 'network' ? `[DDCC] Warning: port ${run.port} listens on ${addrs.join(', ')} – other devices on your network may reach it if Windows Firewall allows. Set the app to listen on 127.0.0.1.` : `[DDCC] Ready on http://127.0.0.1:${run.port} (this computer only).`)
       return
     }
@@ -296,22 +358,25 @@ async function stopAppAs(appId: string, actorId: string): Promise<ActionResult> 
   run.stopRequested = true
   run.actorId = actorId
   run.status = 'stopping'
+  remember(run, await freshProcesses())
   await killTree(run.pid)
   // Wait (briefly) until it is really gone, so "Stopped" on screen is true.
   for (let i = 0; i < 40 && run.endedAt === null; i++) await new Promise((r) => setTimeout(r, 250))
+  await endLeftovers(run)
   return run.endedAt ? { ok: true } : { ok: false, error: 'The app did not stop within 10 seconds.' }
 }
 
 export async function stopAllApps(): Promise<void> {
-  await Promise.all(
-    [...runs.values()]
-      .filter((r) => r.status === 'starting' || r.status === 'running')
-      .map(async (r) => {
-        r.stopRequested = true
-        r.status = 'stopping'
-        await killTree(r.pid)
-      })
-  )
+  const active = [...runs.values()].filter((r) => r.status === 'starting' || r.status === 'running')
+  if (!active.length) return
+  for (const r of active) {
+    r.stopRequested = true
+    r.status = 'stopping'
+  }
+  const sample = await freshProcesses()
+  active.forEach((r) => remember(r, sample))
+  await Promise.all(active.map((r) => killTree(r.pid)))
+  for (const r of active) await endLeftovers(r)
 }
 
 function view(run: Run | undefined, appId: string, settings?: { healthPath: string | null; restartOnCrash: boolean }): RunningApp {

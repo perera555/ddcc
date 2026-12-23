@@ -5921,6 +5921,102 @@ async function smokeTestLayout(win: BrowserWindow): Promise<string[]> {
   return failures
 }
 
+/** Phase 6 fix: nothing an app started keeps running after Stop – also when its first program ended (orphaned workers). */
+async function smokeTestOrphans(win: BrowserWindow): Promise<string[]> {
+  const failures: string[] = []
+  const call = (channel: string, req?: unknown): Promise<any> =>
+    win.webContents.executeJavaScript(`window.ddcc.invoke(${JSON.stringify(channel)}, ${JSON.stringify(req ?? null)})`)
+  const expect = (cond: boolean, msg: string): void => {
+    if (!cond) failures.push(msg)
+  }
+  if (process.platform !== 'win32') {
+    console.log('SMOKE_ORPHANS ok')
+    return []
+  }
+  const fs = await import('node:fs')
+  const net = await import('node:net')
+  const { execFileSync } = await import('node:child_process')
+  const { tmpdir } = await import('node:os')
+  const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms))
+  const tag = `ddccorph${process.pid}`
+  const base = join(tmpdir(), `ddcc-orphans-${process.pid}`)
+  fs.rmSync(base, { recursive: true, force: true })
+  const ps = join(process.env['SystemRoot'] ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+  /** Processes whose command line contains the tag (only this test's programs). */
+  const alive = (): number[] =>
+    execFileSync(ps, ['-NoProfile', '-NonInteractive', '-Command', `Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*${tag}*' -and $_.Name -eq 'node.exe' } | ForEach-Object { $_.ProcessId }`], { encoding: 'utf8', windowsHide: true })
+      .split(/\s+/)
+      .filter(Boolean)
+      .map(Number)
+  const freePort = (): Promise<number> =>
+    new Promise((resolve) => {
+      const srv = net.createServer().listen(0, '127.0.0.1', () => {
+        const p = (srv.address() as { port: number }).port
+        srv.close(() => resolve(p))
+      })
+    })
+  const appIds: string[] = []
+  try {
+    // A: launcher starts a worker that serves the port, then ends after 4 s (the worker is left without its parent).
+    const a = join(base, 'leaves-worker')
+    fs.mkdirSync(a, { recursive: true })
+    fs.writeFileSync(join(a, 'package.json'), JSON.stringify({ name: 'leaves-worker', scripts: { start: `node launcher-${tag}.js` } }))
+    fs.writeFileSync(join(a, `launcher-${tag}.js`), `const { spawn } = require('child_process')\nspawn(process.execPath, [__dirname + '/worker-${tag}.js'], { stdio: 'ignore', env: process.env, detached: true }).unref()\nsetTimeout(() => process.exit(0), 4000)\n`)
+    fs.writeFileSync(join(a, `worker-${tag}.js`), "require('http').createServer((q, s) => s.end('ok')).listen(Number(process.env.PORT), '127.0.0.1')\n")
+    // B: a worker tree that stays; stopped right after starting (the moment a starting program could slip through).
+    const b = join(base, 'quick-stop')
+    fs.mkdirSync(b, { recursive: true })
+    fs.writeFileSync(join(b, 'package.json'), JSON.stringify({ name: 'quick-stop', scripts: { start: `node main-${tag}.js` } }))
+    fs.writeFileSync(join(b, `main-${tag}.js`), `const { spawn } = require('child_process')\nspawn(process.execPath, [__dirname + '/sub-${tag}.js'], { stdio: 'ignore', detached: true }).unref()\nrequire('http').createServer((q, s) => s.end('ok')).listen(Number(process.env.PORT), '127.0.0.1')\n`)
+    fs.writeFileSync(join(b, `sub-${tag}.js`), 'setInterval(() => {}, 1000)\n')
+
+    await call('auth:logout')
+    await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+    const prep = async (path: string, name: string): Promise<string> => {
+      const pid = (await call('projects:add', { path, name })).data?.id
+      const app = (await call('projects:detail', { id: pid })).data.apps[0]
+      await call('projects:updateApp', { id: app.id, name: app.name, role: app.role, port: await freePort(), startOrder: 0, startScript: 'start', buildScript: null, ownsMigrations: false, needs: [] })
+      await call('projects:approveCommands', { id: app.id, approve: true })
+      appIds.push(app.id)
+      return app.id
+    }
+    const idA = await prep(a, 'Orphans A')
+    const idB = await prep(b, 'Orphans B')
+    const status = async (id: string): Promise<string> => (await call('runner:status', { appIds: [id] })).data?.[0]?.status
+
+    expect((await call('runner:start', { appId: idA })).data?.ok, 'A did not start')
+    let st = ''
+    for (let i = 0; i < 60 && st !== 'running'; i++) {
+      await sleep(250)
+      st = await status(idA)
+    }
+    expect(alive().length >= 2, `A: launcher and worker not both running: ${alive().length}`)
+    // The launcher ends by itself; the worker it left must be ended too.
+    for (let i = 0; i < 60 && alive().some(Boolean); i++) await sleep(500)
+    const leftA = alive()
+    expect(leftA.length === 0, `A: ${leftA.length} program(s) left running after the app ended (${leftA.join(', ')})`)
+
+    for (let round = 0; round < 3; round++) {
+      expect((await call('runner:start', { appId: idB })).data?.ok, `B did not start (round ${round})`)
+      await sleep(round * 400)
+      await call('runner:stop', { appId: idB })
+      await sleep(800)
+      const leftB = alive()
+      expect(leftB.length === 0, `B round ${round}: ${leftB.length} program(s) left running after Stop`)
+      if (leftB.length) execFileSync(ps, ['-NoProfile', '-Command', `Stop-Process -Id ${leftB.join(',')} -Force`], { windowsHide: true })
+    }
+  } finally {
+    for (const id of appIds) await call('runner:stop', { appId: id }).catch(() => undefined)
+    const left = alive()
+    if (left.length) execFileSync(ps, ['-NoProfile', '-Command', `Stop-Process -Id ${left.join(',')} -Force`], { windowsHide: true })
+    await call('auth:logout')
+    await sleep(500)
+    fs.rmSync(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 })
+  }
+  console.log(`SMOKE_ORPHANS ${failures.length ? 'issues' : 'ok'}`)
+  return failures
+}
+
 /** Phase 4 step 4: loading project data (SQL files, Prisma migrations) with preview and approval. */
 async function smokeTestProjectData(win: BrowserWindow): Promise<string[]> {
   const failures: string[] = []
@@ -8121,6 +8217,7 @@ async function smokeTestDatabase(win: BrowserWindow): Promise<string[]> {
   if (restarted.state === 'running' && want('GitTag')) failures.push(...(await smokeTestGitTag(win)).map((f) => `git tag: ${f}`))
   if (restarted.state === 'running' && want('DeployPlan')) failures.push(...(await smokeTestDeployPlan(win)).map((f) => `deploy plan: ${f}`))
   if (restarted.state === 'running' && want('Layout')) failures.push(...(await smokeTestLayout(win)).map((f) => `layout: ${f}`))
+  if (restarted.state === 'running' && want('Orphans')) failures.push(...(await smokeTestOrphans(win)).map((f) => `orphans: ${f}`))
   if (restarted.state === 'running' && want('Computer')) failures.push(...(await smokeTestComputer(win)).map((f) => `computer: ${f}`))
   if (restarted.state === 'running' && want('OneClick')) failures.push(...(await smokeTestOneClick(win)).map((f) => `one-click setup: ${f}`))
   if (restarted.state === 'running' && want('Readiness')) failures.push(...(await smokeTestReadiness(win)).map((f) => `readiness: ${f}`))

@@ -17,6 +17,8 @@ export interface ProcInfo {
   memory: number
   /** kernel + user time, in 100-nanosecond units */
   cpuTime: number
+  /** when Windows started it (ms since 1970); with the pid it names one process, even after the pid is reused */
+  created: number
 }
 
 export interface Sample {
@@ -30,7 +32,7 @@ let last: Sample | null = null
 let pending: Promise<Sample> | null = null
 
 const SCRIPT =
-  'Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name,WorkingSetSize,KernelModeTime,UserModeTime | ConvertTo-Json -Compress'
+  'Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name,WorkingSetSize,KernelModeTime,UserModeTime,@{n=\'Created\';e={[long](($_.CreationDate.ToUniversalTime() - [datetime]\'1970-01-01\').TotalMilliseconds)}} | ConvertTo-Json -Compress'
 
 function readProcesses(): Promise<Sample> {
   const exe = join(process.env['SystemRoot'] ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
@@ -46,7 +48,7 @@ function readProcesses(): Promise<Sample> {
         for (const p of list) {
           const pid = Number(p['ProcessId'])
           if (!Number.isFinite(pid)) continue
-          procs.set(pid, { pid, name: String(p['Name'] ?? '?').slice(0, 80), ppid: Number(p['ParentProcessId']) || 0, memory: Number(p['WorkingSetSize']) || 0, cpuTime: (Number(p['KernelModeTime']) || 0) + (Number(p['UserModeTime']) || 0) })
+          procs.set(pid, { pid, name: String(p['Name'] ?? '?').slice(0, 80), ppid: Number(p['ParentProcessId']) || 0, memory: Number(p['WorkingSetSize']) || 0, cpuTime: (Number(p['KernelModeTime']) || 0) + (Number(p['UserModeTime']) || 0), created: Number(p['Created']) || 0 })
         }
         resolve({ at, procs, error: null })
       } catch {
@@ -54,6 +56,13 @@ function readProcesses(): Promise<Sample> {
       }
     })
   })
+}
+
+/** A new reading now (used when stopping apps, where an old reading could miss a just-started process). */
+export async function freshProcesses(): Promise<Sample> {
+  const s = await readProcesses()
+  if (!s.error) last = s
+  return s
 }
 
 /** The latest reading (at most a few seconds old); concurrent callers share one reading. */
