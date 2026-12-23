@@ -5,6 +5,7 @@ import type { GitCommitWarning, GitHubAccount, GitProjectView, GitRepoView } fro
 import type { InstallPlan, ProjectRun, ProjectStepState, RunningApp } from '../../../shared/runner'
 import type { ProjectReadiness, SettingSource } from '../../../shared/readiness'
 import type { MariaInstallPlan } from '../../../shared/mariadb'
+import { DEPLOY_TARGETS, type DeployTargetKey, type ProjectDeployPlan } from '../../../shared/deploy'
 import { callBackend } from '../lib/backend'
 import { FixDialog } from './SystemPanel'
 
@@ -159,6 +160,7 @@ export default function ProjectDetailsDialog(props: { id: string; onClose: () =>
             <DataSection projectId={props.id} />
             <CodeSection projectId={props.id} />
             {d.canApprove && <GitSection projectId={props.id} />}
+            {d.canApprove && <DeploySection projectId={props.id} />}
           </div>
         )}
       </div>
@@ -1675,6 +1677,123 @@ function CommitBox(props: { projectId: string; repo: GitRepoView; onDone: () => 
         </p>
       )}
     </div>
+  )
+}
+
+const FIT_STYLE = { good: 'border-emerald-700 bg-emerald-950/40 text-emerald-200', changes: 'border-amber-700 bg-amber-950/30 text-amber-200', no: 'border-slate-700 bg-slate-900/40 text-slate-500' } as const
+const FIT_TEXT = { good: 'Suits it', changes: 'Possible with changes', no: 'Does not suit it' } as const
+
+/** Phase 13 step 1: where each app could be published, and the provider facts – shown before anything is deployed. */
+function DeploySection(props: { projectId: string }) {
+  const [plan, setPlan] = useState<ProjectDeployPlan | null>(null)
+  const [open, setOpen] = useState<{ appId: string; key: DeployTargetKey } | null>(null)
+  useEffect(() => {
+    void callBackend('deploy:plan', { projectId: props.projectId }).then((r) => {
+      if (r.ok) setPlan(r.data)
+    })
+  }, [props.projectId])
+  if (!plan) return null
+  return (
+    <section className="rounded-lg border border-slate-700 bg-slate-900/40 p-4" data-testid="deploy-section">
+      <h4 className="mb-1 text-sm font-semibold">Publish online</h4>
+      <p className="mb-3 text-xs text-slate-400">
+        Optional. What each app needs from a public host and which hosts suit it. Nothing is built, uploaded or paid for here; DDCC never subscribes to a paid plan and never opens this computer to the internet. Facts are
+        the providers&apos; published terms with the date they were read – confirm on the linked pages before relying on them.
+      </p>
+      {plan.apps.length === 0 && <p className="text-xs text-slate-500">This project has no apps.</p>}
+      <div className="space-y-3">
+        {plan.apps.map((a) => {
+          const shown = open?.appId === a.appId ? DEPLOY_TARGETS.find((t) => t.key === open.key) : null
+          const fit = shown ? a.targets.find((t) => t.key === shown.key) : null
+          return (
+            <div key={a.appId} className="rounded-md border border-slate-700/70 bg-slate-950/40 p-3 text-xs" data-testid="deploy-app" data-app={a.name} data-kind={a.kind}>
+              <div className="flex flex-wrap items-baseline gap-2">
+                <span className="font-semibold text-slate-100">{a.name}</span>
+                <span className="text-slate-400">{a.kindText}</span>
+              </div>
+              {(a.buildCommand || a.outputDir) && a.kind !== 'not-web' && (
+                <p className="mt-1 text-slate-500">
+                  {a.buildCommand && (
+                    <>
+                      Build: <span className="font-mono text-slate-300">{a.buildCommand}</span>
+                    </>
+                  )}
+                  {a.outputDir && a.outputDir !== '.' && (
+                    <>
+                      {a.buildCommand ? ' → ' : 'Files: '}
+                      <span className="font-mono text-slate-300">{a.outputDir}</span>
+                    </>
+                  )}
+                </p>
+              )}
+              {a.notes.map((n) => (
+                <p key={n} className="mt-1 text-amber-300" data-testid="deploy-note">
+                  ! {n}
+                </p>
+              ))}
+              {a.kind !== 'not-web' && (
+                <div className="mt-2 flex flex-wrap gap-2">
+                  {a.targets.map((t) => {
+                    const info = DEPLOY_TARGETS.find((x) => x.key === t.key)!
+                    const active = open?.appId === a.appId && open.key === t.key
+                    return (
+                      <button
+                        key={t.key}
+                        className={`rounded-md border px-2 py-1 text-left ${FIT_STYLE[t.fit]} ${active ? 'ring-2 ring-sky-500' : ''}`}
+                        onClick={() => setOpen(active ? null : { appId: a.appId, key: t.key })}
+                        title={t.why}
+                        data-testid="deploy-target"
+                        data-target={t.key}
+                        data-fit={t.fit}
+                      >
+                        <span className="block font-medium">{info.label}</span>
+                        <span className="block text-[11px] opacity-80">
+                          {FIT_TEXT[t.fit]}
+                          {t.connected ? ' · account connected' : ''}
+                        </span>
+                      </button>
+                    )
+                  })}
+                </div>
+              )}
+              {shown && fit && (
+                <dl className="mt-3 grid gap-x-3 gap-y-1.5 rounded-md border border-slate-600 bg-slate-900/70 p-3 md:grid-cols-[11rem_1fr]" data-testid="deploy-facts">
+                  <dt className="text-slate-400">Provider</dt>
+                  <dd className="text-slate-100">{shown.label}</dd>
+                  <dt className="text-slate-400">For this app</dt>
+                  <dd className={fit.fit === 'good' ? 'text-emerald-300' : fit.fit === 'changes' ? 'text-amber-300' : 'text-slate-400'}>
+                    {FIT_TEXT[fit.fit]}: {fit.why}
+                  </dd>
+                  <dt className="text-slate-400">Deployment method</dt>
+                  <dd>{shown.method}</dd>
+                  <dt className="text-slate-400">Costs</dt>
+                  <dd>
+                    {shown.costs}{' '}
+                    {shown.pricingUrl && <span className="font-mono text-sky-300">{shown.pricingUrl}</span>}
+                  </dd>
+                  <dt className="text-slate-400">Free tier</dt>
+                  <dd>{shown.freeTier}</dd>
+                  <dt className="text-slate-400">Storage and bandwidth</dt>
+                  <dd>{shown.limits}</dd>
+                  <dt className="text-slate-400">Commercial use</dt>
+                  <dd>{shown.commercialUse}</dd>
+                  <dt className="text-slate-400">Credentials needed</dt>
+                  <dd>
+                    {shown.credentials} {fit.connected ? <span className="text-emerald-300">(an account is connected)</span> : shown.hostingProvider ? <span className="text-slate-500">(no account connected yet)</span> : null}
+                  </dd>
+                  <dt className="text-slate-400">Not possible there</dt>
+                  <dd>{shown.cannot}</dd>
+                  <dt className="text-slate-400">Terms / limits page</dt>
+                  <dd className="font-mono text-sky-300">{shown.termsUrl || '–'}</dd>
+                  <dt className="text-slate-400">Facts read</dt>
+                  <dd className="text-slate-500">{shown.checked}</dd>
+                </dl>
+              )}
+            </div>
+          )
+        })}
+      </div>
+    </section>
   )
 }
 

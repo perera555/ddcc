@@ -38,6 +38,7 @@ import { resourcesView, startResourceMonitor, stopResourceMonitor } from './reso
 import { saveResourceLimits } from './resources/resource-alerts'
 import { cleanupItems, exportStorageReport, startStorageScan, storageState } from './resources/storage'
 import { branchAction, commitFiles, projectGit, remoteAction, tagAction } from './git/git'
+import { projectDeployPlan } from './deploy/planner'
 import { checkComputer } from './system/computer-check'
 import { mariaInstallPlan, mariaStartStop, mariaStatus, startMaria, startMariaInstall, stopMaria } from './database/mariadb-manager'
 import { autoFillRunSettings, projectReadiness, saveProjectRunSettings } from './projects/readiness'
@@ -5729,6 +5730,109 @@ async function smokeTestGitTag(win: BrowserWindow): Promise<string[]> {
   return failures
 }
 
+/** Phase 13 step 1: deployment planner – kinds, suitable hosts, provider facts before anything is deployed. */
+async function smokeTestDeployPlan(win: BrowserWindow): Promise<string[]> {
+  const failures: string[] = []
+  const call = (channel: string, req?: unknown): Promise<any> =>
+    win.webContents.executeJavaScript(`window.ddcc.invoke(${JSON.stringify(channel)}, ${JSON.stringify(req ?? null)})`)
+  const expect = (cond: boolean, msg: string): void => {
+    if (!cond) failures.push(msg)
+  }
+  const fs = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { DEPLOY_TARGETS } = await import('../shared/deploy')
+  const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms))
+  const base = join(tmpdir(), `ddcc-deployplan-${process.pid}`)
+  fs.rmSync(base, { recursive: true, force: true })
+  const put = (rel: string, data: string): void => {
+    fs.mkdirSync(dirname(join(base, rel)), { recursive: true })
+    fs.writeFileSync(join(base, rel), data)
+  }
+  const pkg = (name: string, deps: Record<string, string>, scripts: Record<string, string> = { build: 'x', start: 'x' }): string => JSON.stringify({ name, scripts, dependencies: deps })
+  const prisma = (await import('./database/client')).getPrisma()
+  let dbId = ''
+  let secretId = ''
+  try {
+    // Provider facts: every field filled, links where a provider has them, and no prices anywhere.
+    for (const t of DEPLOY_TARGETS) {
+      for (const f of ['label', 'method', 'costs', 'freeTier', 'limits', 'commercialUse', 'credentials', 'cannot', 'checked'] as const) expect(String(t[f]).trim().length > 10 || f === 'label', `${t.key}: ${f} empty`)
+      if (t.key !== 'VPS') expect(/^https:\/\//.test(t.pricingUrl) && /^https:\/\//.test(t.termsUrl), `${t.key}: links missing`)
+      expect(!/[$€£¥₹]\s?\d|\d\s?(USD|EUR|GBP|LKR|dollars?|euros?)\b|\b(USD|EUR|GBP|LKR|Rs\.?)\s?\d/i.test(JSON.stringify(t)), `${t.key}: looks like a price`)
+      expect(!/unlimited/i.test(JSON.stringify(t)), `${t.key}: says unlimited`)
+    }
+    put('site/index.html', '<h1>hi</h1>')
+    put('web/package.json', pkg('web', { vite: '5', react: '18' }))
+    put('docs-next/package.json', pkg('docs-next', { next: '15', react: '19' }))
+    put('docs-next/next.config.mjs', "export default { output: 'export' }\n")
+    put('api/package.json', pkg('api', { express: '4' }))
+    put('shop/composer.json', JSON.stringify({ name: 'me/shop', require: { php: '>=8' } }))
+    put('shop/index.php', '<?php echo 1;')
+    put('desk/package.json', pkg('desk', { electron: '30' }))
+
+    await call('auth:logout')
+    await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+    const id = (await call('projects:add', { path: base, name: 'Deploy Plan' })).data?.id
+    expect(!!id, 'project not added')
+    const secret = await prisma.secret.create({ data: { scope: 'smoke', name: `deployplan-${process.pid}`, encryptedValue: new Uint8Array([1]) } })
+    secretId = secret.id
+    dbId = (await prisma.projectDatabase.create({ data: { projectId: id, label: 'Plan DB', database: `deployplan_${process.pid}`, username: 'u', secretId } })).id
+
+    await call('auth:logout')
+    await call('auth:login', { mode: 'user', login: 'expiring', password: 'Us3r-Passw0rd!' })
+    expect(!(await call('deploy:plan', { projectId: id })).ok, 'a user read the deployment plan')
+    await call('auth:logout')
+    await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+
+    const plan = (await call('deploy:plan', { projectId: id })).data
+    const byName = (n: string): any => plan?.apps?.find((a: any) => a.name === n || a.name.startsWith(n))
+    const want: Array<[string, string]> = [
+      ['site', 'static'],
+      ['web', 'static-build'],
+      ['docs-next', 'static-build'],
+      ['api', 'node-server'],
+      ['shop', 'other-server'],
+      ['desk', 'not-web']
+    ]
+    for (const [n, k] of want) expect(byName(n)?.kind === k, `${n}: kind ${byName(n)?.kind} (apps: ${plan?.apps?.map((a: any) => `${a.name}=${a.framework}/${a.kind}`).join(', ')})`)
+    const fit = (n: string, key: string): string => byName(n)?.targets?.find((t: any) => t.key === key)?.fit
+    expect(fit('web', 'CLOUDFLARE_PAGES') === 'good' && fit('web', 'GITHUB_PAGES') === 'good' && fit('web', 'VERCEL') === 'good', 'static build fits wrong')
+    expect(fit('api', 'GITHUB_PAGES') === 'no' && fit('api', 'VERCEL') === 'changes' && fit('api', 'VPS') === 'good', 'node server fits wrong')
+    expect(fit('shop', 'VERCEL') === 'no' && fit('shop', 'NETLIFY') === 'no' && fit('shop', 'VPS') === 'good', 'php fits wrong')
+    expect(byName('desk')?.targets?.every((t: any) => t.fit === 'no'), 'desktop app offered a web host')
+    expect(byName('docs-next')?.outputDir === 'out' && byName('web')?.outputDir === 'dist', 'output folders wrong')
+    expect(plan?.localDatabases?.length === 1 && byName('api')?.notes?.some((n: string) => /cannot reach it/.test(n)) && !byName('web')?.notes?.some((n: string) => /cannot reach it/.test(n)), `database note wrong: ${JSON.stringify(plan?.localDatabases)}`)
+
+    // UI: the section, a target, and the facts shown before anything is deployed.
+    const slug = (await prisma.project.findUniqueOrThrow({ where: { id } })).slug
+    await win.webContents.reload()
+    let ready = false
+    for (let i = 0; i < 360 && !ready; i++) {
+      await sleep(250)
+      ready = await win.webContents.executeJavaScript(`(() => {
+        const tab = [...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'Projects');
+        if (tab && !document.querySelector('[data-testid=projects-panel]')) tab.click();
+        const card = document.querySelector('[data-testid=project-row-${slug}]');
+        if (card && !document.querySelector('[data-testid=project-details]')) card.querySelector('[data-testid=project-open]')?.click();
+        return !!document.querySelector('[data-testid=deploy-app][data-kind=node-server]');
+      })()`)
+    }
+    await win.webContents.executeJavaScript(`document.querySelector('[data-testid=deploy-app][data-kind=static-build] [data-target=VERCEL]').click()`)
+    await sleep(400)
+    const facts: string = await win.webContents.executeJavaScript(`document.querySelector('[data-testid=deploy-facts]')?.textContent ?? ''`)
+    for (const label of ['Deployment method', 'Costs', 'Free tier', 'Storage and bandwidth', 'Commercial use', 'Credentials needed', 'non-commercial', 'vercel.com/pricing']) expect(facts.includes(label), `facts missing "${label}"`)
+    expect((await win.webContents.executeJavaScript(`document.querySelectorAll('[data-testid=deploy-app][data-kind=not-web] [data-testid=deploy-target]').length`)) === 0, 'desktop app shows hosts in the UI')
+    await win.webContents.executeJavaScript(`document.querySelector('[data-testid=deploy-facts]')?.scrollIntoView({ block: 'center' })`)
+    await screenshot(win, 'deploy-plan')
+  } finally {
+    if (dbId) await prisma.projectDatabase.delete({ where: { id: dbId } }).catch(() => undefined)
+    if (secretId) await prisma.secret.delete({ where: { id: secretId } }).catch(() => undefined)
+    await call('auth:logout')
+    fs.rmSync(base, { recursive: true, force: true })
+  }
+  console.log(`SMOKE_DEPLOYPLAN ${failures.length ? 'issues' : 'ok'}`)
+  return failures
+}
+
 /** Phase 4 step 4: loading project data (SQL files, Prisma migrations) with preview and approval. */
 async function smokeTestProjectData(win: BrowserWindow): Promise<string[]> {
   const failures: string[] = []
@@ -7927,6 +8031,7 @@ async function smokeTestDatabase(win: BrowserWindow): Promise<string[]> {
   if (restarted.state === 'running' && want('GitBranch')) failures.push(...(await smokeTestGitBranch(win)).map((f) => `git branch: ${f}`))
   if (restarted.state === 'running' && want('GitSync')) failures.push(...(await smokeTestGitSync(win)).map((f) => `git sync: ${f}`))
   if (restarted.state === 'running' && want('GitTag')) failures.push(...(await smokeTestGitTag(win)).map((f) => `git tag: ${f}`))
+  if (restarted.state === 'running' && want('DeployPlan')) failures.push(...(await smokeTestDeployPlan(win)).map((f) => `deploy plan: ${f}`))
   if (restarted.state === 'running' && want('Computer')) failures.push(...(await smokeTestComputer(win)).map((f) => `computer: ${f}`))
   if (restarted.state === 'running' && want('OneClick')) failures.push(...(await smokeTestOneClick(win)).map((f) => `one-click setup: ${f}`))
   if (restarted.state === 'running' && want('Readiness')) failures.push(...(await smokeTestReadiness(win)).map((f) => `readiness: ${f}`))
@@ -8100,6 +8205,7 @@ function registerHandlers(): void {
   handle('git:branch', (req, { actor }) => branchAction(actor!, req))
   handle('git:remote', (req, { actor }) => remoteAction(actor!, req))
   handle('git:tag', (req, { actor }) => tagAction(actor!, req))
+  handle('deploy:plan', (req, { actor }) => projectDeployPlan(actor!, req))
   handle('runner:stopAll', (_req, { actor }) => stopEverything(actor!))
   handle('security:report', (_req, { actor }) => securityReport(actor!))
   handle('security:audit', (req) => auditLog(req))

@@ -17,7 +17,8 @@ _Last updated: 2026-12-23_
 | 11 – Capacity and resource manager | ✅ All 4 steps done (2026-12-22). Not yet tried with real projects |
 | 9 – GitHub and version control | ✅ All 5 steps done (2026-12-23). Deployment integration comes with Phase 13. Not yet tried against real GitHub with a real token |
 | Setup assistant (user request 2026-12-22; extends Phases 2–4) | ✅ All 4 steps done (2026-12-23) |
-| 5, 10, 13–15, 17 | ⬜ Not started |
+| 13 – Public deployment centre | 🟡 In progress – step 1 of 5 done (2026-12-23) |
+| 5, 10, 14–15, 17 | ⬜ Not started |
 | 18 – Digital Marketing & Promotion Centre (added by the user 2026-12-20; to be done after the security steps) | ⬜ Planned |
 
 ### Setup assistant steps (small pieces) – customers should not have to install anything by hand
@@ -28,6 +29,16 @@ _Last updated: 2026-12-23_
 | 3 | Project ready-to-run (Details › "Ready to run"): programs the apps need (Install button → the same confirmed winget install), database (Create button), packages / approved scripts per app, settings from .env.example. Settings given to the apps as environment variables when DDCC starts them (project files never written): DATABASE_URL, PG…, DB_…, POSTGRES_… from the project database (default on when the project has a DDCC database and no .env of its own; switchable), random values for secret keys (JWT_SECRET, APP_KEY base64:, …) made automatically at import / "Fill in settings automatically", typed values; stored encrypted (DPAPI), never shown again, masked in the app output; system names (PATH, NODE_OPTIONS, …) and DDCC's own (PORT, HOST) refused; audit with names only | ✅ Done – smoke test "READY" |
 | 4a | MariaDB server for MySQL projects (Databases tab): MariaDB 11.8.10 LTS pinned (official archive.mariadb.org, download service as fallback, 60 s stall limit), SHA-256 checked before use (a wrong file is deleted), downloaded only after confirmation (one-time code), unpacked with Windows' tar into DDCC's data folder (no service, no installer), own port 54330 on 127.0.0.1 only, root password random and stored encrypted (set over SQL at first start, never on a command line), root@hostname and the sample "test" database removed; starts and stops with DDCC; audit log | ✅ Done – smoke test "MARIADB" (needs DDCC_MARIADB_ZIP, otherwise skipped) |
 | 4b | MySQL projects: own MariaDB database and login per project (created at import when MariaDB runs; otherwise "Install / Start MariaDB" in Ready to run, then created automatically), readiness and settings (DATABASE_URL mysql://, DB_CONNECTION=mysql, DB_…, MYSQL_…); ProjectDatabase.engine column (migration 20270105000000_database_engine); backups / data loading stay PostgreSQL-only and say so | ✅ Done (2026-12-23) – smoke test "MYSQLPROJECT" (needs DDCC_MARIADB_ZIP). Fixed on the way: "Fill in automatically" saved "database settings off" when a project had no database yet; it now only ever switches them on |
+
+### Phase 13 steps (small pieces) – public deployment centre
+Optional. Before any deployment DDCC shows the provider, method, costs (no prices stored – link to the provider's page), free-tier limits, storage/bandwidth limits, commercial-use rules and the credentials needed. Never subscribes to paid plans, never promises unlimited free hosting, never opens this computer to the internet.
+| # | Step | Status |
+|---|---|---|
+| 1 | Planner (Details › Publish online, administrators): each app's kind (static, built static, full-stack JS, Node server, other server, not a website) from its framework and own settings (Next.js output export, SvelteKit adapter-static, Astro server output), build command and output folder, which hosts suit it (Vercel, Netlify, Cloudflare Pages, GitHub Pages, own VPS: suits / with changes / no, and whether an account is connected), the provider fact sheet with source links and the date the facts were read; warns that a local database cannot be reached by a public site. Read-only | ✅ Done (2026-12-23) – smoke test "DEPLOYPLAN" |
+| 2 | Deploy through Git to a linked Vercel / Netlify / Cloudflare project (push, then follow the deployment through the provider API); deployment history | ⬜ |
+| 3 | Direct upload of a built static folder (Netlify, Cloudflare Pages) after confirmation | ⬜ |
+| 4 | Own VPS / server over SSH (host key confirmed, key stored encrypted) after confirmation | ⬜ |
+| 5 | Websites: "publicly deployed" status and deployment history | ⬜ |
 
 ### Phase 9 steps (small pieces) – GitHub and version control
 Uses the Git already installed on the computer (no paid GitHub account needed). Administrator only. Never overwrites local changes; never force-pushes; repository hooks and settings that would run programs are switched off or refused.
