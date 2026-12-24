@@ -39,6 +39,7 @@ import { saveResourceLimits } from './resources/resource-alerts'
 import { cleanupItems, exportStorageReport, startStorageScan, storageState } from './resources/storage'
 import { branchAction, commitFiles, projectGit, remoteAction, tagAction } from './git/git'
 import { projectDeployPlan } from './deploy/planner'
+import { deployResources, deployView, linkDeploy, prepareDeploy, startDeploy } from './deploy/git-deploy'
 import { checkComputer } from './system/computer-check'
 import { mariaInstallPlan, mariaStartStop, mariaStatus, startMaria, startMariaInstall, stopMaria } from './database/mariadb-manager'
 import { autoFillRunSettings, projectReadiness, saveProjectRunSettings } from './projects/readiness'
@@ -6017,6 +6018,229 @@ async function smokeTestOrphans(win: BrowserWindow): Promise<string[]> {
   return failures
 }
 
+/** Phase 13 step 2: link an app to a hosting project, deploy through Git after confirmation, follow it, history. */
+async function smokeTestDeployGit(win: BrowserWindow): Promise<string[]> {
+  const failures: string[] = []
+  const call = (channel: string, req?: unknown): Promise<any> =>
+    win.webContents.executeJavaScript(`window.ddcc.invoke(${JSON.stringify(channel)}, ${JSON.stringify(req ?? null)})`)
+  const expect = (cond: boolean, msg: string): void => {
+    if (!cond) failures.push(msg)
+  }
+  const js = (code: string): Promise<any> => win.webContents.executeJavaScript(code)
+  const fs = await import('node:fs')
+  const http = await import('node:http')
+  const { pathToFileURL } = await import('node:url')
+  const { execFileSync } = await import('node:child_process')
+  const { tmpdir } = await import('node:os')
+  const { findOnPath } = await import('./core/safe-exec')
+  const gitMod = await import('./git/git')
+  const { setHostingTestRoutes } = await import('./hosting/hosting-api')
+  const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms))
+  const git = findOnPath('git')
+  if (!git) {
+    console.log('SMOKE_DEPLOYGIT issues')
+    return ['git not installed on the test computer']
+  }
+  const base = join(tmpdir(), `ddcc-deploygit-${process.pid}`)
+  fs.rmSync(base, { recursive: true, force: true })
+  const remotes = join(base, 'remotes')
+  const remote = join(remotes, 'shop.git')
+  const repo = join(base, 'shop-web')
+  fs.mkdirSync(remotes, { recursive: true })
+  const g = (cwd: string, ...args: string[]): string =>
+    execFileSync(git, ['-c', 'user.name=T', '-c', 'user.email=t@example.invalid', '-c', 'init.defaultBranch=main', '-c', 'core.hooksPath=NUL', '-c', 'protocol.file.allow=always', ...args], { cwd, encoding: 'utf8', windowsHide: true })
+  const commitIn = (file: string, text: string, msg: string): void => {
+    fs.writeFileSync(join(repo, file), text)
+    g(repo, 'add', '-A')
+    g(repo, 'commit', '-q', '-m', msg)
+  }
+  const rp = (dir: string, ref: string): string => {
+    try {
+      return g(dir, 'rev-parse', '--verify', '--quiet', ref).trim()
+    } catch {
+      return ''
+    }
+  }
+  // Stand-in for the Vercel API: a deployment appears for each commit that reaches main on the "GitHub" remote.
+  const TOKEN = 'vercel_' + 'DeployTest'.repeat(3)
+  const failCommits = new Set<string>()
+  const polls = new Map<string, number>()
+  let authSeen = true
+  const srv = http.createServer((q, s) => {
+    if (q.headers.authorization !== `Bearer ${TOKEN}`) authSeen = false
+    const u = new URL(q.url ?? '/', 'http://x')
+    const json = (o: unknown): void => {
+      s.writeHead(200, { 'Content-Type': 'application/json' })
+      s.end(JSON.stringify(o))
+    }
+    if (u.pathname === '/v2/user') return json({ user: { username: 'deployer' } })
+    if (u.pathname === '/v2/teams') return json({ teams: [] })
+    if (u.pathname === '/v9/projects') return json({ projects: [{ id: 'prj_shop', name: 'shop-web', framework: 'vite' }] })
+    if (u.pathname === '/v9/projects/prj_shop') return json({ id: 'prj_shop', link: { productionBranch: 'main' } })
+    if (u.pathname === '/v6/deployments' && u.searchParams.get('projectId') === 'prj_shop') {
+      const deployments: unknown[] = []
+      for (const branch of ['main', 'dev']) {
+        const sha = rp(remote, `refs/heads/${branch}`)
+        if (!sha) continue
+        const n = (polls.get(sha) ?? 0) + 1
+        polls.set(sha, n)
+        const state = n < 3 ? 'BUILDING' : failCommits.has(sha) ? 'ERROR' : 'READY'
+        deployments.push({ uid: `dpl_${sha.slice(0, 8)}`, url: `shop-web-${sha.slice(0, 6)}.vercel.app`, readyState: state, created: Date.now(), target: branch === 'main' ? 'production' : null, meta: { githubCommitSha: sha, githubCommitRef: branch } })
+      }
+      return json({ deployments })
+    }
+    s.writeHead(404)
+    s.end('{}')
+  })
+  const apiUrl: string = await new Promise((resolve) => srv.listen(0, '127.0.0.1', () => resolve(`http://127.0.0.1:${(srv.address() as { port: number }).port}`)))
+  let connectionId = ''
+  try {
+    g(base, 'init', '-q', '--bare', remote)
+    g(base, 'clone', '-q', remote, repo)
+    fs.writeFileSync(join(repo, 'package.json'), JSON.stringify({ name: 'shop-web', scripts: { build: 'vite build' }, dependencies: { vite: '5', react: '18' } }))
+    g(repo, 'add', '-A')
+    g(repo, 'commit', '-q', '-m', 'Start')
+    g(repo, 'push', '-q', '-u', 'origin', 'main')
+    g(repo, 'remote', 'set-url', 'origin', 'https://github.com/ddcc-deploy/shop.git')
+    gitMod.setGitTestConfig([`url.${pathToFileURL(remotes).href}/.insteadOf=https://github.com/ddcc-deploy/`, 'protocol.file.allow=always'])
+    setHostingTestRoutes({ VERCEL: apiUrl })
+
+    await call('auth:logout')
+    await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+    const projectId = (await call('projects:add', { path: repo, name: 'Shop Web' })).data?.id
+    const appId = (await call('projects:detail', { id: projectId })).data?.apps?.[0]?.id
+    connectionId = (await call('hosting:add', { provider: 'VERCEL', token: TOKEN, label: 'Deploy test Vercel' })).data?.connection?.id ?? ''
+    expect(!!appId && !!connectionId, 'setup failed')
+
+    await call('auth:logout')
+    await call('auth:login', { mode: 'user', login: 'expiring', password: 'Us3r-Passw0rd!' })
+    for (const ch of ['deploy:resources', 'deploy:link', 'deploy:view', 'deploy:prepare', 'deploy:start']) expect(!(await call(ch, { appId, projectId, connectionId, target: 'VERCEL' })).ok, `a user could call ${ch}`)
+    await call('auth:logout')
+    await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+
+    const res = (await call('deploy:resources', { connectionId, target: 'VERCEL' })).data
+    expect(res?.ok && res.resources?.[0]?.id === ':prj_shop', `resources: ${JSON.stringify(res)}`)
+    expect(!(await call('deploy:resources', { connectionId, target: 'NETLIFY' })).data?.ok, 'a Vercel token was used for Netlify')
+    expect(!(await call('deploy:link', { appId, target: 'VERCEL', connectionId, resourceId: ':prj_other' })).data?.ok, 'linked a project the token cannot see')
+    expect(!(await call('deploy:prepare', { appId })).data?.ok, 'prepared without a link')
+    const ln = (await call('deploy:link', { appId, target: 'VERCEL', connectionId, resourceId: ':prj_shop' })).data
+    expect(ln?.ok, `link failed: ${JSON.stringify(ln)}`)
+    let view = (await call('deploy:view', { projectId })).data?.find((v: any) => v.appId === appId)
+    expect(view?.link?.resourceName === 'shop-web' && view.link.productionBranch === 'main' && !JSON.stringify(view).includes(TOKEN), `link view wrong: ${JSON.stringify(view?.link)}`)
+
+    const waitState = async (want: RegExp): Promise<any> => {
+      let h: any = null
+      for (let i = 0; i < 120 && !want.test(h?.state ?? ''); i++) {
+        await sleep(250)
+        h = (await call('deploy:view', { projectId })).data?.find((v: any) => v.appId === appId)?.history?.[0]
+      }
+      return h
+    }
+
+    // 1. Production deployment: confirm, push, follow until ready.
+    commitIn('a.txt', 'one\n', 'Feature one')
+    const p1 = (await call('deploy:prepare', { appId })).data
+    expect(p1?.ok && p1.prep.production === true && p1.prep.toPush === 1 && p1.prep.branch === 'main' && p1.prep.remote === 'origin', `prepare wrong: ${JSON.stringify(p1)}`)
+    expect(!(await call('deploy:start', { token: p1.prep.token, acceptTerms: false })).data?.ok, 'started without accepting the terms')
+    expect(!(await call('deploy:start', { token: 'made-up', acceptTerms: true })).data?.ok, 'started with a made-up token')
+    expect(rp(remote, 'refs/heads/main') !== rp(repo, 'HEAD'), 'pushed before confirmation')
+    const s1 = (await call('deploy:start', { token: p1.prep.token, acceptTerms: true })).data
+    expect(s1?.ok && s1.deployment.state === 'pushing', `start wrong: ${JSON.stringify(s1)}`)
+    expect(!(await call('deploy:start', { token: p1.prep.token, acceptTerms: true })).data?.ok, 'the same confirmation was used twice')
+    const h1 = await waitState(/ready|error|timeout|unknown/)
+    expect(h1?.state === 'ready' && h1.production && /^https:\/\/shop-web-/.test(h1.url ?? '') && /Live/.test(h1.message ?? '') && rp(remote, 'refs/heads/main') === rp(repo, 'HEAD'), `deployment 1: ${JSON.stringify(h1)}`)
+
+    // 2. A failing build is reported as failed.
+    commitIn('b.txt', 'two\n', 'Broken')
+    failCommits.add(rp(repo, 'HEAD'))
+    const p2 = (await call('deploy:prepare', { appId })).data
+    await call('deploy:start', { token: p2.prep.token, acceptTerms: true })
+    const h2 = await waitState(/ready|error|timeout|unknown/)
+    expect(h2?.state === 'error' && /failed/.test(h2.message ?? ''), `failed build not reported: ${JSON.stringify(h2)}`)
+
+    // 3. The repository changed after confirming: refused, nothing pushed.
+    commitIn('c.txt', 'three\n', 'Three')
+    const p3 = (await call('deploy:prepare', { appId })).data
+    commitIn('d.txt', 'four\n', 'Four')
+    const s3 = (await call('deploy:start', { token: p3.prep.token, acceptTerms: true })).data
+    expect(!s3?.ok && /changed/.test(s3?.error ?? '') && rp(remote, 'refs/heads/main') !== rp(repo, 'HEAD'), `changed repository not refused: ${JSON.stringify(s3)}`)
+
+    // 4. Another branch: the confirmation says preview, not production.
+    g(repo, 'switch', '-q', '-c', 'dev')
+    const p4 = (await call('deploy:prepare', { appId })).data
+    expect(p4?.ok && p4.prep.production === false && p4.prep.toPush === null && p4.prep.warnings.some((w: string) => /preview/.test(w)), `preview not explained: ${JSON.stringify(p4)}`)
+    g(repo, 'switch', '-q', 'main')
+
+    // 5. A deployment left "in progress" by an earlier DDCC run is marked as not followed.
+    const prisma = (await import('./database/client')).getPrisma()
+    const stale = await prisma.deployment.create({ data: { appId, target: 'VERCEL', resourceName: 'shop-web', branch: 'main', commit: 'abc1234', state: 'building', createdAt: new Date(Date.now() - 3600_000) } })
+    view = (await call('deploy:view', { projectId })).data?.find((v: any) => v.appId === appId)
+    expect(view?.history?.find((h: any) => h.id === stale.id)?.state === 'unknown', 'stale deployment not marked')
+    expect(authSeen, 'the API was called without the token')
+    const audits = await prisma.auditLog.count({ where: { action: { in: ['deploy.linked', 'deploy.started', 'deploy.finished'] }, targetId: appId } })
+    expect(audits === 5, `deploy audit count ${audits}`)
+
+    // 6. UI: Publish online → Deploy… → facts and confirmation → Deploy now → Ready.
+    const slug = (await prisma.project.findUniqueOrThrow({ where: { id: projectId } })).slug
+    await win.webContents.reload()
+    let ready = false
+    for (let i = 0; i < 360 && !ready; i++) {
+      await sleep(250)
+      ready = await js(`(() => {
+        const tab = [...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'Projects');
+        if (tab && !document.querySelector('[data-testid=projects-panel]')) tab.click();
+        const card = document.querySelector('[data-testid=project-row-${slug}]');
+        if (card && !document.querySelector('[data-testid=project-details]')) card.querySelector('[data-testid=project-open]')?.click();
+        return !!document.querySelector('[data-testid=deploy-prepare]');
+      })()`)
+    }
+    await js(`document.querySelector('[data-testid=detail-tab-publish]').click()`)
+    await js(`document.querySelector('[data-testid=deploy-prepare]').click()`)
+    let confirmText = ''
+    for (let i = 0; i < 40 && !confirmText; i++) {
+      await sleep(250)
+      confirmText = await js(`document.querySelector('[data-testid=deploy-confirm]')?.textContent ?? ''`)
+    }
+    expect(/production \(the live site\)/.test(confirmText) && /Commercial use/.test(confirmText) && /non-commercial/.test(confirmText) && /vercel\.com\/pricing/.test(confirmText), `confirmation text: ${confirmText.slice(0, 300)}`)
+    expect(await js(`document.querySelector('[data-testid=deploy-start]').disabled`), 'Deploy now enabled before accepting')
+    await js(`document.querySelector('[data-testid=deploy-accept]').click()`)
+    await sleep(200)
+    await screenshot(win, 'deploy-confirm')
+    const rowsBefore: number = await js(`document.querySelectorAll('[data-testid=deploy-row]').length`)
+    await js(`document.querySelector('[data-testid=deploy-start]').click()`)
+    let top = ''
+    for (let i = 0; i < 160 && !/ready|error|timeout/.test(top); i++) {
+      await sleep(250)
+      top = await js(`document.querySelectorAll('[data-testid=deploy-row]').length > ${rowsBefore} ? document.querySelector('[data-testid=deploy-row]').dataset.state : ''`)
+    }
+    expect(top === 'ready' && rp(remote, 'refs/heads/main') === rp(repo, 'HEAD'), `UI deployment: ${top}`)
+    await js(`document.querySelector('[data-testid=deploy-history]')?.scrollIntoView({ block: 'center' })`)
+    await screenshot(win, 'deploy-history')
+  } finally {
+    gitMod.setGitTestConfig([])
+    setHostingTestRoutes(null)
+    if (connectionId) await call('hosting:remove', { id: connectionId, confirm: true }).catch(() => undefined)
+    await call('auth:logout')
+    srv.close()
+    const unlock = (dir: string): void => {
+      for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+        const f = join(dir, e.name)
+        if (e.isDirectory()) unlock(f)
+        else fs.chmodSync(f, 0o666)
+      }
+    }
+    try {
+      await sleep(500)
+      unlock(base)
+      fs.rmSync(base, { recursive: true, force: true, maxRetries: 20, retryDelay: 500 })
+    } catch (e) {
+      console.log(`deploy git: test folder not removed: ${(e as Error).message}`)
+    }
+  }
+  console.log(`SMOKE_DEPLOYGIT ${failures.length ? 'issues' : 'ok'}`)
+  return failures
+}
+
 /** Phase 4 step 4: loading project data (SQL files, Prisma migrations) with preview and approval. */
 async function smokeTestProjectData(win: BrowserWindow): Promise<string[]> {
   const failures: string[] = []
@@ -8218,6 +8442,7 @@ async function smokeTestDatabase(win: BrowserWindow): Promise<string[]> {
   if (restarted.state === 'running' && want('DeployPlan')) failures.push(...(await smokeTestDeployPlan(win)).map((f) => `deploy plan: ${f}`))
   if (restarted.state === 'running' && want('Layout')) failures.push(...(await smokeTestLayout(win)).map((f) => `layout: ${f}`))
   if (restarted.state === 'running' && want('Orphans')) failures.push(...(await smokeTestOrphans(win)).map((f) => `orphans: ${f}`))
+  if (restarted.state === 'running' && want('DeployGit')) failures.push(...(await smokeTestDeployGit(win)).map((f) => `deploy git: ${f}`))
   if (restarted.state === 'running' && want('Computer')) failures.push(...(await smokeTestComputer(win)).map((f) => `computer: ${f}`))
   if (restarted.state === 'running' && want('OneClick')) failures.push(...(await smokeTestOneClick(win)).map((f) => `one-click setup: ${f}`))
   if (restarted.state === 'running' && want('Readiness')) failures.push(...(await smokeTestReadiness(win)).map((f) => `readiness: ${f}`))
@@ -8392,6 +8617,11 @@ function registerHandlers(): void {
   handle('git:remote', (req, { actor }) => remoteAction(actor!, req))
   handle('git:tag', (req, { actor }) => tagAction(actor!, req))
   handle('deploy:plan', (req, { actor }) => projectDeployPlan(actor!, req))
+  handle('deploy:resources', (req, { actor }) => deployResources(actor!, req))
+  handle('deploy:link', (req, { actor }) => linkDeploy(actor!, req))
+  handle('deploy:view', (req, { actor }) => deployView(actor!, req))
+  handle('deploy:prepare', (req, { actor }) => prepareDeploy(actor!, req))
+  handle('deploy:start', (req, { actor }) => startDeploy(actor!, req))
   handle('runner:stopAll', (_req, { actor }) => stopEverything(actor!))
   handle('security:report', (_req, { actor }) => securityReport(actor!))
   handle('security:audit', (req) => auditLog(req))

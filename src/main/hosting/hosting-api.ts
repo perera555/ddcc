@@ -236,3 +236,95 @@ export async function resourceFacts(provider: HostingProviderKey, token: string,
   }
   return { facts, hits }
 }
+
+// ---- Phase 13 step 2: deployments (read-only) ----
+
+export type DeployProviderTarget = 'VERCEL' | 'NETLIFY' | 'CLOUDFLARE_PAGES' | 'GITHUB_PAGES'
+export type RemoteDeployState = 'queued' | 'building' | 'ready' | 'error' | 'canceled'
+
+export interface RemoteDeployment {
+  id: string
+  /** full commit hash the provider built ('' when it does not say) */
+  commit: string
+  branch: string | null
+  state: RemoteDeployState
+  url: string | null
+  production: boolean
+  createdAt: string | null
+  message: string | null
+}
+
+export const providerOf = (t: DeployProviderTarget): HostingProviderKey => (t === 'CLOUDFLARE_PAGES' ? 'CLOUDFLARE' : t === 'GITHUB_PAGES' ? 'GITHUB' : t)
+
+const teamQuery = (id: string): { team: string; project: string } => {
+  const i = id.indexOf(':')
+  return i < 0 ? { team: '', project: id } : { team: id.slice(0, i), project: id.slice(i + 1) }
+}
+const enc = encodeURIComponent
+
+/** The projects a token can deploy to: Vercel projects, Netlify sites, Cloudflare Pages projects, GitHub repositories. */
+export async function listDeployResources(target: DeployProviderTarget, token: string): Promise<HostingResource[]> {
+  if (target === 'CLOUDFLARE_PAGES') {
+    const accounts = await apiGet<{ result?: Array<{ id: string; name: string }> }>('CLOUDFLARE', token, '/client/v4/accounts?per_page=50')
+    const out: HostingResource[] = []
+    for (const a of accounts.result ?? []) {
+      const r = await apiGet<{ result?: Array<{ name: string; subdomain?: string; production_branch?: string }> }>('CLOUDFLARE', token, `/client/v4/accounts/${enc(a.id)}/pages/projects`).catch(() => ({ result: [] }))
+      for (const p of r.result ?? []) out.push({ id: `${a.id}:${p.name}`, name: p.name, detail: `${a.name}${p.production_branch ? ` · production branch ${p.production_branch}` : ''}`, url: p.subdomain ? `https://${p.subdomain}` : null })
+    }
+    return out
+  }
+  return (await listResources(providerOf(target), token)).resources
+}
+
+/** The branch the provider publishes as production (null when it does not say or Pages is off). */
+export async function productionBranchOf(target: DeployProviderTarget, token: string, id: string): Promise<string | null> {
+  try {
+    if (target === 'VERCEL') {
+      const { team, project } = teamQuery(id)
+      const r = await apiGet<{ link?: { productionBranch?: string } }>('VERCEL', token, `/v9/projects/${enc(project)}${team ? `?teamId=${enc(team)}` : ''}`)
+      return r.link?.productionBranch ?? null
+    }
+    if (target === 'NETLIFY') {
+      const r = await apiGet<{ build_settings?: { repo_branch?: string } }>('NETLIFY', token, `/api/v1/sites/${enc(id)}`)
+      return r.build_settings?.repo_branch ?? null
+    }
+    if (target === 'CLOUDFLARE_PAGES') {
+      const { team: acc, project } = teamQuery(id)
+      const r = await apiGet<{ result?: { production_branch?: string } }>('CLOUDFLARE', token, `/client/v4/accounts/${enc(acc)}/pages/projects/${enc(project)}`)
+      return r.result?.production_branch ?? null
+    }
+    const r = await apiGet<{ source?: { branch?: string } }>('GITHUB', token, `/repos/${id.split('/').map(enc).join('/')}/pages`)
+    return r.source?.branch ?? null
+  } catch {
+    return null
+  }
+}
+
+const VERCEL_STATE: Record<string, RemoteDeployState> = { READY: 'ready', ERROR: 'error', CANCELED: 'canceled', QUEUED: 'queued', INITIALIZING: 'queued', BUILDING: 'building' }
+const NETLIFY_STATE = (s: string): RemoteDeployState => (s === 'ready' ? 'ready' : s === 'error' || s === 'rejected' ? 'error' : s === 'new' || s === 'enqueued' || s === 'pending_review' ? 'queued' : 'building')
+
+/** The latest deployments of a linked project, newest first. */
+export async function recentDeployments(target: DeployProviderTarget, token: string, id: string): Promise<RemoteDeployment[]> {
+  if (target === 'VERCEL') {
+    const { team, project } = teamQuery(id)
+    const r = await apiGet<{ deployments?: Array<{ uid: string; url?: string; state?: string; readyState?: string; created?: number; target?: string | null; meta?: Record<string, string> }> }>('VERCEL', token, `/v6/deployments?projectId=${enc(project)}&limit=10${team ? `&teamId=${enc(team)}` : ''}`)
+    return (r.deployments ?? []).map((d) => ({ id: d.uid, commit: d.meta?.['githubCommitSha'] ?? d.meta?.['gitlabCommitSha'] ?? '', branch: d.meta?.['githubCommitRef'] ?? null, state: VERCEL_STATE[d.readyState ?? d.state ?? ''] ?? 'building', url: d.url ? `https://${d.url}` : null, production: d.target === 'production', createdAt: d.created ? new Date(d.created).toISOString() : null, message: null }))
+  }
+  if (target === 'NETLIFY') {
+    const r = await apiGet<Array<{ id: string; commit_ref?: string | null; branch?: string; state?: string; deploy_ssl_url?: string; created_at?: string; context?: string; error_message?: string | null }>>('NETLIFY', token, `/api/v1/sites/${enc(id)}/deploys?per_page=10`)
+    return r.map((d) => ({ id: d.id, commit: d.commit_ref ?? '', branch: d.branch ?? null, state: NETLIFY_STATE(d.state ?? ''), url: d.deploy_ssl_url ?? null, production: d.context === 'production', createdAt: d.created_at ?? null, message: d.error_message ?? null }))
+  }
+  if (target === 'CLOUDFLARE_PAGES') {
+    const { team: acc, project } = teamQuery(id)
+    const r = await apiGet<{ result?: Array<{ id: string; url?: string; environment?: string; created_on?: string; deployment_trigger?: { metadata?: { branch?: string; commit_hash?: string } }; latest_stage?: { name?: string; status?: string } }> }>('CLOUDFLARE', token, `/client/v4/accounts/${enc(acc)}/pages/projects/${enc(project)}/deployments`)
+    return (r.result ?? []).slice(0, 10).map((d) => {
+      const st = d.latest_stage?.status ?? ''
+      const state: RemoteDeployState = st === 'failure' ? 'error' : st === 'canceled' ? 'canceled' : st === 'success' && d.latest_stage?.name === 'deploy' ? 'ready' : st === 'idle' ? 'queued' : 'building'
+      return { id: d.id, commit: d.deployment_trigger?.metadata?.commit_hash ?? '', branch: d.deployment_trigger?.metadata?.branch ?? null, state, url: d.url ?? null, production: d.environment === 'production', createdAt: d.created_on ?? null, message: null }
+    })
+  }
+  const repo = id.split('/').map(enc).join('/')
+  const site = await apiGet<{ html_url?: string }>('GITHUB', token, `/repos/${repo}/pages`).catch(() => ({ html_url: undefined }))
+  const r = await apiGet<Array<{ url?: string; status?: string; commit?: string; created_at?: string; error?: { message?: string | null } }>>('GITHUB', token, `/repos/${repo}/pages/builds?per_page=10`)
+  return r.map((b, i) => ({ id: b.url ?? `${b.commit}-${i}`, commit: b.commit ?? '', branch: null, state: b.status === 'built' ? 'ready' : b.status === 'errored' ? 'error' : b.status === 'queued' ? 'queued' : 'building', url: site.html_url ?? null, production: true, createdAt: b.created_at ?? null, message: b.error?.message ?? null }))
+}

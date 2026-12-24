@@ -159,3 +159,66 @@ export interface ProjectDeployPlan {
   localDatabases: string[]
   apps: AppDeployPlan[]
 }
+
+// ---- Phase 13 step 2: deploying through Git to a linked hosting project ----
+
+export type GitDeployTarget = 'VERCEL' | 'NETLIFY' | 'CLOUDFLARE_PAGES' | 'GITHUB_PAGES'
+export type DeploymentState = 'pushing' | 'waiting' | 'building' | 'ready' | 'error' | 'canceled' | 'timeout' | 'unknown'
+export const DEPLOY_FINAL: DeploymentState[] = ['ready', 'error', 'canceled', 'timeout', 'unknown']
+
+export interface DeployLinkView {
+  target: GitDeployTarget
+  connectionId: string
+  connectionLabel: string
+  resourceId: string
+  resourceName: string
+  productionBranch: string | null
+}
+
+export interface DeploymentRow {
+  id: string
+  target: GitDeployTarget
+  resourceName: string
+  branch: string
+  commit: string
+  production: boolean
+  state: DeploymentState
+  url: string | null
+  message: string | null
+  createdAt: string
+  finishedAt: string | null
+}
+
+export interface AppDeployView {
+  appId: string
+  link: DeployLinkView | null
+  history: DeploymentRow[]
+}
+
+export interface DeployLinkRequest {
+  appId: string
+  /** leave out (with unlink) to remove the link */
+  target?: GitDeployTarget
+  connectionId?: string
+  resourceId?: string
+  unlink?: boolean
+}
+
+/** What a deployment will do – shown for confirmation; the token is good for one start within 10 minutes. */
+export interface DeployPreparation {
+  token: string
+  target: GitDeployTarget
+  resourceName: string
+  repo: string
+  branch: string
+  commit: string
+  productionBranch: string | null
+  production: boolean
+  /** commits that will be pushed (null = the branch is new on the remote) */
+  toPush: number | null
+  remote: string
+  warnings: string[]
+}
+
+export type DeployPrepareResult = { ok: true; prep: DeployPreparation } | { ok: false; error: string }
+export type DeployStartResult = { ok: true; deployment: DeploymentRow } | { ok: false; error: string }

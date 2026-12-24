@@ -97,6 +97,14 @@ export async function githubToken(id: unknown): Promise<{ token: string; label: 
   return { token: l.token, label: l.c.label }
 }
 
+/** A connection's token for one provider (main process only; never returned to the interface). */
+export async function connectionToken(id: unknown, provider: HostingProviderKey): Promise<{ token: string; label: string } | { error: string }> {
+  const l = await load(id)
+  if ('error' in l) return l
+  if (l.c.provider !== provider) return { error: `That connection is not a ${label(provider)} account.` }
+  return { token: l.token, label: l.c.label }
+}
+
 /** GitHub connections whose token can be read on this computer. */
 export async function githubAccounts(): Promise<Array<{ id: string; label: string; accountName: string | null }>> {
   return (await listConnections()).filter((c) => c.provider === 'GITHUB' && c.usableHere).map((c) => ({ id: c.id, label: c.label, accountName: c.accountName }))

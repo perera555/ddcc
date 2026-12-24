@@ -295,6 +295,7 @@ model HostingConnection {
   createdAt     DateTime        @default(now())
   updatedAt     DateTime        @updatedAt
   websites      Website[]
+  deployLinks   DeployLink[]
 }
 
 /// How closely DDCC looks after a website. None of them changes the site by itself.
@@ -446,6 +447,8 @@ model AppUnit {
 
   dependsOn  AppDependency[] @relation("Dependent")
   dependents AppDependency[] @relation("Dependency")
+  deployLink  DeployLink?
+  deployments Deployment[]
 
   @@unique([projectId, name])
 }
@@ -641,4 +644,46 @@ model DataBackup {
   createdAt   DateTime  @default(now())
 
   @@index([kind, createdAt])
+}
+
+/// Phase 13 step 2: the hosting project an app is published to (it builds from the app's Git repository).
+model DeployLink {
+  id               String            @id @default(cuid())
+  appId            String            @unique
+  app              AppUnit           @relation(fields: [appId], references: [id], onDelete: Cascade)
+  /// VERCEL, NETLIFY, CLOUDFLARE_PAGES or GITHUB_PAGES
+  target           String
+  connectionId     String
+  connection       HostingConnection @relation(fields: [connectionId], references: [id], onDelete: Cascade)
+  /// the provider's id (Vercel project, Netlify site, "account:project" for Cloudflare Pages, "owner/repo" for GitHub Pages)
+  resourceId       String
+  resourceName     String
+  /// the branch the provider publishes as production, as it reported it
+  productionBranch String?
+  createdById      String?
+  createdAt        DateTime          @default(now())
+  updatedAt        DateTime          @updatedAt
+}
+
+/// One deployment DDCC started or followed, kept as history.
+model Deployment {
+  id           String    @id @default(cuid())
+  appId        String
+  app          AppUnit   @relation(fields: [appId], references: [id], onDelete: Cascade)
+  target       String
+  resourceName String
+  method       String    @default("git")
+  branch       String
+  commit       String
+  production   Boolean   @default(false)
+  /// pushing, waiting, building, ready, error, canceled, timeout
+  state        String
+  url          String?
+  providerId   String?
+  message      String?
+  createdById  String?
+  createdAt    DateTime  @default(now())
+  finishedAt   DateTime?
+
+  @@index([appId, createdAt])
 }

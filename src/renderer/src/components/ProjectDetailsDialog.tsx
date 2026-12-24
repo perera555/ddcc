@@ -5,7 +5,8 @@ import type { GitCommitWarning, GitHubAccount, GitProjectView, GitRepoView } fro
 import type { InstallPlan, ProjectRun, ProjectStepState, RunningApp } from '../../../shared/runner'
 import type { ProjectReadiness, SettingSource } from '../../../shared/readiness'
 import type { MariaInstallPlan } from '../../../shared/mariadb'
-import { DEPLOY_TARGETS, type DeployTargetKey, type ProjectDeployPlan } from '../../../shared/deploy'
+import { DEPLOY_FINAL, DEPLOY_TARGETS, type AppDeployPlan, type AppDeployView, type DeployPreparation, type DeployTargetKey, type GitDeployTarget, type ProjectDeployPlan } from '../../../shared/deploy'
+import type { HostingConnectionRow } from '../../../shared/hosting'
 import { callBackend } from '../lib/backend'
 import { FixDialog } from './SystemPanel'
 
@@ -1733,17 +1734,34 @@ const FIT_TEXT = { good: 'Suits it', changes: 'Possible with changes', no: 'Does
 function DeploySection(props: { projectId: string }) {
   const [plan, setPlan] = useState<ProjectDeployPlan | null>(null)
   const [open, setOpen] = useState<{ appId: string; key: DeployTargetKey } | null>(null)
+  const [views, setViews] = useState<AppDeployView[]>([])
+  const [connections, setConnections] = useState<HostingConnectionRow[]>([])
+  const loadViews = useCallback(async () => {
+    const r = await callBackend('deploy:view', { projectId: props.projectId })
+    if (r.ok && r.data) setViews(r.data)
+  }, [props.projectId])
   useEffect(() => {
     void callBackend('deploy:plan', { projectId: props.projectId }).then((r) => {
       if (r.ok) setPlan(r.data)
     })
-  }, [props.projectId])
+    void callBackend('hosting:list').then((r) => {
+      if (r.ok) setConnections(r.data.filter((c) => c.usableHere))
+    })
+    void loadViews()
+  }, [props.projectId, loadViews])
+  // Follow deployments in progress.
+  const busyDeploy = views.some((v) => v.history.some((h) => !DEPLOY_FINAL.includes(h.state)))
+  useEffect(() => {
+    if (!busyDeploy) return
+    const t = setInterval(() => void loadViews(), 2000)
+    return () => clearInterval(t)
+  }, [busyDeploy, loadViews])
   if (!plan) return null
   return (
     <section className="rounded-lg border border-slate-700 bg-slate-900/40 p-4" data-testid="deploy-section">
       <h4 className="mb-1 text-sm font-semibold">Publish online</h4>
       <p className="mb-3 text-xs text-slate-400">
-        Optional. What each app needs from a public host and which hosts suit it. Nothing is built, uploaded or paid for here; DDCC never subscribes to a paid plan and never opens this computer to the internet. Facts are
+        Optional. What each app needs from a public host and which hosts suit it. Nothing is pushed or published until you confirm a deployment, after seeing its costs and terms; DDCC never subscribes to a paid plan, changes nothing in your hosting account and never opens this computer to the internet. Facts are
         the providers&apos; published terms with the date they were read – confirm on the linked pages before relying on them.
       </p>
       {plan.apps.length === 0 && <p className="text-xs text-slate-500">This project has no apps.</p>}
@@ -1838,6 +1856,7 @@ function DeploySection(props: { projectId: string }) {
                   <dd className="text-slate-500">{shown.checked}</dd>
                 </dl>
               )}
+              {a.kind !== 'not-web' && <DeployBox app={a} view={views.find((v) => v.appId === a.appId) ?? null} connections={connections} onChanged={() => void loadViews()} />}
             </div>
           )
         })}
@@ -1845,6 +1864,212 @@ function DeploySection(props: { projectId: string }) {
         ))}
       </div>
     </section>
+  )
+}
+
+const PROVIDER_OF: Record<GitDeployTarget, HostingConnectionRow['provider']> = { VERCEL: 'VERCEL', NETLIFY: 'NETLIFY', CLOUDFLARE_PAGES: 'CLOUDFLARE', GITHUB_PAGES: 'GITHUB' }
+const STATE_STYLE: Record<string, string> = { ready: 'text-emerald-300', error: 'text-red-300', canceled: 'text-slate-400', timeout: 'text-amber-300', unknown: 'text-amber-300' }
+const STATE_TEXT: Record<string, string> = { pushing: 'Pushing…', waiting: 'Waiting for the build…', building: 'Building…', ready: 'Ready', error: 'Failed', canceled: 'Canceled', timeout: 'No result in time', unknown: 'Not followed' }
+
+/** Phase 13 step 2: link the app to its hosting project, deploy through Git after confirming the facts, history. */
+function DeployBox(props: { app: AppDeployPlan; view: AppDeployView | null; connections: HostingConnectionRow[]; onChanged: () => void }) {
+  const a = props.app
+  const link = props.view?.link ?? null
+  const choices = a.targets.filter((t) => t.key !== 'VPS' && t.fit !== 'no').map((t) => t.key as GitDeployTarget)
+  const [target, setTarget] = useState<GitDeployTarget | ''>('')
+  const [conn, setConn] = useState('')
+  const [resources, setResources] = useState<Array<{ id: string; name: string; detail: string }> | null>(null)
+  const [resource, setResource] = useState('')
+  const [prep, setPrep] = useState<DeployPreparation | null>(null)
+  const [github, setGithub] = useState('')
+  const [accept, setAccept] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [msg, setMsg] = useState<{ text: string; error: boolean } | null>(null)
+  const conns = target ? props.connections.filter((c) => c.provider === PROVIDER_OF[target]) : []
+  const githubConns = props.connections.filter((c) => c.provider === 'GITHUB')
+  const run = async (f: () => Promise<{ ok: boolean; error?: string; text?: string }>): Promise<void> => {
+    setBusy(true)
+    setMsg(null)
+    const r = await f()
+    setBusy(false)
+    if (!r.ok) setMsg({ text: r.error ?? 'Failed.', error: true })
+    else if (r.text) setMsg({ text: r.text, error: false })
+  }
+  const showProjects = (): Promise<void> =>
+    run(async () => {
+      const r = await callBackend('deploy:resources', { connectionId: conn, target })
+      if (!r.ok) return { ok: false, error: r.error }
+      if (!r.data.ok) return { ok: false, error: r.data.error }
+      setResources(r.data.resources)
+      return { ok: true, text: r.data.resources.length ? undefined : 'This token cannot see any projects.' }
+    })
+  const doLink = (): Promise<void> =>
+    run(async () => {
+      const r = await callBackend('deploy:link', { appId: a.appId, target: target as GitDeployTarget, connectionId: conn, resourceId: resource })
+      if (!r.ok) return { ok: false, error: r.error }
+      if (!r.data.ok) return { ok: false, error: r.data.error }
+      setResources(null)
+      props.onChanged()
+      return { ok: true }
+    })
+  const unlink = (): Promise<void> =>
+    run(async () => {
+      const r = await callBackend('deploy:link', { appId: a.appId, unlink: true })
+      if (r.ok && r.data.ok) props.onChanged()
+      return r.ok ? r.data : { ok: false, error: r.error }
+    })
+  const prepare = (): Promise<void> =>
+    run(async () => {
+      const r = await callBackend('deploy:prepare', { appId: a.appId })
+      if (!r.ok) return { ok: false, error: r.error }
+      if (!r.data.ok) return { ok: false, error: r.data.error }
+      setPrep(r.data.prep)
+      setAccept(false)
+      setGithub(githubConns[0]?.id ?? '')
+      return { ok: true }
+    })
+  const start = (): Promise<void> =>
+    run(async () => {
+      const r = await callBackend('deploy:start', { token: prep!.token, githubConnectionId: github || undefined, acceptTerms: accept })
+      if (!r.ok) return { ok: false, error: r.error }
+      if (!r.data.ok) return { ok: false, error: r.data.error }
+      setPrep(null)
+      props.onChanged()
+      return { ok: true }
+    })
+  const facts = prep ? DEPLOY_TARGETS.find((t) => t.key === prep.target)! : null
+  return (
+    <div className="mt-3 rounded-md border border-slate-700 bg-slate-900/50 p-3" data-testid="deploy-box" data-app={a.name}>
+      <div className="mb-2 font-semibold text-slate-200">Deploy through Git</div>
+      {!link ? (
+        choices.length === 0 ? (
+          <p className="text-slate-500">None of the Git-based hosts suits this app (see above); a VPS comes in a later step.</p>
+        ) : (
+          <div className="flex flex-wrap items-center gap-2">
+            <select className={inputCompact} value={target} onChange={(e) => { setTarget(e.target.value as GitDeployTarget); setConn(''); setResources(null) }} data-testid="deploy-link-target">
+              <option value="">Host…</option>
+              {choices.map((k) => (
+                <option key={k} value={k}>
+                  {DEPLOY_TARGETS.find((t) => t.key === k)!.label}
+                </option>
+              ))}
+            </select>
+            {target && (
+              <select className={inputCompact} value={conn} onChange={(e) => { setConn(e.target.value); setResources(null) }} data-testid="deploy-link-connection">
+                <option value="">{conns.length ? 'Account…' : 'No account connected (Websites › Hosting accounts)'}</option>
+                {conns.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.label}
+                  </option>
+                ))}
+              </select>
+            )}
+            {conn && (
+              <button className="btn-secondary text-xs" disabled={busy} onClick={() => void showProjects()} data-testid="deploy-show-projects">
+                Show projects
+              </button>
+            )}
+            {resources && resources.length > 0 && (
+              <>
+                <select className={`${inputCompact} w-56`} value={resource} onChange={(e) => setResource(e.target.value)} data-testid="deploy-link-resource">
+                  <option value="">Project…</option>
+                  {resources.map((r) => (
+                    <option key={r.id} value={r.id}>
+                      {r.name}
+                    </option>
+                  ))}
+                </select>
+                <button className="btn-secondary text-xs" disabled={busy || !resource} onClick={() => void doLink()} data-testid="deploy-link">
+                  Link
+                </button>
+              </>
+            )}
+          </div>
+        )
+      ) : (
+        <div className="flex flex-wrap items-center gap-2" data-testid="deploy-linked">
+          <span>
+            Linked to <span className="text-slate-100">{DEPLOY_TARGETS.find((t) => t.key === link.target)!.label}</span>: <span className="font-mono text-slate-100">{link.resourceName}</span>
+            <span className="text-slate-500"> · production branch {link.productionBranch ?? 'not reported'} · account {link.connectionLabel}</span>
+          </span>
+          <button className="btn-primary ml-auto text-xs" disabled={busy || !!prep} onClick={() => void prepare()} data-testid="deploy-prepare">
+            Deploy…
+          </button>
+          <button className="btn-secondary text-xs" disabled={busy} onClick={() => void unlink()} data-testid="deploy-unlink">
+            Unlink
+          </button>
+        </div>
+      )}
+      {prep && facts && (
+        <div className="mt-3 space-y-2 rounded-md border border-sky-700 bg-sky-950/30 p-3" data-testid="deploy-confirm">
+          <p className="font-semibold text-slate-100">Before deploying to {facts.label}</p>
+          <p>
+            DDCC pushes {prep.toPush === null ? <>the branch <b>{prep.branch}</b> (new on {prep.remote})</> : <>{prep.toPush} commit(s) of <b>{prep.branch}</b></>} to {prep.remote} (never forced). <span className="font-mono">{prep.resourceName}</span> then builds commit{' '}
+            <span className="font-mono">{prep.commit}</span> as {prep.production ? <b className="text-emerald-300">production (the live site)</b> : <b className="text-amber-300">a preview</b>}.
+          </p>
+          {prep.warnings.map((w) => (
+            <p key={w} className="text-amber-300" data-testid="deploy-warning">
+              ! {w}
+            </p>
+          ))}
+          <dl className="grid gap-x-3 gap-y-1 md:grid-cols-[9rem_1fr]">
+            <dt className="text-slate-400">Costs</dt>
+            <dd>
+              {facts.costs} <span className="font-mono text-sky-300">{facts.pricingUrl}</span>
+            </dd>
+            <dt className="text-slate-400">Free tier</dt>
+            <dd>{facts.freeTier}</dd>
+            <dt className="text-slate-400">Commercial use</dt>
+            <dd>{facts.commercialUse}</dd>
+          </dl>
+          <div className="flex flex-wrap items-center gap-3">
+            <label className="flex items-center gap-1 text-slate-300">
+              Push with
+              <select className={inputCompact} value={github} onChange={(e) => setGithub(e.target.value)} data-testid="deploy-github">
+                <option value="">no saved GitHub connection</option>
+                {githubConns.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="flex items-center gap-1 text-slate-300">
+              <input type="checkbox" checked={accept} onChange={(e) => setAccept(e.target.checked)} data-testid="deploy-accept" />I have read the costs, limits and terms
+            </label>
+            <button className="btn-primary text-xs" disabled={busy || !accept} onClick={() => void start()} data-testid="deploy-start">
+              Deploy now
+            </button>
+            <button className="btn-secondary text-xs" disabled={busy} onClick={() => setPrep(null)}>
+              Cancel
+            </button>
+          </div>
+        </div>
+      )}
+      {msg && (
+        <p className={`mt-2 ${msg.error ? 'text-red-300' : 'text-emerald-300'}`} data-testid="deploy-message">
+          {msg.text}
+        </p>
+      )}
+      {props.view && props.view.history.length > 0 && (
+        <ul className="mt-3 space-y-1" data-testid="deploy-history">
+          {props.view.history.map((h) => (
+            <li key={h.id} className="rounded border border-slate-700/70 px-2 py-1" data-testid="deploy-row" data-state={h.state}>
+              <div className="flex flex-wrap items-center gap-2">
+                <span className={`font-semibold ${STATE_STYLE[h.state] ?? 'text-sky-300'}`}>{STATE_TEXT[h.state] ?? h.state}</span>
+                <span className="font-mono text-slate-300">
+                  {h.branch}@{h.commit.slice(0, 7)}
+                </span>
+                <span className={h.production ? 'text-emerald-400' : 'text-slate-500'}>{h.production ? 'production' : 'preview'}</span>
+                {h.url && <span className="font-mono text-sky-300">{h.url}</span>}
+                <span className="ml-auto text-slate-500">{new Date(h.createdAt).toLocaleString()}</span>
+              </div>
+              {h.message && <div className="text-slate-400">{h.message}</div>}
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
   )
 }
 

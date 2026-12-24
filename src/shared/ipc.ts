@@ -12,7 +12,7 @@ import type { DatabaseCentreResult } from './databases'
 import type { BackupInspect, BackupRunResult, BackupSchedule, BackupSettingsInput, BackupsView, RestoreInput, RestoreResult } from './backups'
 import type { ComputerCheck } from './computer'
 import type { MariaInstallPlan, MariaStatus } from './mariadb'
-import type { ProjectDeployPlan } from './deploy'
+import type { AppDeployView, DeployLinkRequest, DeployPrepareResult, DeployStartResult, ProjectDeployPlan } from './deploy'
 import type { GitBranchRequest, GitBranchResult, GitCommitRequest, GitCommitResult, GitProjectView, GitRemoteRequest, GitRemoteResult, GitTagRequest, GitTagResult } from './git'
 import type { CleanupRequest, CleanupResult, ResourceLimits, ResourcesView, StorageScanState } from './resources'
 import type { InstallInput, InstallPlan, ProjectRun, RunningApp, RunningOverview, RunSettingsInput } from './runner'
@@ -21,7 +21,7 @@ import type { AlertCentre, AlertSettings } from './alerts'
 import type { ReportRequest, ReportResult } from './reports'
 import type { ToolKey, ToolsReport, ToolVerifyResult } from './tools'
 import type { ComputersView, PairingResult, SyncNowResult } from './computers'
-import type { HostingConnectionRow, HostingProviderKey, HostingResourcesResult, HostingResult } from './hosting'
+import type { HostingConnectionRow, HostingProviderKey, HostingResource, HostingResourcesResult, HostingResult } from './hosting'
 import type { ProtectionModeKey, RepairPlanResult, WebsiteCheckResult, WebsiteHistoryRow, WebsiteInput, WebsiteResult, WebsiteRow, WebsiteUpdate } from './websites'
 import type {
   AddExternalResult,
@@ -280,6 +280,11 @@ export interface IpcContract {
   'git:remote': { request: GitRemoteRequest; response: GitRemoteResult }
   'git:tag': { request: GitTagRequest; response: GitTagResult }
   'deploy:plan': { request: { projectId: string }; response: ProjectDeployPlan | null }
+  'deploy:resources': { request: { connectionId: string; target: string }; response: { ok: true; resources: HostingResource[] } | { ok: false; error: string } }
+  'deploy:link': { request: DeployLinkRequest; response: ActionResult }
+  'deploy:view': { request: { projectId: string }; response: AppDeployView[] | null }
+  'deploy:prepare': { request: { appId: string }; response: DeployPrepareResult }
+  'deploy:start': { request: { token: string; githubConnectionId?: string; acceptTerms: boolean }; response: DeployStartResult }
   'storage:cleanup': { request: CleanupRequest; response: CleanupResult }
   'storage:export': { request: { projectId: string; format: 'csv' | 'html' }; response: ActionResult & { path?: string; cancelled?: boolean } }
   'runner:stopAll': { request: void; response: ActionResult & { stopped?: number } }
@@ -460,6 +465,11 @@ export const IPC_ACCESS: Readonly<Record<IpcChannel, Access>> = {
   'git:remote': 'admin',
   'git:tag': 'admin',
   'deploy:plan': 'admin',
+  'deploy:resources': 'admin',
+  'deploy:link': 'admin',
+  'deploy:view': 'admin',
+  'deploy:prepare': 'admin',
+  'deploy:start': 'admin',
   'runner:stopAll': 'admin',
   'security:report': 'admin',
   'security:audit': 'admin',
