@@ -6,6 +6,8 @@ import {
   normaliseSiteUrl,
   SITE_ENVIRONMENTS,
   suggestSiteName,
+  REACH_TEXT,
+  type PublishedSite,
   type SiteEnvironmentKey,
   type SiteStatus,
   type WebsiteHistoryRow,
@@ -15,6 +17,7 @@ import {
 import { intervalLabel, type AlertCentre } from '../../../shared/alerts'
 import { PROTECTION_MODES, type ProtectionModeKey, type RepairPlan } from '../../../shared/websites'
 import { HOSTING_PROVIDERS, type HostingConnectionRow, type HostingProviderKey, type HostingResource } from '../../../shared/hosting'
+import { DEPLOY_TARGETS } from '../../../shared/deploy'
 import { callBackend } from '../lib/backend'
 import { FindingsTable, SeverityBadge, SeverityCounts } from './FindingsTable'
 
@@ -47,6 +50,34 @@ function StatusLine({ s }: { s: WebsiteRow }) {
   )
 }
 
+const REACH_CLS = { public: 'border-emerald-500/60 text-emerald-200', local: 'border-slate-500 text-slate-300', unreachable: 'border-red-500/60 text-red-200', unchecked: 'border-slate-600 text-slate-400' } as const
+const REACH_ICON = { public: '●', local: '⌂', unreachable: '✕', unchecked: '○' } as const
+const targetLabel = (k: string): string => DEPLOY_TARGETS.find((t) => t.key === k)?.label.replace(' (existing project)', '') ?? k
+const DEPLOY_WORD: Record<string, string> = { ready: 'live', error: 'failed', canceled: 'canceled', timeout: 'no result in time', unknown: 'not followed' }
+
+/** Honest online status: public only after a real check reached the public address; local addresses never. */
+function ReachBadge({ s }: { s: WebsiteRow }) {
+  return (
+    <span className={`rounded border px-1.5 py-0.5 ${REACH_CLS[s.reach.state]}`} title={s.reach.why} data-testid="website-reach" data-state={s.reach.state}>
+      {REACH_ICON[s.reach.state]} {REACH_TEXT[s.reach.state]}
+    </span>
+  )
+}
+
+/** The latest deployment DDCC made for the linked project (real records only). */
+function LastDeploy({ s }: { s: WebsiteRow }) {
+  const d = s.deployments[0]
+  if (!d) return null
+  return (
+    <div className="text-slate-300" data-testid="website-deployed">
+      Published from DDCC: {targetLabel(d.target)} ·{' '}
+      <span className={d.state === 'ready' ? 'text-emerald-300' : d.state === 'error' ? 'text-red-300' : 'text-amber-300'}>{DEPLOY_WORD[d.state] ?? 'in progress'}</span>
+      {d.production ? '' : ' (preview)'} · {ago(d.at)}
+      {d.state === 'ready' && d.production && !d.sameDomain && s.reach.state !== 'public' && <span className="text-slate-500"> – this address is not confirmed online yet</span>}
+    </div>
+  )
+}
+
 const ENV_CLS: Record<SiteEnvironmentKey, string> = {
   PRODUCTION: 'border-emerald-500/50 bg-emerald-500/10 text-emerald-200',
   STAGING: 'border-amber-500/50 bg-amber-500/10 text-amber-200',
@@ -66,15 +97,17 @@ export default function WebsitesPanel({ onOpenSecurity }: { onOpenSecurity: () =
   const [sort, setSort] = useState<'name' | 'newest' | 'issues'>('name')
   const [view, setView] = useState<'grid' | 'list'>('grid')
   const [showArchived, setShowArchived] = useState(false)
-  const [dialog, setDialog] = useState<{ site: WebsiteRow | null } | null>(null)
+  const [dialog, setDialog] = useState<{ site: WebsiteRow | null; prefill?: { url: string; projectId: string } } | null>(null)
   const [accounts, setAccounts] = useState(false)
   const [details, setDetails] = useState<{ id: string; findings: FindingRow[] | null } | null>(null)
   const [busy, setBusy] = useState<string | null>(null)
   const [message, setMessage] = useState<string | null>(null)
 
   const [auto, setAuto] = useState<AlertCentre | null>(null)
+  const [published, setPublished] = useState<PublishedSite[]>([])
   const load = useCallback(async () => {
-    const [s, p, a] = await Promise.all([callBackend('websites:list', { archived: showArchived }), callBackend('projects:list'), callBackend('alerts:centre')])
+    const [s, p, a, pub] = await Promise.all([callBackend('websites:list', { archived: showArchived }), callBackend('projects:list'), callBackend('alerts:centre'), callBackend('websites:published')])
+    if (pub.ok) setPublished(pub.data)
     if (s.ok) setSites(s.data)
     if (p.ok) setProjects(p.data)
     if (a.ok) setAuto(a.data)
@@ -97,6 +130,7 @@ export default function WebsitesPanel({ onOpenSecurity }: { onOpenSecurity: () =
   const tiles = [
     { key: 'sites', label: 'Websites', value: active.length },
     { key: 'production', label: 'Production', value: active.filter((s) => s.environment === 'PRODUCTION').length },
+    { key: 'public', label: 'Publicly online (checked)', value: active.filter((s) => s.reach.state === 'public').length },
     { key: 'up', label: 'Up at last check', value: active.filter((s) => s.lastCheck && s.lastCheck.site.status !== 'down').length },
     { key: 'down', label: 'Down at last check', value: active.filter((s) => s.lastCheck?.site.status === 'down').length },
     {
@@ -190,7 +224,7 @@ export default function WebsitesPanel({ onOpenSecurity }: { onOpenSecurity: () =
         </p>
       )}
 
-      <div className="grid grid-cols-2 gap-3 md:grid-cols-4 lg:grid-cols-7" data-testid="website-tiles">
+      <div className="grid grid-cols-2 gap-3 md:grid-cols-4 lg:grid-cols-8" data-testid="website-tiles">
         {tiles.map((t) => (
           <div key={t.key} className="rounded-lg border border-slate-700 bg-slate-800/60 p-3" data-testid={`website-tile-${t.key}`}>
             <div className="text-2xl font-semibold">{t.value}</div>
@@ -198,6 +232,26 @@ export default function WebsitesPanel({ onOpenSecurity }: { onOpenSecurity: () =
           </div>
         ))}
       </div>
+
+      {published.length > 0 && (
+        <div className="rounded-lg border border-sky-700/60 bg-sky-950/20 p-3 text-sm" data-testid="website-published">
+          <div className="font-medium text-slate-100">Published from DDCC – not in this list yet</div>
+          <p className="mb-2 text-xs text-slate-400">Live deployments whose address the host reported. Add them to watch and protect them; DDCC calls a site publicly online only after a check reaches it.</p>
+          <ul className="space-y-1">
+            {published.map((p) => (
+              <li key={p.url} className="flex flex-wrap items-center gap-2 text-xs" data-testid="website-published-row">
+                <span className="font-mono text-sky-300">{p.url}</span>
+                <span className="text-slate-400">
+                  {p.projectName} › {p.app} · {targetLabel(p.target)} · {ago(p.at)}
+                </span>
+                <button className="btn-secondary ml-auto text-xs" onClick={() => setDialog({ site: null, prefill: { url: p.url, projectId: p.projectId } })} data-testid="website-published-add">
+                  Add as website
+                </button>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
 
       <div className="flex flex-wrap items-center gap-2">
         <input
@@ -268,6 +322,7 @@ export default function WebsitesPanel({ onOpenSecurity }: { onOpenSecurity: () =
                 <th className="px-3 py-2">Environment</th>
                 <th className="px-3 py-2">Hosting</th>
                 <th className="px-3 py-2">Project</th>
+                <th className="px-3 py-2">Online</th>
                 <th className="px-3 py-2">Status</th>
                 <th className="px-3 py-2"></th>
               </tr>
@@ -285,6 +340,9 @@ export default function WebsitesPanel({ onOpenSecurity }: { onOpenSecurity: () =
                   <td className="px-3 py-2 text-slate-300">{s.hosting ?? '—'}</td>
                   <td className="px-3 py-2 text-slate-300">
                     {s.projectName ?? '—'} <Findings s={s} />
+                  </td>
+                  <td className="px-3 py-2 text-[11px]">
+                    <ReachBadge s={s} />
                   </td>
                   <td className="px-3 py-2 text-xs">{s.archived ? <span className="text-slate-400">Archived</span> : <StatusLine s={s} />}</td>
                   <td className="px-3 py-2 text-right whitespace-nowrap">
@@ -336,6 +394,7 @@ export default function WebsitesPanel({ onOpenSecurity }: { onOpenSecurity: () =
       {dialog && (
         <WebsiteDialog
           site={dialog.site}
+          prefill={dialog.prefill}
           projects={projects}
           onClose={() => setDialog(null)}
           onSaved={(text) => {
@@ -382,6 +441,33 @@ function SiteDetails({ s, findings, busy, onCheckAgain, onClose }: { s: WebsiteR
             Close
           </button>
         </div>
+        <p className="mb-3 text-sm" data-testid="website-reach-why">
+          <ReachBadge s={s} /> <span className="text-slate-300">{s.reach.why}</span>
+        </p>
+        {s.deployments.length > 0 && (
+          <div className="mb-4 rounded-lg border border-slate-700 p-3 text-xs" data-testid="website-deployments">
+            <div className="mb-1 font-medium text-slate-200">Deployments from DDCC ({s.projectName})</div>
+            <table className="w-full text-left">
+              <tbody>
+                {s.deployments.map((d) => (
+                  <tr key={d.at + d.app} className="border-t border-slate-700/60">
+                    <td className="py-1 pr-2 text-slate-400">{new Date(d.at).toLocaleString()}</td>
+                    <td className="pr-2">{d.app}</td>
+                    <td className="pr-2">
+                      {targetLabel(d.target)} <span className="text-slate-500">({d.method === 'upload' ? 'upload' : d.method === 'ssh' ? 'SSH' : 'Git'} · {d.resourceName})</span>
+                    </td>
+                    <td className={`pr-2 ${d.state === 'ready' ? 'text-emerald-300' : d.state === 'error' ? 'text-red-300' : 'text-amber-300'}`}>
+                      {DEPLOY_WORD[d.state] ?? 'in progress'}
+                      {d.production ? '' : ' (preview)'}
+                    </td>
+                    <td className="font-mono text-sky-300">{d.url ?? '—'}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            <p className="mt-1 text-slate-500">A finished deployment means the host accepted it; whether this address is online is shown above, from the last check.</p>
+          </div>
+        )}
         {!c ? (
           <p className="text-sm text-slate-400">Not checked yet. Use "Check now" on the card.</p>
         ) : (
@@ -908,6 +994,7 @@ function SiteCard(props: {
       </div>
       <div className="mt-3 flex flex-wrap gap-1 text-[11px]">
         <span className={`rounded border px-1.5 py-0.5 ${ENV_CLS[s.environment]}`}>{envLabel(s.environment)}</span>
+        {!s.archived && <ReachBadge s={s} />}
         {s.hosting && <span className="rounded border border-slate-600 px-1.5 py-0.5 text-slate-300">{s.hosting}</span>}
         {s.url.startsWith('http://') && <span className="rounded border border-amber-500/50 px-1.5 py-0.5 text-amber-200">! http only</span>}
         {s.archived && <span className="rounded border border-slate-500 px-1.5 py-0.5 text-slate-300">Archived</span>}
@@ -947,6 +1034,7 @@ function SiteCard(props: {
         <div className="text-slate-300">
           Project: {s.projectName ?? <span className="text-slate-500">not linked</span>} <Findings s={s} />
         </div>
+        <LastDeploy s={s} />
       </div>
       <div className="mt-auto flex flex-wrap gap-2 pt-3">
         {!s.archived && (
@@ -954,7 +1042,7 @@ function SiteCard(props: {
             {props.busy ? 'Checking…' : 'Check now'}
           </button>
         )}
-        {s.lastCheck && (
+        {(s.lastCheck || s.deployments.length > 0) && (
           <button className="btn-secondary text-xs" onClick={props.onDetails} data-testid="website-details-open">
             Details
           </button>
@@ -985,14 +1073,15 @@ function homepageOf(p: ProjectRow): string | null {
   return u.ok ? u.url : null
 }
 
-function WebsiteDialog(props: { site: WebsiteRow | null; projects: ProjectRow[]; onClose: () => void; onSaved: (message: string) => void }) {
+function WebsiteDialog(props: { site: WebsiteRow | null; prefill?: { url: string; projectId: string }; projects: ProjectRow[]; onClose: () => void; onSaved: (message: string) => void }) {
   const editing = props.site
+  const pre = props.prefill ? normaliseSiteUrl(props.prefill.url) : null
   const [form, setForm] = useState<WebsiteInput>({
-    url: editing?.url ?? '',
-    name: editing?.name ?? '',
+    url: editing?.url ?? props.prefill?.url ?? '',
+    name: editing?.name ?? (pre?.ok ? suggestSiteName(pre.domain) : ''),
     environment: editing?.environment ?? 'PRODUCTION',
     hosting: editing?.hosting ?? '',
-    projectId: editing?.projectId ?? '',
+    projectId: editing?.projectId ?? props.prefill?.projectId ?? '',
     notes: editing?.notes ?? '',
     ownershipConfirmed: false
   })

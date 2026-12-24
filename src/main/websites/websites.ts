@@ -3,6 +3,9 @@ import type { ActionResult } from '../../shared/ipc'
 import { SEVERITIES, type ScanSummary, type SeverityKey } from '../../shared/security'
 import {
   normaliseSiteUrl,
+  siteReach,
+  type PublishedSite,
+  type SiteDeployment,
   PROTECTION_MODES,
   SITE_ENVIRONMENTS,
   suggestSiteName,
@@ -80,6 +83,10 @@ async function toRows(sites: WebsiteRecord[]): Promise<WebsiteRow[]> {
     prisma.securityScan.findMany({ where: { kind: 'website', ok: true, websiteId: { in: ids }, startedAt: { gte: since } }, select: { websiteId: true, summary: true }, take: 50000 }),
     prisma.securityScan.findMany({ where: { kind: 'zap', ok: true, websiteId: { in: ids } }, orderBy: { startedAt: 'desc' }, distinct: ['websiteId'], select: { id: true, websiteId: true, startedAt: true, summary: true } })
   ])
+  const projectIds = [...new Set(sites.map((s) => s.projectId).filter((x): x is string => !!x))]
+  const deps = projectIds.length
+    ? await prisma.deployment.findMany({ where: { app: { projectId: { in: projectIds } } }, orderBy: { createdAt: 'desc' }, take: 500, select: { target: true, method: true, resourceName: true, state: true, production: true, url: true, createdAt: true, app: { select: { name: true, projectId: true } } } })
+    : []
   return sites.map((s) => {
     const last = latest.find((x) => x.websiteId === s.id)
     const sum = (last?.summary ?? null) as ScanSummary | null
@@ -91,11 +98,15 @@ async function toRows(sites: WebsiteRecord[]): Promise<WebsiteRow[]> {
     const z = zaps.find((x) => x.websiteId === s.id)
     const zs = (z?.summary ?? null) as ScanSummary | null
     const lastZap: WebsiteRow['lastZap'] = z && zs ? { scanId: z.id, at: z.startedAt.toISOString(), counts: zs.counts, urls: zs.filesChecked, newCount: zs.newCount } : null
-    return { ...rowOf(s, scans), lastCheck, lastZap, uptime }
+    const deployments: SiteDeployment[] = deps
+      .filter((d) => d.app.projectId === s.projectId)
+      .slice(0, 5)
+      .map((d) => ({ app: d.app.name, target: d.target, method: d.method, resourceName: d.resourceName, state: d.state, production: d.production, url: d.url, at: d.createdAt.toISOString(), sameDomain: hostOf(d.url) === s.domain }))
+    return { ...rowOf(s, scans), lastCheck, lastZap, uptime, reach: siteReach(s.domain, lastCheck), deployments }
   })
 }
 
-function rowOf(s: WebsiteRecord, scans: Awaited<ReturnType<typeof projectScans>>): Omit<WebsiteRow, 'lastCheck' | 'lastZap' | 'uptime'> {
+function rowOf(s: WebsiteRecord, scans: Awaited<ReturnType<typeof projectScans>>): Omit<WebsiteRow, 'lastCheck' | 'lastZap' | 'uptime' | 'reach' | 'deployments'> {
   {
     const scan = scans.find((p) => p.projectId === s.projectId)
     let projectFindings: WebsiteRow['projectFindings'] = null
@@ -129,6 +140,33 @@ function rowOf(s: WebsiteRecord, scans: Awaited<ReturnType<typeof projectScans>>
 }
 
 const include = { project: { select: { name: true } } } as const
+
+const hostOf = (url: string | null): string | null => {
+  try {
+    return url ? new URL(url).hostname.toLowerCase() : null
+  } catch {
+    return null
+  }
+}
+
+/** Live (ready, production) deployments made from DDCC whose address is not a website in the list yet. Read-only. */
+export async function publishedSites(): Promise<PublishedSite[]> {
+  const prisma = getPrisma()
+  const [deps, sites] = await Promise.all([
+    prisma.deployment.findMany({ where: { state: 'ready', production: true, url: { not: null } }, orderBy: { createdAt: 'desc' }, take: 500, select: { target: true, url: true, createdAt: true, app: { select: { name: true, project: { select: { id: true, name: true } } } } } }),
+    prisma.website.findMany({ select: { domain: true } })
+  ])
+  const known = new Set(sites.map((s) => s.domain))
+  const out: PublishedSite[] = []
+  const seen = new Set<string>()
+  for (const d of deps) {
+    const host = hostOf(d.url)
+    if (!host || known.has(host) || seen.has(host)) continue
+    seen.add(host)
+    out.push({ projectId: d.app.project.id, projectName: d.app.project.name, app: d.app.name, target: d.target, url: `https://${host}`, at: d.createdAt.toISOString() })
+  }
+  return out
+}
 
 export async function listWebsites(req: { archived?: unknown } | undefined): Promise<WebsiteRow[]> {
   const sites = await getPrisma().website.findMany({

@@ -308,6 +308,7 @@ export interface IpcContract {
   'security:scanPackages': { request: { projectId: string }; response: ScanRunResult }
   'security:findings': { request: { scanId: string }; response: FindingRow[] }
   'websites:list': { request: { archived?: boolean }; response: WebsiteRow[] }
+  'websites:published': { request: void; response: import('./websites').PublishedSite[] }
   'websites:add': { request: WebsiteInput; response: WebsiteResult }
   'websites:update': { request: WebsiteUpdate; response: WebsiteResult }
   'websites:archive': { request: { id: string; archived: boolean }; response: ActionResult }
@@ -500,6 +501,7 @@ export const IPC_ACCESS: Readonly<Record<IpcChannel, Access>> = {
   'security:scanPackages': 'admin',
   'security:findings': 'admin',
   'websites:list': 'admin',
+  'websites:published': 'admin',
   'websites:add': 'admin',
   'websites:update': 'admin',
   'websites:archive': 'admin',

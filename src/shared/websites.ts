@@ -88,6 +88,75 @@ export interface WebsiteRow {
   lastZap: { scanId: string; at: string; counts: Record<SeverityKey, number>; urls: number; newCount: number } | null
   /** Checks in the last 30 days. */
   uptime: { checks: number; up: number; avgMs: number | null } | null
+  /** Phase 13 step 5: is it really online for everyone – from the address and the last real check only. */
+  reach: SiteReach
+  /** Latest deployments DDCC made for the linked project's apps (newest first). */
+  deployments: SiteDeployment[]
+}
+
+export type SiteReachState = 'public' | 'local' | 'unreachable' | 'unchecked'
+export interface SiteReach {
+  state: SiteReachState
+  why: string
+}
+
+export interface SiteDeployment {
+  app: string
+  /** VERCEL, NETLIFY, CLOUDFLARE_PAGES, GITHUB_PAGES, VPS */
+  target: string
+  /** git, upload, ssh */
+  method: string
+  resourceName: string
+  state: string
+  production: boolean
+  url: string | null
+  at: string
+  /** the deployment's address is this website's domain */
+  sameDomain: boolean
+}
+
+/** A live deployment made from DDCC whose address is not in the Websites list yet. */
+export interface PublishedSite {
+  projectId: string
+  projectName: string
+  app: string
+  target: string
+  url: string
+  at: string
+}
+
+export const REACH_TEXT: Record<SiteReachState, string> = {
+  public: 'Publicly online',
+  local: 'This computer / local network only',
+  unreachable: 'Not reachable at the last check',
+  unchecked: 'Not confirmed online yet'
+}
+
+/** Loopback, private, link-local and shared (CGNAT) addresses, and names that only work locally. */
+export function isLocalAddress(host: string): boolean {
+  const h = host.toLowerCase().replace(/^\[|\]$/g, '')
+  if (h === 'localhost' || /\.(localhost|local|lan|internal|home\.arpa|test|example|invalid)$/.test(h) || !h.includes('.') && !h.includes(':')) return true
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h)
+  if (m) {
+    const [a, b] = [Number(m[1]), Number(m[2])]
+    return a === 10 || a === 127 || a === 0 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 100 && b >= 64 && b <= 127)
+  }
+  if (h.includes(':')) return h === '::1' || h === '::' || /^f[cd][0-9a-f]{2}:/.test(h) || /^fe[89ab][0-9a-f]:/.test(h) || /^::ffff:(10|127|192\.168)\./.test(h)
+  return false
+}
+
+/**
+ * Whether a website may be called publicly online. Never says "public" for an address that only works on this
+ * computer or network, and only after a real check reached it.
+ */
+export function siteReach(domain: string, check: { at: string; site: Pick<SiteCheckSummary, 'status' | 'error' | 'dns'> } | null): SiteReach {
+  if (isLocalAddress(domain)) return { state: 'local', why: `${domain} only works on this computer or local network – it is not publicly hosted.` }
+  const ips = check?.site.dns ? [...(check.site.dns.records.A ?? []), ...(check.site.dns.records.AAAA ?? [])] : []
+  if (ips.length && ips.every(isLocalAddress)) return { state: 'local', why: `${domain} points to a private address (${ips.slice(0, 2).join(', ')}): reachable only inside a local network, not publicly hosted.` }
+  if (!check) return { state: 'unchecked', why: 'Not checked yet. DDCC only calls a site publicly online after a check has reached it at its public address.' }
+  const when = new Date(check.at).toLocaleString()
+  if (check.site.status === 'down') return { state: 'unreachable', why: `Did not answer at the last check (${when})${check.site.error ? `: ${check.site.error}` : ''}.` }
+  return { state: 'public', why: `Answered at its public address at the last check (${when}).` }
 }
 
 export type WebsiteCheckResult =

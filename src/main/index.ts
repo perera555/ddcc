@@ -28,7 +28,7 @@ import { listComputers, renameComputer, setMainComputer } from './computers/comp
 import { approveComputer, cancelJoin, closePairing, joinComputer, openPairing, rejectComputer, stopPairing } from './computers/pairing'
 import { removeComputer, resolveConflict, setSyncPaused, stopSync, syncNow } from './computers/sync'
 import { alertCentre, markAlertsRead, saveAlertSettings, startScheduler, stopScheduler } from './security/alerts'
-import { addWebsite, checkAllWebsites, checkWebsite, listWebsites, openWebsite, setWebsiteArchived, setWebsiteMode, updateWebsite, websiteHistory, websiteRepairPlan, zapScanWebsite } from './websites/websites'
+import { addWebsite, checkAllWebsites, checkWebsite, listWebsites, openWebsite, publishedSites, setWebsiteArchived, setWebsiteMode, updateWebsite, websiteHistory, websiteRepairPlan, zapScanWebsite } from './websites/websites'
 import { addProject, addProjectFromParts, listCloneJobs, listProjects, pickFolder, scanProject, startClone } from './projects/projects'
 import { approveCommands, projectDetail, rescanProject, updateApp, updateProject } from './projects/project-details'
 import { dataLoad, dataPreview, dataSources } from './projects/project-data'
@@ -6790,6 +6790,118 @@ async function smokeTestDeployServer(win: BrowserWindow): Promise<string[]> {
   return failures
 }
 
+/** Phase 13 step 5: Websites shows "publicly online" only from real facts, plus DDCC's deployments. */
+async function smokeTestDeployStatus(win: BrowserWindow): Promise<string[]> {
+  const failures: string[] = []
+  const call = (channel: string, req?: unknown): Promise<any> =>
+    win.webContents.executeJavaScript(`window.ddcc.invoke(${JSON.stringify(channel)}, ${JSON.stringify(req ?? null)})`)
+  const expect = (cond: boolean, msg: string): void => {
+    if (!cond) failures.push(msg)
+  }
+  const js = (code: string): Promise<any> => win.webContents.executeJavaScript(code)
+  const fs = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { isLocalAddress, siteReach } = await import('../shared/websites')
+  const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms))
+  const prisma = (await import('./database/client')).getPrisma()
+  const base = join(tmpdir(), `ddcc-status-${process.pid}`)
+  fs.rmSync(base, { recursive: true, force: true })
+  const siteIds: string[] = []
+  try {
+    // The rule itself.
+    for (const h of ['localhost', 'app.localhost', 'shop.local', 'intranet', '127.0.0.1', '10.1.2.3', '172.20.0.5', '192.168.1.10', '100.64.1.1', '169.254.1.1', '::1', 'fd12:3456::1', 'fe80::1'])
+      expect(isLocalAddress(h), `${h} not seen as local`)
+    for (const h of ['8.8.8.8', '172.32.0.1', 'shop.example.org', '2606:4700::1111']) expect(!isLocalAddress(h), `${h} seen as local`)
+    const up = (dns?: string[]): any => ({ at: new Date().toISOString(), site: { status: 'up', error: null, dns: dns ? { records: { A: dns, AAAA: [] } } : null } })
+    expect(siteReach('localhost', up()).state === 'local', 'a local site that answered was called public')
+    expect(siteReach('shop.example.org', up(['192.168.0.20'])).state === 'local', 'a domain pointing to a private address was called public')
+    expect(siteReach('shop.example.org', null).state === 'unchecked', 'an unchecked site was not "unchecked"')
+    expect(siteReach('shop.example.org', { at: new Date().toISOString(), site: { status: 'down', error: 'timeout', dns: null } } as any).state === 'unreachable', 'a down site was not "unreachable"')
+    expect(siteReach('shop.example.org', up(['93.184.216.34'])).state === 'public', 'a checked public site was not "public"')
+
+    // A project with DDCC deployments, and its websites.
+    fs.mkdirSync(join(base, 'shop', 'dist'), { recursive: true })
+    fs.writeFileSync(join(base, 'shop', 'package.json'), JSON.stringify({ name: 'shop', scripts: { build: 'vite build' }, dependencies: { vite: '5', react: '18' } }))
+    await call('auth:logout')
+    await call('auth:login', { mode: 'user', login: 'expiring', password: 'Us3r-Passw0rd!' })
+    expect(!(await call('websites:published')).ok, 'a user read the published list')
+    await call('auth:logout')
+    await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+    const projectId = (await call('projects:add', { path: join(base, 'shop'), name: 'Status Shop' })).data?.id
+    const appId = (await call('projects:detail', { id: projectId })).data?.apps?.[0]?.id
+    const t0 = Date.now()
+    await prisma.deployment.create({ data: { appId, target: 'NETLIFY', resourceName: 'shop-live', method: 'upload', branch: 'production', commit: '-', production: true, state: 'ready', url: 'https://shop-live.ddcc-status.org', createdAt: new Date(t0 - 60000), finishedAt: new Date(t0 - 50000) } })
+    await prisma.deployment.create({ data: { appId, target: 'NETLIFY', resourceName: 'shop-live', method: 'upload', branch: 'draft', commit: '-', production: false, state: 'ready', url: 'https://preview--shop-live.ddcc-status.org', createdAt: new Date(t0 - 30000), finishedAt: new Date(t0 - 20000) } })
+    await prisma.deployment.create({ data: { appId, target: 'VPS', resourceName: 'VPS:/var/www/shop', method: 'ssh', branch: '20261224-000000', commit: '-', production: true, state: 'error', createdAt: new Date(t0 - 10000), finishedAt: new Date(t0) } })
+    const local = (await call('websites:add', { url: 'http://localhost:5173', name: 'Status Local', environment: 'DEVELOPMENT', projectId, ownershipConfirmed: true })).data
+    expect(local?.ok, `add local site: ${JSON.stringify(local)}`)
+    siteIds.push(local.website.id)
+    const pub1 = (await call('websites:published')).data ?? []
+    expect(pub1.some((p: any) => p.url === 'https://shop-live.ddcc-status.org' && p.projectId === projectId) && !pub1.some((p: any) => /preview--/.test(p.url)), `published list: ${JSON.stringify(pub1)}`)
+    const rowOf = async (id: string): Promise<any> => (await call('websites:list', {})).data?.find((w: any) => w.id === id)
+    const l = await rowOf(local.website.id)
+    expect(l?.reach?.state === 'local' && /not publicly hosted/.test(l.reach.why), `local reach: ${JSON.stringify(l?.reach)}`)
+    expect(l?.deployments?.length === 3 && l.deployments[0].target === 'VPS' && l.deployments[0].state === 'error' && l.deployments[2].sameDomain === false, `deployments on the site: ${JSON.stringify(l?.deployments)}`)
+
+    // UI before adding: the published box offers to add it (prefilled), the local card says local.
+    await win.webContents.reload()
+    let state: any = null
+    for (let i = 0; i < 240 && !state?.published; i++) {
+      await sleep(250)
+      state = await js(`(() => {
+        const tab = [...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'Websites');
+        if (tab && !document.querySelector('[data-testid=websites-panel]')) tab.click();
+        const card = document.querySelector('[data-testid="website-card-localhost"]');
+        return { published: document.querySelector('[data-testid=website-published]')?.textContent ?? '', reach: card?.querySelector('[data-testid=website-reach]')?.getAttribute('data-state'), deployed: card?.querySelector('[data-testid=website-deployed]')?.textContent ?? '' };
+      })()`)
+    }
+    expect(/shop-live\.ddcc-status\.org/.test(state?.published ?? '') && state?.reach === 'local' && /Your own VPS or server.*failed/.test(state?.deployed ?? ''), `websites UI: ${JSON.stringify(state)}`)
+    await js(`[...document.querySelectorAll('[data-testid=website-published-row]')].find(r => r.textContent.includes('shop-live.ddcc-status.org'))?.querySelector('[data-testid=website-published-add]')?.click()`)
+    await sleep(400)
+    const prefilled = await js(`[...document.querySelectorAll('[role=dialog] input')].map(i => i.value).join(' | ')`)
+    expect(/https:\/\/shop-live\.ddcc-status\.org/.test(prefilled), `add dialog not prefilled: ${prefilled}`)
+    await js(`[...document.querySelectorAll('[role=dialog] button')].find(b => /Cancel|Close/.test(b.textContent))?.click()`)
+    await screenshot(win, 'websites-published')
+
+    // Added: no longer offered; unchecked until a check reached it, then public.
+    const live = (await call('websites:add', { url: 'https://shop-live.ddcc-status.org', name: 'Status Live', projectId, ownershipConfirmed: true })).data
+    expect(live?.ok, `add live site: ${JSON.stringify(live)}`)
+    siteIds.push(live.website.id)
+    expect(!((await call('websites:published')).data ?? []).some((p: any) => /shop-live\.ddcc-status/.test(p.url)), 'an added site is still offered')
+    expect((await rowOf(live.website.id))?.reach?.state === 'unchecked', 'a new site was not "not confirmed online yet"')
+    const counts = { CRITICAL: 0, HIGH: 0, MEDIUM: 0, LOW: 0, INFO: 0 }
+    const site = { status: 'up', statusCode: 200, responseMs: 80, totalMs: 90, finalUrl: 'https://shop-live.ddcc-status.org/', redirects: [], https: 'ok', httpsDetail: '', headers: [], cookies: 0, error: null, dns: { domain: 'ddcc-status.org', records: { A: ['93.184.216.34'], AAAA: [], CNAME: [], MX: [], NS: [], TXT: [], CAA: [] }, spf: null, dmarc: null, changes: [], error: null, via: null } }
+    await prisma.securityScan.create({ data: { kind: 'website', websiteId: live.website.id, ok: true, finishedAt: new Date(), summary: { counts, filesChecked: 1, newCount: 0, resolvedCount: 0, site } as any } })
+    const lr = await rowOf(live.website.id)
+    expect(lr?.reach?.state === 'public' && lr.deployments.some((d: any) => d.sameDomain), `checked live site: ${JSON.stringify(lr?.reach)}`)
+    await prisma.securityScan.create({ data: { kind: 'website', websiteId: local.website.id, ok: true, finishedAt: new Date(), summary: { counts, filesChecked: 1, newCount: 0, resolvedCount: 0, site: { ...site, finalUrl: 'http://localhost:5173/', dns: null } } as any } })
+    expect((await rowOf(local.website.id))?.reach?.state === 'local', 'a local site became "public" after answering a check')
+
+    // Details lists the deployments; the tile counts public sites only.
+    await win.webContents.reload()
+    let d: any = null
+    for (let i = 0; i < 240 && !(d?.why && d?.deps); i++) {
+      await sleep(250)
+      d = await js(`(() => {
+        const tab = [...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'Websites');
+        if (tab && !document.querySelector('[data-testid=websites-panel]')) tab.click();
+        const card = document.querySelector('[data-testid="website-card-shop-live.ddcc-status.org"]');
+        if (card && !document.querySelector('[data-testid=website-details]')) card.querySelector('[data-testid=website-details-open]')?.click();
+        return { tile: document.querySelector('[data-testid=website-tile-public]')?.textContent ?? '', why: document.querySelector('[data-testid=website-reach-why]')?.textContent ?? '', deps: document.querySelectorAll('[data-testid=website-deployments] tr').length };
+      })()`)
+    }
+    expect(/Publicly online/.test(d?.why ?? '') && d?.deps === 3 && /^\d+Publicly online/.test(d?.tile ?? ''), `details: ${JSON.stringify(d)}`)
+    await screenshot(win, 'websites-reach-details')
+    await js(`[...document.querySelectorAll('[data-testid=website-details] button')].find(b => b.textContent === 'Close')?.click()`)
+  } finally {
+    for (const id of siteIds) await call('websites:archive', { id, archived: true }).catch(() => undefined)
+    await call('auth:logout')
+    fs.rmSync(base, { recursive: true, force: true })
+  }
+  console.log(`SMOKE_DEPLOYSTATUS ${failures.length ? 'issues' : 'ok'}`)
+  return failures
+}
+
 /** Phase 4 step 4: loading project data (SQL files, Prisma migrations) with preview and approval. */
 async function smokeTestProjectData(win: BrowserWindow): Promise<string[]> {
   const failures: string[] = []
@@ -8994,6 +9106,7 @@ async function smokeTestDatabase(win: BrowserWindow): Promise<string[]> {
   if (restarted.state === 'running' && want('DeployGit')) failures.push(...(await smokeTestDeployGit(win)).map((f) => `deploy git: ${f}`))
   if (restarted.state === 'running' && want('DeployUpload')) failures.push(...(await smokeTestDeployUpload(win)).map((f) => `deploy upload: ${f}`))
   if (restarted.state === 'running' && want('DeployServer')) failures.push(...(await smokeTestDeployServer(win)).map((f) => `deploy server: ${f}`))
+  if (restarted.state === 'running' && want('DeployStatus')) failures.push(...(await smokeTestDeployStatus(win)).map((f) => `deploy status: ${f}`))
   if (restarted.state === 'running' && want('Computer')) failures.push(...(await smokeTestComputer(win)).map((f) => `computer: ${f}`))
   if (restarted.state === 'running' && want('OneClick')) failures.push(...(await smokeTestOneClick(win)).map((f) => `one-click setup: ${f}`))
   if (restarted.state === 'running' && want('Readiness')) failures.push(...(await smokeTestReadiness(win)).map((f) => `readiness: ${f}`))
@@ -9193,6 +9306,7 @@ function registerHandlers(): void {
   handle('security:scanPackages', (req, { actor }) => scanProjectPackages(actor!, req))
   handle('security:findings', (req) => scanFindings(req))
   handle('websites:list', (req) => listWebsites(req))
+  handle('websites:published', () => publishedSites())
   handle('websites:add', (req, { actor }) => addWebsite(actor!, req))
   handle('websites:update', (req, { actor }) => updateWebsite(actor!, req))
   handle('websites:archive', (req, { actor }) => setWebsiteArchived(actor!, req))
