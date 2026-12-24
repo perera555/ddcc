@@ -236,6 +236,14 @@ export interface IpcContract {
   'products:review': { request: { id: string }; response: { ok: true; review: import('./products').ProductReview } | { ok: false; error: string } }
   'products:lastReview': { request: { id: string }; response: import('./products').ProductReview | null }
   'products:remove': { request: { id: string; confirm: boolean }; response: ActionResult }
+  'products:detail': { request: { id: string }; response: import('./products').ProductDetail | null }
+  'products:saveBranding': { request: { id: string; branding: Partial<import('./products').ProductBranding>; settings: import('./products').ProductSetting[] }; response: ActionResult }
+  'products:pickLogo': { request: void; response: string | null }
+  'products:setLogo': { request: { id: string; customerId?: string; path: string | null }; response: ActionResult }
+  'products:logo': { request: { id: string; file: string }; response: string | null }
+  'products:saveCustomer': { request: { productId: string; id?: string; name: string; email?: string; branding: Partial<import('./products').ProductBranding>; values: Record<string, string>; notes?: string }; response: { ok: true; id: string } | { ok: false; error: string } }
+  'products:removeCustomer': { request: { id: string; confirm: boolean }; response: ActionResult }
+  'products:preview': { request: { id: string; customerId?: string }; response: import('./products').ProductConfigPreview | null }
   'projects:relations': { request: { projectId: string }; response: import('./relations').ProjectRelations | null }
   'projects:addApps': { request: { projectId: string; path: string; role?: string }; response: { ok: true; apps: string[] } | { ok: false; error: string } }
   'projects:scan': { request: { path: string }; response: ScanResult }
@@ -448,6 +456,14 @@ export const IPC_ACCESS: Readonly<Record<IpcChannel, Access>> = {
   'products:review': 'admin',
   'products:lastReview': 'admin',
   'products:remove': 'admin',
+  'products:detail': 'admin',
+  'products:saveBranding': 'admin',
+  'products:pickLogo': 'admin',
+  'products:setLogo': 'admin',
+  'products:logo': 'admin',
+  'products:saveCustomer': 'admin',
+  'products:removeCustomer': 'admin',
+  'products:preview': 'admin',
   'projects:scan': { module: 'projects' },
   'projects:add': { module: 'projects' },
   'projects:addParts': { module: 'projects' },

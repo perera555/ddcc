@@ -110,7 +110,7 @@ function composerComponents(app: string, path: string): SbomComponent[] | null {
   })
 }
 
-const PRIVATE: { re: RegExp; why: string }[] = [
+export const PRIVATE: { re: RegExp; why: string }[] = [
   { re: /^\.env(\..+)?$/i, why: 'environment settings (passwords, keys)' },
   { re: /\.(pem|key|p12|pfx|jks|keystore|ppk|asc|gpg)$/i, why: 'key or certificate file' },
   { re: /^id_(rsa|dsa|ecdsa|ed25519)(\.pub)?$/i, why: 'SSH key' },
@@ -119,7 +119,7 @@ const PRIVATE: { re: RegExp; why: string }[] = [
   { re: /^(keystore|key)\.properties$/i, why: 'signing settings' },
   { re: /\.(sqlite3?|db)$/i, why: 'database file (may hold real customer data)' }
 ]
-const EXAMPLE = /\.(example|sample|template|dist)$/i
+export const EXAMPLE = /\.(example|sample|template|dist)$/i
 const SKIP = new Set(['node_modules', '.git', 'vendor', 'venv', '.venv', '__pycache__', '.next', '.nuxt', 'dist', 'build', 'out', 'coverage', '.turbo', '.cache'])
 
 function privateFiles(app: string, root: string): { app: string; file: string; why: string }[] {

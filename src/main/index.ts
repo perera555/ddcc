@@ -44,6 +44,7 @@ import { deployResources, deployView, linkDeploy, prepareDeploy, startDeploy } f
 import { prepareUpload, startUpload } from './deploy/upload-deploy'
 import { projectBuildPlan } from './build/compat'
 import { projectRelations } from './projects/relations'
+import { configPreview, logoData, pickLogo, productDetail, removeCustomer, saveBranding, saveCustomer, setLogo } from './products/branding'
 import { listProducts, productReview, removeProduct, reviewProduct, saveProduct } from './products/products'
 import { buildAll, buildHistory, openBuild, removeBuild, removeOlderBuilds, startBuild } from './build/builds'
 import { addServer, linkServer, listServers, prepareServerDeploy, probeServer, removeServer, startServerDeploy, testServer } from './deploy/server-deploy'
@@ -7409,6 +7410,88 @@ async function smokeTestProductReview(win: BrowserWindow): Promise<string[]> {
   return failures
 }
 
+/** Phase 14 step 2: product branding, settings and customers (no secrets). */
+async function smokeTestProductBrand(win: BrowserWindow): Promise<string[]> {
+  const failures: string[] = []
+  const call = (channel: string, req?: unknown): Promise<any> =>
+    win.webContents.executeJavaScript(`window.ddcc.invoke(${JSON.stringify(channel)}, ${JSON.stringify(req ?? null)})`)
+  const expect = (cond: boolean, msg: string): void => {
+    if (!cond) failures.push(msg)
+  }
+  const fs = await import('node:fs')
+  const { randomBytes } = await import('node:crypto')
+  const { tmpdir } = await import('node:os')
+  const { productsRoot } = await import('./products/branding')
+  const base = join(tmpdir(), `ddcc-brand-${process.pid}`)
+  fs.rmSync(base, { recursive: true, force: true })
+  const root = join(base, 'brandapp')
+  fs.mkdirSync(root, { recursive: true })
+  fs.writeFileSync(join(root, 'package.json'), JSON.stringify({ name: 'brandapp', scripts: { start: 'node s.js' } }))
+  const png = join(base, 'logo.png')
+  fs.writeFileSync(png, Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), randomBytes(64)]))
+  fs.writeFileSync(join(base, 'fake.png'), 'not a png')
+  fs.writeFileSync(join(base, 'evil.svg'), '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>')
+  fs.writeFileSync(join(base, 'ok.svg'), '<svg xmlns="http://www.w3.org/2000/svg"><rect width="4" height="4"/></svg>')
+  const token = 'ghp_' + randomBytes(27).toString('base64').replace(/[^A-Za-z0-9]/g, 'x').slice(0, 36)
+  let id = ''
+  try {
+    await call('auth:logout')
+    await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+    const projectId = (await call('projects:add', { path: root, name: 'Brand App' })).data?.id
+    const appId = (await call('projects:detail', { id: projectId })).data?.apps?.[0]?.id
+    id = (await call('products:save', { projectId, name: 'Brand Pro', version: '2.1.0', appIds: [appId] })).data?.id
+    const sb = async (branding: any, settings: any[] = []): Promise<any> => (await call('products:saveBranding', { id, branding, settings })).data
+    expect((await sb({ primaryColor: 'red' }))?.ok === false, 'bad colour accepted')
+    expect((await sb({ website: 'http://x.com' }))?.ok === false, 'http website accepted')
+    expect((await sb({ productName: '<b>x</b>' }))?.ok === false, 'markup in name accepted')
+    expect(/password or key/.test((await sb({}, [{ key: 'DB_PASSWORD', label: 'x', default: '' }]))?.error ?? ''), 'secret setting name accepted')
+    expect(/looks like a key/.test((await sb({}, [{ key: 'GITHUB_X', label: 'x', default: token }]))?.error ?? ''), 'secret default accepted')
+    expect((await sb({}, [{ key: 'lower', label: '', default: '' }]))?.ok === false, 'lower-case key accepted')
+    const ok = await sb({ productName: 'Brand Pro', company: 'Acme Ltd', website: 'https://acme.example.com', supportEmail: 'help@acme.example.com', primaryColor: '#112233', accentColor: '#445566', copyright: '© 2026 Acme Ltd' }, [{ key: 'SITE_TITLE', label: 'Title', default: 'Brand Pro' }, { key: 'DEFAULT_LANGUAGE', label: 'Language', default: '' }])
+    expect(ok?.ok, `branding: ${JSON.stringify(ok)}`)
+    expect((await call('products:setLogo', { id, path: join(base, 'fake.png') })).data?.ok === false, 'fake PNG accepted')
+    expect(/scripts/.test((await call('products:setLogo', { id, path: join(base, 'evil.svg') })).data?.error ?? ''), 'SVG with script accepted')
+    expect((await call('products:setLogo', { id, path: png })).data?.ok, 'PNG logo refused')
+    let d = (await call('products:detail', { id })).data
+    expect(d?.branding?.company === 'Acme Ltd' && /^logo-product-\d+\.png$/.test(d.branding.logo ?? '') && d.settings.length === 2, `detail: ${JSON.stringify(d)}`)
+    expect(fs.existsSync(join(productsRoot(), id, d?.branding?.logo ?? 'x')), 'logo not copied into DDCC data')
+    expect(/^data:image\/png;base64,/.test((await call('products:logo', { id, file: d?.branding?.logo })).data ?? ''), 'logo preview missing')
+    expect((await call('products:logo', { id, file: '../../config/x.png' })).data === null, 'logo path traversal')
+    const sc = async (req: any): Promise<any> => (await call('products:saveCustomer', { productId: id, branding: {}, values: {}, ...req })).data
+    const c1 = await sc({ name: 'Beta Shop', email: 'it@beta.example.com', branding: { primaryColor: '#aa0000', productName: 'Beta Store' }, values: { SITE_TITLE: 'Beta Store' } })
+    expect(c1?.ok, `customer: ${JSON.stringify(c1)}`)
+    expect((await sc({ name: 'Beta Shop' }))?.ok === false, 'duplicate customer accepted')
+    expect((await sc({ name: 'Gamma', values: { OTHER: 'x' } }))?.ok === false, 'unknown setting accepted')
+    expect(/looks like a key/.test((await sc({ name: 'Gamma', values: { SITE_TITLE: token } }))?.error ?? ''), 'secret value accepted')
+    expect((await sc({ name: 'Gamma', email: 'nope' }))?.ok === false, 'bad email accepted')
+    expect((await call('products:setLogo', { id, customerId: c1?.id, path: join(base, 'ok.svg') })).data?.ok, 'customer SVG refused')
+    const pv = (await call('products:preview', { id, customerId: c1?.id })).data
+    expect(pv?.customer === 'Beta Shop' && pv.branding.primaryColor === '#aa0000' && pv.branding.accentColor === '#445566' && pv.branding.productName === 'Beta Store' && pv.branding.company === 'Acme Ltd' && /\.svg$/.test(pv.branding.logo) && pv.settings.SITE_TITLE === 'Beta Store' && pv.empty.join() === 'DEFAULT_LANGUAGE', `preview: ${JSON.stringify(pv)}`)
+    const gp = (await call('products:preview', { id })).data
+    expect(gp?.customer === null && gp.branding.primaryColor === '#112233' && gp.settings.SITE_TITLE === 'Brand Pro', `general preview: ${JSON.stringify(gp)}`)
+    // Editing the customer keeps its logo.
+    expect((await sc({ id: c1?.id, name: 'Beta Shop', branding: { primaryColor: '#bb0000' }, values: {} }))?.ok, 'customer edit failed')
+    d = (await call('products:detail', { id })).data
+    const cr = d?.customers?.[0]
+    expect(cr?.branding?.primaryColor === '#bb0000' && /\.svg$/.test(cr.branding.logo ?? '') && !cr.branding.productName, `customer after edit: ${JSON.stringify(cr)}`)
+    expect(!JSON.stringify(d).includes(token), 'a secret was stored')
+    await call('auth:logout')
+    await call('auth:login', { mode: 'user', login: 'expiring', password: 'Us3r-Passw0rd!' })
+    expect(!(await call('products:detail', { id })).ok && !(await call('products:saveCustomer', { productId: id, name: 'Hack', branding: {}, values: {} })).ok && !(await call('products:setLogo', { id, path: png })).ok, 'a user reached product branding')
+    await call('auth:logout')
+    await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+    expect((await call('products:removeCustomer', { id: c1?.id, confirm: false })).data?.ok === false, 'customer removed without confirmation')
+    expect((await call('products:removeCustomer', { id: c1?.id, confirm: true })).data?.ok, 'customer not removed')
+    expect(fs.readdirSync(root).join() === 'package.json', 'project files changed')
+  } finally {
+    if (id) await call('products:remove', { id, confirm: true })
+    await call('auth:logout')
+    fs.rmSync(base, { recursive: true, force: true })
+  }
+  console.log(`SMOKE_PRODUCTBRAND ${failures.length ? 'issues' : 'ok'}`)
+  return failures
+}
+
 /** Phase 4 step 4: loading project data (SQL files, Prisma migrations) with preview and approval. */
 async function smokeTestProjectData(win: BrowserWindow): Promise<string[]> {
   const failures: string[] = []
@@ -9620,6 +9703,7 @@ async function smokeTestDatabase(win: BrowserWindow): Promise<string[]> {
   if (restarted.state === 'running' && want('Master')) failures.push(...(await smokeTestMaster(win)).map((f) => `master controls: ${f}`))
   if (restarted.state === 'running' && want('Relations')) failures.push(...(await smokeTestRelations(win)).map((f) => `relations: ${f}`))
   if (restarted.state === 'running' && want('ProductReview')) failures.push(...(await smokeTestProductReview(win)).map((f) => `product review: ${f}`))
+  if (restarted.state === 'running' && want('ProductBrand')) failures.push(...(await smokeTestProductBrand(win)).map((f) => `product brand: ${f}`))
   if (restarted.state === 'running' && want('Computer')) failures.push(...(await smokeTestComputer(win)).map((f) => `computer: ${f}`))
   if (restarted.state === 'running' && want('OneClick')) failures.push(...(await smokeTestOneClick(win)).map((f) => `one-click setup: ${f}`))
   if (restarted.state === 'running' && want('Readiness')) failures.push(...(await smokeTestReadiness(win)).map((f) => `readiness: ${f}`))
@@ -9749,6 +9833,14 @@ function registerHandlers(): void {
   handle('products:review', (req, { actor }) => reviewProduct(actor!, req))
   handle('products:lastReview', (req, { actor }) => productReview(actor!, req))
   handle('products:remove', (req, { actor }) => removeProduct(actor!, req))
+  handle('products:detail', (req, { actor }) => productDetail(actor!, req))
+  handle('products:saveBranding', (req, { actor }) => saveBranding(actor!, req))
+  handle('products:pickLogo', (_req, { event }) => pickLogo(event.sender))
+  handle('products:setLogo', (req, { actor }) => setLogo(actor!, req))
+  handle('products:logo', (req, { actor }) => logoData(actor!, req))
+  handle('products:saveCustomer', (req, { actor }) => saveCustomer(actor!, req))
+  handle('products:removeCustomer', (req, { actor }) => removeCustomer(actor!, req))
+  handle('products:preview', (req, { actor }) => configPreview(actor!, req))
   handle('projects:scan', (req) => scanProject(req))
   handle('projects:add', (req, { actor }) => addProject(actor!, req))
   handle('projects:addParts', (req, { actor }) => addProjectFromParts(actor!, req))

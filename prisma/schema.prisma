@@ -769,9 +769,32 @@ model Product {
   /// last readiness review (credentials masked, licences, SBOM components)
   review      Json?
   reviewedAt  DateTime?
+  /// Phase 14 step 2: { productName, company, website, supportEmail, primaryColor, accentColor, logo, copyright }
+  branding    Json?
+  /// Phase 14 step 2: settings each customer gets [{ key, label, default }] – never secrets
+  settings    Json?
   createdById String?
   createdAt   DateTime  @default(now())
   updatedAt   DateTime  @updatedAt
+  customers   ProductCustomer[]
 
   @@index([projectId])
+}
+
+/// Phase 14 step 2: a customer of a product with their own branding and settings (no secrets).
+model ProductCustomer {
+  id        String   @id @default(cuid())
+  productId String
+  product   Product  @relation(fields: [productId], references: [id], onDelete: Cascade)
+  name      String
+  email     String?
+  /// branding fields that differ from the product's
+  branding  Json?
+  /// { KEY: value } for the product's settings
+  values    Json?
+  notes     String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([productId, name])
 }

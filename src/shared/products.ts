@@ -73,3 +73,83 @@ export interface ProductInput {
 }
 
 export const PRODUCT_VERSION_RE = /^\d{1,4}\.\d{1,4}\.\d{1,4}(?:-[0-9A-Za-z.-]{1,20})?$/
+
+// ── Phase 14 step 2: branding and customers ─────────────────────────────────
+
+export interface ProductBranding {
+  productName: string
+  company: string
+  website: string
+  supportEmail: string
+  /** #rrggbb */
+  primaryColor: string
+  accentColor: string
+  /** File name of the logo copied into DDCC's data folder (null = none). */
+  logo: string | null
+  copyright: string
+}
+
+export const EMPTY_BRANDING: ProductBranding = { productName: '', company: '', website: '', supportEmail: '', primaryColor: '#2563eb', accentColor: '#0ea5e9', logo: null, copyright: '' }
+
+/** A setting every customer copy gets (for example SITE_TITLE). Never a password or key: those are entered at installation. */
+export interface ProductSetting {
+  key: string
+  label: string
+  default: string
+}
+
+export interface ProductCustomerRow {
+  id: string
+  name: string
+  email: string | null
+  /** Only the fields that differ from the product's branding. */
+  branding: Partial<ProductBranding>
+  values: Record<string, string>
+  notes: string | null
+}
+
+export interface ProductDetail {
+  id: string
+  name: string
+  version: string
+  branding: ProductBranding
+  settings: ProductSetting[]
+  customers: ProductCustomerRow[]
+}
+
+/** What a customer package would carry: product branding with the customer's changes, and every setting filled in. */
+export interface ProductConfigPreview {
+  customer: string | null
+  branding: ProductBranding
+  settings: Record<string, string>
+  /** Settings with no value (neither the customer's nor a default). */
+  empty: string[]
+}
+
+export const SETTING_KEY_RE = /^[A-Z][A-Z0-9_]{1,63}$/
+/** Setting names that point to secrets: refused – secrets are never stored in a product or a package. */
+export const SECRET_KEY_RE = /(PASS|SECRET|TOKEN|PRIVATE|API_?KEY|ACCESS_?KEY|CREDENTIAL|DATABASE_URL|DSN|SALT|SIGNING)/i
+
+// ── Phase 14 step 3: final package ──────────────────────────────────────────
+
+export interface PackagePlan {
+  /** Present only when nothing blocks; approve with it within 15 minutes. */
+  token: string | null
+  customer: string | null
+  fileName: string
+  apps: { name: string; build: string | null; files: number; bytes: number }[]
+  /** Generated: licence, notices, SBOM, docs, branding/settings. */
+  documents: string[]
+  /** Left out of the package (private files, source maps). */
+  excluded: { file: string; why: string }[]
+  bytes: number
+  blockers: string[]
+  warnings: string[]
+}
+
+export interface PackageRow {
+  file: string
+  bytes: number
+  sha256: string | null
+  createdAt: string
+}
