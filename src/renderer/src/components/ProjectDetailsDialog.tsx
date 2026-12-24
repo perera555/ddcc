@@ -10,6 +10,7 @@ import type { HostingConnectionRow } from '../../../shared/hosting'
 import { callBackend } from '../lib/backend'
 import { ServerDeployBox } from './ServerDeployBox'
 import { BuildSection } from './BuildSection'
+import { AddSourcesBox } from './AddSourcesBox'
 import { FixDialog } from './SystemPanel'
 
 const input = 'w-full rounded-md border border-slate-600 bg-slate-900 px-2 py-1.5 text-sm outline-none focus:border-sky-500'
@@ -178,6 +179,7 @@ export default function ProjectDetailsDialog(props: { id: string; onClose: () =>
             {d.canApprove && <ReadinessSection projectId={props.id} projectName={d.project.name} stamp={d.apps.map((a) => `${a.commandsApproved}${a.startCommand}`).join()} />}
             </div>
             <div className={detailTab === 'apps' ? 'space-y-5' : 'hidden'} onClickCapture={() => setDetailTab('apps')} data-testid="detail-panel-apps">
+            <AddSourcesBox projectId={props.id} isAdmin={d.canApprove} onAdded={() => void load()} />
             <div>
               <h4 className="mb-1 text-sm font-semibold">Apps</h4>
               <p className="mb-2 text-xs text-slate-400">

@@ -29,7 +29,8 @@ import { approveComputer, cancelJoin, closePairing, joinComputer, openPairing, r
 import { removeComputer, resolveConflict, setSyncPaused, stopSync, syncNow } from './computers/sync'
 import { alertCentre, markAlertsRead, saveAlertSettings, startScheduler, stopScheduler } from './security/alerts'
 import { addWebsite, checkAllWebsites, checkWebsite, listWebsites, openWebsite, publishedSites, setWebsiteArchived, setWebsiteMode, updateWebsite, websiteHistory, websiteRepairPlan, zapScanWebsite } from './websites/websites'
-import { addProject, addProjectFromParts, listCloneJobs, listProjects, pickFolder, scanProject, startClone } from './projects/projects'
+import { addProject, addProjectFromParts, listCloneJobs, listProjects, pickFolder, pickZip, scanProject, startClone } from './projects/projects'
+import { addAppsToProject, extractZip } from './projects/more-sources'
 import { approveCommands, projectDetail, rescanProject, updateApp, updateProject } from './projects/project-details'
 import { dataLoad, dataPreview, dataSources } from './projects/project-data'
 import { applyFix, codeCheck, undoFix } from './projects/code-fixes'
@@ -7050,6 +7051,115 @@ async function smokeTestBuildRun(win: BrowserWindow): Promise<string[]> {
   return failures
 }
 
+/** Phase 5 step 1: more sources in one project, safe ZIP unpacking. */
+async function smokeTestMultiSource(win: BrowserWindow): Promise<string[]> {
+  const failures: string[] = []
+  const call = (channel: string, req?: unknown): Promise<any> =>
+    win.webContents.executeJavaScript(`window.ddcc.invoke(${JSON.stringify(channel)}, ${JSON.stringify(req ?? null)})`)
+  const expect = (cond: boolean, msg: string): void => {
+    if (!cond) failures.push(msg)
+  }
+  const fs = await import('node:fs')
+  const zlib = await import('node:zlib')
+  const { tmpdir } = await import('node:os')
+  const base = join(tmpdir(), `ddcc-multisrc-${process.pid}`)
+  fs.rmSync(base, { recursive: true, force: true })
+  const put = (rel: string, data: string): void => {
+    fs.mkdirSync(dirname(join(base, rel)), { recursive: true })
+    fs.writeFileSync(join(base, rel), data)
+  }
+  // Minimal ZIP writer: entries {name, data, mode?, raw?: stored bytes override, size?: claimed size}.
+  const zip = (file: string, entries: { name: string; data: string | Buffer; mode?: number; deflate?: boolean; claim?: number }[]): string => {
+    const locals: Buffer[] = []
+    const centrals: Buffer[] = []
+    let off = 0
+    for (const e of entries) {
+      const data = Buffer.isBuffer(e.data) ? e.data : Buffer.from(e.data)
+      const comp = e.deflate ? zlib.deflateRawSync(data) : data
+      const name = Buffer.from(e.name)
+      const crc = zlib.crc32(data)
+      const size = e.claim ?? data.length
+      const lh = Buffer.alloc(30)
+      lh.writeUInt32LE(0x04034b50, 0); lh.writeUInt16LE(20, 4); lh.writeUInt16LE(0, 6); lh.writeUInt16LE(e.deflate ? 8 : 0, 8)
+      lh.writeUInt32LE(crc, 14); lh.writeUInt32LE(comp.length, 18); lh.writeUInt32LE(size, 22); lh.writeUInt16LE(name.length, 26)
+      locals.push(lh, name, comp)
+      const ch = Buffer.alloc(46)
+      ch.writeUInt32LE(0x02014b50, 0); ch.writeUInt16LE((3 << 8) | 20, 4); ch.writeUInt16LE(20, 6); ch.writeUInt16LE(0, 8); ch.writeUInt16LE(e.deflate ? 8 : 0, 10)
+      ch.writeUInt32LE(crc, 16); ch.writeUInt32LE(comp.length, 20); ch.writeUInt32LE(size, 24); ch.writeUInt16LE(name.length, 28)
+      ch.writeUInt32LE(((e.mode ?? 0o100644) << 16) >>> 0, 38); ch.writeUInt32LE(off, 42)
+      centrals.push(ch, name)
+      off += 30 + name.length + comp.length
+    }
+    const cd = Buffer.concat(centrals)
+    const end = Buffer.alloc(22)
+    end.writeUInt32LE(0x06054b50, 0); end.writeUInt16LE(entries.length, 8); end.writeUInt16LE(entries.length, 10); end.writeUInt32LE(cd.length, 12); end.writeUInt32LE(off, 16)
+    const path = join(base, file)
+    fs.writeFileSync(path, Buffer.concat([...locals, cd, end]))
+    return path
+  }
+  const pkg = (name: string, deps: Record<string, string>): string => JSON.stringify({ name, scripts: { start: 'node s.js' }, dependencies: deps })
+  try {
+    fs.mkdirSync(join(base, 'out'), { recursive: true })
+    put('main/package.json', pkg('main-web', { react: '18', vite: '5' }))
+    put('other/package.json', pkg('other-api', { express: '4' }))
+    put('elsewhere/package.json', pkg('worker', { bullmq: '5' }))
+    put('owned/package.json', pkg('owned', { express: '4' }))
+    const good = zip('good.zip', [
+      { name: 'shop/', data: '', mode: 0o40755 },
+      { name: 'shop/package.json', data: pkg('shop-admin', { react: '18', vite: '5' }), deflate: true },
+      { name: 'shop/src/a.js', data: 'console.log(1)\n'.repeat(50), deflate: true },
+    ])
+    const evil = [
+      zip('trav.zip', [{ name: '../escape.txt', data: 'x' }]),
+      zip('abs.zip', [{ name: 'C:/Windows/x.txt', data: 'x' }]),
+      zip('link.zip', [{ name: 'l', data: 'C:/Windows', mode: 0o120777 }]),
+      zip('bomb.zip', [{ name: 'b.txt', data: Buffer.alloc(5_000_000), deflate: true }]),
+      zip('dup.zip', [{ name: 'a.txt', data: 'x' }, { name: 'A.txt', data: 'y' }]),
+    ]
+    await call('auth:logout')
+    await call('auth:login', { mode: 'user', login: 'expiring', password: 'Us3r-Passw0rd!' })
+    const u = await call('projects:extractZip', { zipPath: good, destParent: join(base, 'out'), folderName: 'u' })
+    expect(!u.ok || !u.data?.ok, 'a user unpacked a ZIP')
+    await call('auth:logout')
+    await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+    for (const z of evil) {
+      const r = (await call('projects:extractZip', { zipPath: z, destParent: join(base, 'out'), folderName: 'e' })).data
+      expect(r && !r.ok, `unsafe ZIP accepted: ${z} ${JSON.stringify(r)}`)
+    }
+    expect(!fs.existsSync(join(base, 'out', 'e')) || fs.readdirSync(join(base, 'out', 'e')).length === 0, 'something was written from an unsafe ZIP')
+    expect(!fs.existsSync(join(base, 'escape.txt')), 'path traversal wrote outside')
+    const ex = (await call('projects:extractZip', { zipPath: good, destParent: join(base, 'out'), folderName: 'shop' })).data
+    expect(ex?.ok && ex.files === 2 && /shop[\\/]shop$/.test(ex.path) && fs.existsSync(join(ex.path, 'src', 'a.js')), `extract: ${JSON.stringify(ex)}`)
+    const again = (await call('projects:extractZip', { zipPath: good, destParent: join(base, 'out'), folderName: 'shop' })).data
+    expect(again && !again.ok && /already exists/.test(again.error), 'unpacked over an existing folder')
+    const projectId = (await call('projects:add', { path: join(base, 'main'), name: 'Multi Main' })).data?.id
+    const ownedId = (await call('projects:add', { path: join(base, 'owned'), name: 'Multi Owned' })).data?.id
+    expect(!!projectId && !!ownedId, 'projects not added')
+    const a1 = (await call('projects:addApps', { projectId, path: join(base, 'other'), role: 'BACKEND' })).data
+    expect(a1?.ok && a1.apps.length === 1, `add folder: ${JSON.stringify(a1)}`)
+    const a2 = ex?.ok ? (await call('projects:addApps', { projectId, path: ex.path })).data : null
+    expect(a2?.ok, `add zip apps: ${JSON.stringify(a2)}`)
+    const clash = (await call('projects:addApps', { projectId, path: join(base, 'owned') })).data
+    expect(clash && !clash.ok && /belongs/.test(clash.error), `clash: ${JSON.stringify(clash)}`)
+    const inside = (await call('projects:addApps', { projectId, path: join(base, 'main') })).data
+    expect(inside && !inside.ok, 'added the project own folder again')
+    const det = (await call('projects:detail', { id: projectId })).data
+    const paths = (det?.apps ?? []).map((x: any) => x.path)
+    expect(paths.length === 3 && paths.some((p: string) => /other$/.test(p)) && paths.some((p: string) => /shop$/.test(p)), `detail apps: ${JSON.stringify(paths)}`)
+    expect(det?.apps?.find((x: any) => /other$/.test(x.path))?.role === 'BACKEND', 'manual role not kept')
+    expect(fs.existsSync(join(base, 'other', 'package.json')) && !fs.existsSync(join(base, 'main', 'other')), 'files were moved or copied')
+    await call('auth:logout')
+    await call('auth:login', { mode: 'user', login: 'expiring', password: 'Us3r-Passw0rd!' })
+    const ua = await call('projects:addApps', { projectId, path: join(base, 'elsewhere') })
+    expect(!ua.ok || !ua.data?.ok, 'a user added apps to someone else\u2019s project')
+  } finally {
+    await call('auth:logout')
+    fs.rmSync(base, { recursive: true, force: true })
+  }
+  console.log(`SMOKE_MULTISOURCE ${failures.length ? 'issues' : 'ok'}`)
+  return failures
+}
+
 /** Phase 4 step 4: loading project data (SQL files, Prisma migrations) with preview and approval. */
 async function smokeTestProjectData(win: BrowserWindow): Promise<string[]> {
   const failures: string[] = []
@@ -9257,6 +9367,7 @@ async function smokeTestDatabase(win: BrowserWindow): Promise<string[]> {
   if (restarted.state === 'running' && want('DeployStatus')) failures.push(...(await smokeTestDeployStatus(win)).map((f) => `deploy status: ${f}`))
   if (restarted.state === 'running' && want('BuildPlan')) failures.push(...(await smokeTestBuildPlan(win)).map((f) => `build plan: ${f}`))
   if (restarted.state === 'running' && want('BuildRun')) failures.push(...(await smokeTestBuildRun(win)).map((f) => `build run: ${f}`))
+  if (restarted.state === 'running' && want('MultiSource')) failures.push(...(await smokeTestMultiSource(win)).map((f) => `multi source: ${f}`))
   if (restarted.state === 'running' && want('Computer')) failures.push(...(await smokeTestComputer(win)).map((f) => `computer: ${f}`))
   if (restarted.state === 'running' && want('OneClick')) failures.push(...(await smokeTestOneClick(win)).map((f) => `one-click setup: ${f}`))
   if (restarted.state === 'running' && want('Readiness')) failures.push(...(await smokeTestReadiness(win)).map((f) => `readiness: ${f}`))
@@ -9377,6 +9488,9 @@ function registerHandlers(): void {
   handle('mariadb:install', (req, { actor }) => startMariaInstall(actor!, req))
   handle('mariadb:startStop', (req, { actor }) => mariaStartStop(actor!, req))
   handle('projects:pickFolder', (_req, { event }) => pickFolder(event.sender))
+  handle('projects:pickZip', (_req, { event }) => pickZip(event.sender))
+  handle('projects:extractZip', (req, { actor }) => extractZip(actor!, req))
+  handle('projects:addApps', (req, { actor }) => addAppsToProject(actor!, req))
   handle('projects:scan', (req) => scanProject(req))
   handle('projects:add', (req, { actor }) => addProject(actor!, req))
   handle('projects:addParts', (req, { actor }) => addProjectFromParts(actor!, req))

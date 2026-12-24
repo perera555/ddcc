@@ -37,7 +37,7 @@ import { analyzeFolder, checkFolder } from './analyzer'
 const isAdmin = (a: Actor): boolean => a.role === 'OWNER' || a.role === 'ADMIN'
 
 /** Folders that can never be a project (or contain one): Windows, programs, and DDCC's own data. */
-function forbiddenFolders(): string[] {
+export function forbiddenFolders(): string[] {
   const env = process.env
   return [env['SystemRoot'], env['ProgramFiles'], env['ProgramFiles(x86)'], env['ProgramData'], app.getPath('userData')].filter((p): p is string => !!p)
 }
@@ -50,6 +50,13 @@ export async function pickFolder(sender: WebContents): Promise<string | null> {
   return res.canceled ? null : (res.filePaths[0] ?? null)
 }
 
+export async function pickZip(sender: WebContents): Promise<string | null> {
+  const win = BrowserWindow.fromWebContents(sender)
+  const options = { title: 'Choose a ZIP archive', properties: ['openFile' as const], filters: [{ name: 'ZIP archives', extensions: ['zip'] }] }
+  const res = win ? await dialog.showOpenDialog(win, options) : await dialog.showOpenDialog(options)
+  return res.canceled ? null : (res.filePaths[0] ?? null)
+}
+
 /** Read-only scan of a folder: nothing is written, nothing is run. */
 export async function scanProject(req: { path?: unknown } | undefined): Promise<ScanResult> {
   const folder = await checkFolder(req?.path, forbiddenFolders())
@@ -57,7 +64,7 @@ export async function scanProject(req: { path?: unknown } | undefined): Promise<
   return analyzeFolder(folder.path)
 }
 
-function startCommand(a: DetectedApp, script: string | null): string | null {
+export function startCommand(a: DetectedApp, script: string | null): string | null {
   if (!script) return null
   const pm = a.packageManager && ['npm', 'pnpm', 'yarn', 'bun'].includes(a.packageManager) ? a.packageManager : 'npm'
   return `${pm} run ${script}`
@@ -424,7 +431,7 @@ export function listCloneJobs(actor: Actor): CloneJob[] {
 }
 
 /** True when this folder was downloaded by DDCC for this user (the project's source is then GitHub). */
-function clonedByDdcc(actor: Actor, path: string): boolean {
+export function clonedByDdcc(actor: Actor, path: string): boolean {
   return cloneJobs.some((j) => j.actorId === actor.id && j.state === 'done' && j.path.toLowerCase() === path.toLowerCase())
 }
 
