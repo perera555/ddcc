@@ -3734,11 +3734,12 @@ async function smokeTestProjectRun(win: BrowserWindow): Promise<string[]> {
   expect((await status(api.id))?.health === 'ok', 'health did not recover')
 
   // Restart after a crash: up to 3 times, then DDCC gives up.
-  const waitUp = async (appId: string): Promise<any> => {
+  const waitUp = async (appId: string, restarts = 0): Promise<any> => {
     let st: any = null
     for (let i = 0; i < 200; i++) {
       st = await status(appId)
-      if (st?.status === 'running' && st.ready) return st
+      // The restarted run (not the old one that has not noticed its crash yet on a busy computer).
+      if (st?.status === 'running' && st.ready && (st.restarts ?? 0) >= restarts) return st
       await sleep(250)
     }
     return st
@@ -3746,7 +3747,7 @@ async function smokeTestProjectRun(win: BrowserWindow): Promise<string[]> {
   for (let n = 1; n <= 3; n++) {
     await get(pWeb, '/crash')
     await sleep(800)
-    const st = await waitUp(web.id)
+    const st = await waitUp(web.id, n)
     expect(st?.status === 'running' && st.restarts === n && (await get(pWeb)) === 'hi from shop-web', `restart ${n} failed: ${JSON.stringify(st)}`)
   }
   await get(pWeb, '/crash')

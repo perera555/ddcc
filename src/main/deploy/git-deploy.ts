@@ -89,8 +89,10 @@ export async function deployView(actor: Actor, req: { projectId?: unknown } | un
   for (const a of apps)
     for (const d of a.deployments)
       if (!DEPLOY_FINAL.includes(d.state as DeploymentState) && !following.has(d.id) && !isUploadFollowed(d.id) && !isServerFollowed(d.id)) {
-        const upd = await prisma.deployment.update({ where: { id: d.id }, data: { state: 'unknown', message: 'DDCC was closed while following this deployment. See its result at the provider.', finishedAt: new Date() } })
-        Object.assign(d, upd)
+        // Only if it is still exactly as read: it may have finished in the meantime (then the saved result stays).
+        await prisma.deployment.updateMany({ where: { id: d.id, state: d.state, finishedAt: null }, data: { state: 'unknown', message: 'DDCC was closed while following this deployment. See its result at the provider.', finishedAt: new Date() } })
+        const fresh = await prisma.deployment.findUnique({ where: { id: d.id } })
+        if (fresh) Object.assign(d, fresh)
       }
   return apps.map((a) => ({
     appId: a.id,
@@ -161,8 +163,8 @@ export async function startDeploy(actor: Actor, req: { token?: unknown; githubCo
   if (now !== p.commit) return { ok: false, error: 'The repository changed since you pressed Deploy (another commit is checked out). Press Deploy again.' }
   const target = link.target as GitDeployTarget
   const d = await prisma.deployment.create({ data: { appId: p.appId, target, resourceName: link.resourceName, branch: p.branch, commit: p.commit, production: p.production, state: 'pushing', createdById: actor.id } })
-  await prisma.auditLog.create({ data: { actorId: actor.id, action: 'deploy.started', targetType: 'AppUnit', targetId: p.appId, details: { app: app.name, target, project: link.resourceName, branch: p.branch, commit: p.commit.slice(0, 12), production: p.production } } })
   following.add(d.id)
+  await prisma.auditLog.create({ data: { actorId: actor.id, action: 'deploy.started', targetType: 'AppUnit', targetId: p.appId, details: { app: app.name, target, project: link.resourceName, branch: p.branch, commit: p.commit.slice(0, 12), production: p.production } } })
   void runDeployment(actor, d.id, p, link, req?.githubConnectionId ? String(req.githubConnectionId) : '').catch(async (e) => {
     following.delete(d.id)
     await prisma.deployment.update({ where: { id: d.id }, data: { state: 'error', message: `DDCC could not follow it: ${apiError(e)}`, finishedAt: new Date() } }).catch(() => undefined)

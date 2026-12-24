@@ -71,10 +71,11 @@ function remember(run: Run, sample: Sample, portOwners: number[] = []): void {
   // happens to reuse the pid out.
   const until = (run.endedAt?.getTime() ?? Date.now()) + 1000
   for (const p of sample.procs.values()) if (p.ppid === run.pid && p.pid !== run.pid && p.created >= since && p.created <= until) run.seen.set(p.pid, p.created)
-  // The program serving the app's own port, if it started after the app did.
+  // The program serving the app's own port, if it started while this run was going (not a restarted instance
+  // that now uses the same port).
   for (const pid of portOwners) {
     const p = sample.procs.get(pid)
-    if (p && p.created >= since && pid !== process.pid) run.seen.set(pid, p.created)
+    if (p && p.created >= since && p.created <= until && pid !== process.pid && !newerRunOwns(run, pid)) run.seen.set(pid, p.created)
   }
   // Programs whose parent was one of ours (also after that parent ended), and what they started.
   let grew = true
@@ -86,6 +87,12 @@ function remember(run: Run, sample: Sample, portOwners: number[] = []): void {
       grew = true
     }
   }
+}
+
+/** A newer run of the same app (a restart) already counts this process as its own. */
+function newerRunOwns(run: Run, pid: number): boolean {
+  const cur = runs.get(run.appId)
+  return !!cur && cur !== run && (cur.pid === pid || cur.seen.has(pid))
 }
 
 let trackTimer: NodeJS.Timeout | null = null

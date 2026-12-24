@@ -431,8 +431,8 @@ export async function startServerDeploy(actor: Actor, req: { token?: unknown; ac
   if (!app || !link || link.serverId !== p.serverId || link.remotePath !== p.remotePath || link.afterCommand !== p.afterCommand) return { ok: false, error: 'The app\u2019s server link changed since you confirmed. Press "Deploy to server…" again.' }
   const resourceName = `${link.server.label}:${p.remotePath}`
   const d = await prisma.deployment.create({ data: { appId: p.appId, target: 'VPS', resourceName, method: 'ssh', branch: p.release, commit: p.commit || '-', production: true, state: 'uploading', createdById: actor.id, providerId: p.release, message: `Copying ${c.files.length} file(s)…` } })
-  await prisma.auditLog.create({ data: { actorId: actor.id, action: 'deploy.started', targetType: 'AppUnit', targetId: p.appId, details: { app: app.name, target: 'VPS', server: link.server.label, folder: p.remotePath, release: p.release, files: c.files.length, command: p.afterCommand } } })
   following.add(d.id)
+  await prisma.auditLog.create({ data: { actorId: actor.id, action: 'deploy.started', targetType: 'AppUnit', targetId: p.appId, details: { app: app.name, target: 'VPS', server: link.server.label, folder: p.remotePath, release: p.release, files: c.files.length, command: p.afterCommand } } })
   void runServerDeploy(actor, d.id, p, resourceName, c.files).catch(async (e) => {
     await prisma.deployment.update({ where: { id: d.id }, data: { state: 'error', message: `Deployment failed: ${e instanceof Error ? e.message : String(e)}`, finishedAt: new Date() } }).catch(() => undefined)
     following.delete(d.id)

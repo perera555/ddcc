@@ -175,8 +175,8 @@ export async function startUpload(actor: Actor, req: { token?: unknown; acceptTe
   const link = app?.deployLink
   if (!app || !link || link.target !== p.target) return { ok: false, error: 'The app is no longer linked to that project.' }
   const d = await prisma.deployment.create({ data: { appId: p.appId, target: p.target, resourceName: link.resourceName, method: 'upload', branch: p.branch, commit: p.commit || '-', production: p.production, state: 'uploading', createdById: actor.id, message: `Uploading ${c.files.length} file(s)…` } })
-  await prisma.auditLog.create({ data: { actorId: actor.id, action: 'deploy.uploaded', targetType: 'AppUnit', targetId: p.appId, details: { app: app.name, target: p.target, project: link.resourceName, files: c.files.length, production: p.production } } })
   following.add(d.id)
+  await prisma.auditLog.create({ data: { actorId: actor.id, action: 'deploy.uploaded', targetType: 'AppUnit', targetId: p.appId, details: { app: app.name, target: p.target, project: link.resourceName, files: c.files.length, production: p.production } } })
   void runUpload(actor, d.id, p, link, c.files).catch(async (e) => {
     await prisma.deployment.update({ where: { id: d.id }, data: { state: 'error', message: `Upload failed: ${e instanceof Error ? e.message : String(e)}`, finishedAt: new Date() } }).catch(() => undefined)
     following.delete(d.id)
