@@ -231,6 +231,11 @@ export interface IpcContract {
   'projects:pickFolder': { request: void; response: string | null }
   'projects:pickZip': { request: void; response: string | null }
   'projects:extractZip': { request: { zipPath: string; destParent: string; folderName: string }; response: { ok: true; path: string; files: number; bytes: number } | { ok: false; error: string } }
+  'products:list': { request: void; response: import('./products').ProductRow[] | null }
+  'products:save': { request: import('./products').ProductInput; response: { ok: true; id: string } | { ok: false; error: string } }
+  'products:review': { request: { id: string }; response: { ok: true; review: import('./products').ProductReview } | { ok: false; error: string } }
+  'products:lastReview': { request: { id: string }; response: import('./products').ProductReview | null }
+  'products:remove': { request: { id: string; confirm: boolean }; response: ActionResult }
   'projects:relations': { request: { projectId: string }; response: import('./relations').ProjectRelations | null }
   'projects:addApps': { request: { projectId: string; path: string; role?: string }; response: { ok: true; apps: string[] } | { ok: false; error: string } }
   'projects:scan': { request: { path: string }; response: ScanResult }
@@ -438,6 +443,11 @@ export const IPC_ACCESS: Readonly<Record<IpcChannel, Access>> = {
   'projects:extractZip': 'admin',
   'projects:addApps': { module: 'projects' },
   'projects:relations': { module: 'projects' },
+  'products:list': 'admin',
+  'products:save': 'admin',
+  'products:review': 'admin',
+  'products:lastReview': 'admin',
+  'products:remove': 'admin',
   'projects:scan': { module: 'projects' },
   'projects:add': { module: 'projects' },
   'projects:addParts': { module: 'projects' },

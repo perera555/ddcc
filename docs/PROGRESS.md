@@ -20,7 +20,8 @@ _Last updated: 2026-12-23_
 | 13 – Public deployment centre | ✅ All 5 steps done (2026-12-24). Deployments not yet tried against real accounts / a real server |
 | 10 – Build centre | ✅ All 3 steps done (2026-12-24). Not yet tried with real Electron / Android / Flutter projects |
 | 5 – Multiple applications in one project | ✅ All 3 steps done (2026-12-24). Not yet tried with a real multi-repository project |
-| 14–15, 17 | ⬜ Not started |
+| 14 – Commercial Product Studio | 🟡 Step 1 of 3 done (2026-12-24) |
+| 15, 17 | ⬜ Not started |
 | 18 – Digital Marketing & Promotion Centre (added by the user 2026-12-20; to be done after the security steps) | ⬜ Planned |
 
 ### Setup assistant steps (small pieces) – customers should not have to install anything by hand
@@ -34,6 +35,14 @@ _Last updated: 2026-12-23_
 
 ### Layout (user request 2026-12-23: "use these parts separately, 3 tabs")
 The owner's three parts are the main tabs, each showing only its own pages: **Web manager** (Overview, Projects, Running apps, Databases, Websites, Security), **Setup** (Computers: System, Computers, Resources, Backups · Users & payments: Users, Plans, Payments) and **Marketing** (Phase 18 – the page says plainly that it is not built yet and lists what it will contain and its rules; no working controls). Switching parts returns to the page last open there. Project Details is in tabs (Overview & ready to run, Apps, Data & code, Version control, Publish online); apps are grouped under Admin panel / User app / Backend (and the other kinds) in Apps and Publish online. Smoke test "LAYOUT".
+
+### Phase 14 steps (small pieces) – Commercial Product Studio
+Prepare selected projects for sale: product selection, analysis, credential detection, private configuration review, branding, customer configuration, production builds, installation packages, documentation, licence generation, third-party notices, release notes, packaging. Source files are never removed; final packaging needs approval.
+| # | Step | Status |
+|---|---|---|
+| 1 | Products page (Web manager › Products, administrators): a product = a project + the apps sold + name + version. "Review for sale" (read-only): credentials in the code with the built-in secret rules (values masked, never stored), private files that must never ship (.env, keys/certificates, SSH keys, .npmrc/.netrc, credentials JSON, signing settings, database files – names only, never opened), the project's own licence, and every production dependency with its licence (npm via package-lock – including nested – or installed packages; PHP via composer.lock; development packages left out) sorted as permissive / weak copyleft / strong copyleft / commercial restriction / unknown, with SPDX OR/AND handled. Blockers (critical/high credentials, GPL-style, non-commercial or no-licence packages) and warnings; lists what could not be analysed (Python, Go, …). Says plainly that automated sorting is not legal clearance. Removing a product removes only DDCC's record. Migration `20270109000000_products` | ✅ Done (2026-12-24) – smoke test "PRODUCTREVIEW" |
+| 2 | Branding and customer-specific configuration (product name, company, colours, logo; per-customer settings without secrets) | ⬜ |
+| 3 | Final package after approval: chosen builds, product licence, third-party notices, SBOM (CycloneDX), install guide, release notes, ZIP – per customer | ⬜ |
 
 ### Phase 5 steps (small pieces) – multiple applications in one project
 | # | Step | Status |

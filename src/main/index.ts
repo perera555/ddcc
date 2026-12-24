@@ -44,6 +44,7 @@ import { deployResources, deployView, linkDeploy, prepareDeploy, startDeploy } f
 import { prepareUpload, startUpload } from './deploy/upload-deploy'
 import { projectBuildPlan } from './build/compat'
 import { projectRelations } from './projects/relations'
+import { listProducts, productReview, removeProduct, reviewProduct, saveProduct } from './products/products'
 import { buildAll, buildHistory, openBuild, removeBuild, removeOlderBuilds, startBuild } from './build/builds'
 import { addServer, linkServer, listServers, prepareServerDeploy, probeServer, removeServer, startServerDeploy, testServer } from './deploy/server-deploy'
 import { checkComputer } from './system/computer-check'
@@ -7329,6 +7330,85 @@ async function smokeTestRelations(win: BrowserWindow): Promise<string[]> {
   return failures
 }
 
+/** Phase 14 step 1: products and the review for sale (credentials, private files, licences). */
+async function smokeTestProductReview(win: BrowserWindow): Promise<string[]> {
+  const failures: string[] = []
+  const call = (channel: string, req?: unknown): Promise<any> =>
+    win.webContents.executeJavaScript(`window.ddcc.invoke(${JSON.stringify(channel)}, ${JSON.stringify(req ?? null)})`)
+  const expect = (cond: boolean, msg: string): void => {
+    if (!cond) failures.push(msg)
+  }
+  const fs = await import('node:fs')
+  const { randomBytes } = await import('node:crypto')
+  const { tmpdir } = await import('node:os')
+  const { licenceCategory } = await import('./products/review')
+  const base = join(tmpdir(), `ddcc-product-${process.pid}`)
+  fs.rmSync(base, { recursive: true, force: true })
+  const root = join(base, 'shopapp')
+  const put = (rel: string, data: string): void => {
+    fs.mkdirSync(dirname(join(root, rel)), { recursive: true })
+    fs.writeFileSync(join(root, rel), data)
+  }
+  const token = 'ghp_' + randomBytes(27).toString('base64').replace(/[^A-Za-z0-9]/g, 'x').slice(0, 36)
+  try {
+    const cases: [string, string][] = [['MIT', 'permissive'], ['(MIT OR GPL-3.0)', 'permissive'], ['MIT AND GPL-2.0-only', 'strong-copyleft'], ['LGPL-2.1+', 'weak-copyleft'], ['CC-BY-NC-4.0', 'restricted'], ['UNLICENSED', 'restricted'], ['Apache-2.0', 'permissive'], ['AGPL-3.0-or-later', 'strong-copyleft'], ['WeirdThing', 'unknown'], ['', 'unknown']]
+    for (const [l, c] of cases) expect(licenceCategory(l) === c, `licence ${l} → ${licenceCategory(l)}, expected ${c}`)
+    put('package.json', JSON.stringify({ name: 'shopapp', license: 'UNLICENSED', scripts: { start: 'node s.js' }, dependencies: { express: '4' } }))
+    put('package-lock.json', JSON.stringify({ lockfileVersion: 3, packages: {
+      '': { name: 'shopapp' },
+      'node_modules/express': { version: '4.19.0', license: 'MIT' },
+      'node_modules/gpl-lib': { version: '1.0.0', license: 'GPL-3.0' },
+      'node_modules/nc-lib': { version: '2.0.0', license: 'CC-BY-NC-4.0' },
+      'node_modules/mystery': { version: '0.1.0' },
+      'node_modules/express/node_modules/dual': { version: '1.1.0', license: '(MIT OR GPL-3.0)' },
+      'node_modules/dev-gpl': { version: '9.9.9', license: 'GPL-3.0', dev: true }
+    } }))
+    put('src/github.js', `export const token = '${token}'\n`)
+    put('.env', 'DB_PASSWORD=TopSecretEnvValue1\n')
+    put('.env.example', 'DB_PASSWORD=\n')
+    put('certs/server.pem', '-----BEGIN NOTHING-----\n')
+    put('data/app.sqlite', 'x')
+    const before = fs.readdirSync(root, { recursive: true }).length
+    await call('auth:logout')
+    await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+    const projectId = (await call('projects:add', { path: root, name: 'Shop App' })).data?.id
+    const appId = (await call('projects:detail', { id: projectId })).data?.apps?.[0]?.id
+    expect((await call('products:save', { projectId, name: 'S', version: '1.0.0', appIds: [appId] })).data?.ok === false, 'short name accepted')
+    expect((await call('products:save', { projectId, name: 'Shop', version: 'v1', appIds: [appId] })).data?.ok === false, 'bad version accepted')
+    expect((await call('products:save', { projectId, name: 'Shop', version: '1.0.0', appIds: ['nope'] })).data?.ok === false, 'foreign app accepted')
+    const saved = (await call('products:save', { projectId, name: 'Shop Pro', version: '1.0.0', appIds: [appId] })).data
+    expect(saved?.ok, `save: ${JSON.stringify(saved)}`)
+    const id = saved?.id
+    const r = (await call('products:review', { id })).data
+    const rv = r?.review
+    expect(r?.ok, `review: ${JSON.stringify(r)?.slice(0, 300)}`)
+    const names = (rv?.components ?? []).map((c: any) => `${c.name}:${c.category}`).sort().join(',')
+    expect(names === 'dual:permissive,express:permissive,gpl-lib:strong-copyleft,mystery:unknown,nc-lib:restricted', `components: ${names}`)
+    expect(rv?.blockers?.some((b: string) => /credential/.test(b)) && rv.blockers.some((b: string) => /GPL/.test(b)) && rv.blockers.some((b: string) => /commercial restrictions/.test(b)), `blockers: ${JSON.stringify(rv?.blockers)}`)
+    const priv = (rv?.privateFiles ?? []).map((f: any) => f.file).sort().join(',')
+    expect(priv === '.env,certs/server.pem,data/app.sqlite', `private files: ${priv}`)
+    expect(rv?.ownLicence === 'UNLICENSED', `own licence: ${rv?.ownLicence}`)
+    const json = JSON.stringify(rv)
+    expect(!json.includes(token) && !json.includes('TopSecretEnvValue1'), 'a secret value appeared in the review')
+    const row = ((await call('products:list')).data ?? []).find((x: any) => x.id === id)
+    expect(row?.reviewState === 'blocked' && row.apps[0]?.id === appId, `row: ${JSON.stringify(row)}`)
+    expect((await call('products:lastReview', { id })).data?.at === rv?.at, 'review not kept')
+    expect(fs.readdirSync(root, { recursive: true }).length === before && fs.readFileSync(join(root, '.env'), 'utf8').includes('TopSecretEnvValue1'), 'project files changed')
+    await call('auth:logout')
+    await call('auth:login', { mode: 'user', login: 'expiring', password: 'Us3r-Passw0rd!' })
+    expect(!(await call('products:list')).ok && !(await call('products:review', { id })).ok && !(await call('products:save', { projectId, name: 'X1', version: '1.0.0', appIds: [appId] })).ok, 'a user reached the Product Studio')
+    await call('auth:logout')
+    await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+    expect((await call('products:remove', { id, confirm: false })).data?.ok === false, 'removed without confirmation')
+    expect((await call('products:remove', { id, confirm: true })).data?.ok && fs.existsSync(join(root, 'package.json')), 'remove failed or touched files')
+  } finally {
+    await call('auth:logout')
+    fs.rmSync(base, { recursive: true, force: true })
+  }
+  console.log(`SMOKE_PRODUCTREVIEW ${failures.length ? 'issues' : 'ok'}`)
+  return failures
+}
+
 /** Phase 4 step 4: loading project data (SQL files, Prisma migrations) with preview and approval. */
 async function smokeTestProjectData(win: BrowserWindow): Promise<string[]> {
   const failures: string[] = []
@@ -9539,6 +9619,7 @@ async function smokeTestDatabase(win: BrowserWindow): Promise<string[]> {
   if (restarted.state === 'running' && want('MultiSource')) failures.push(...(await smokeTestMultiSource(win)).map((f) => `multi source: ${f}`))
   if (restarted.state === 'running' && want('Master')) failures.push(...(await smokeTestMaster(win)).map((f) => `master controls: ${f}`))
   if (restarted.state === 'running' && want('Relations')) failures.push(...(await smokeTestRelations(win)).map((f) => `relations: ${f}`))
+  if (restarted.state === 'running' && want('ProductReview')) failures.push(...(await smokeTestProductReview(win)).map((f) => `product review: ${f}`))
   if (restarted.state === 'running' && want('Computer')) failures.push(...(await smokeTestComputer(win)).map((f) => `computer: ${f}`))
   if (restarted.state === 'running' && want('OneClick')) failures.push(...(await smokeTestOneClick(win)).map((f) => `one-click setup: ${f}`))
   if (restarted.state === 'running' && want('Readiness')) failures.push(...(await smokeTestReadiness(win)).map((f) => `readiness: ${f}`))
@@ -9663,6 +9744,11 @@ function registerHandlers(): void {
   handle('projects:extractZip', (req, { actor }) => extractZip(actor!, req))
   handle('projects:addApps', (req, { actor }) => addAppsToProject(actor!, req))
   handle('projects:relations', (req, { actor }) => projectRelations(actor!, req))
+  handle('products:list', (_req, { actor }) => listProducts(actor!))
+  handle('products:save', (req, { actor }) => saveProduct(actor!, req))
+  handle('products:review', (req, { actor }) => reviewProduct(actor!, req))
+  handle('products:lastReview', (req, { actor }) => productReview(actor!, req))
+  handle('products:remove', (req, { actor }) => removeProduct(actor!, req))
   handle('projects:scan', (req) => scanProject(req))
   handle('projects:add', (req, { actor }) => addProject(actor!, req))
   handle('projects:addParts', (req, { actor }) => addProjectFromParts(actor!, req))

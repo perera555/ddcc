@@ -3,6 +3,7 @@ import type { AccountStatus, AppInfo, CurrentUser, DbStatus, SetupStatus } from 
 import type { AdminTab, IssueFix } from '../../shared/overview'
 import AdminOverview from './components/AdminOverview'
 import MarketingPanel from './components/MarketingPanel'
+import { ProductsStudio } from './components/ProductsStudio'
 import ChangePasswordScreen from './components/ChangePasswordScreen'
 import DatabasePanel from './components/DatabasePanel'
 import LoginScreen from './components/LoginScreen'
@@ -35,6 +36,7 @@ const TAB_LABELS: Record<AdminTab, string> = {
   backups: 'Backups',
   running: 'Running apps',
   resources: 'Resources',
+  products: 'Products',
   marketing: 'Marketing'
 }
 
@@ -45,7 +47,7 @@ const TAB_LABELS: Record<AdminTab, string> = {
  */
 type PartKey = 'web' | 'setup' | 'marketing'
 const PARTS: Array<{ key: PartKey; label: string; groups: Array<{ label: string; tabs: AdminTab[] }> }> = [
-  { key: 'web', label: 'Web manager', groups: [{ label: '', tabs: ['overview', 'projects', 'running', 'databases', 'websites', 'security'] }] },
+  { key: 'web', label: 'Web manager', groups: [{ label: '', tabs: ['overview', 'projects', 'running', 'databases', 'websites', 'security', 'products'] }] },
   {
     key: 'setup',
     label: 'Setup',
@@ -199,6 +201,7 @@ export default function App() {
             {tab === 'backups' && <BackupsPanel />}
             {tab === 'running' && <RunningAppsPanel />}
             {tab === 'resources' && <ResourcesPanel />}
+            {tab === 'products' && <ProductsStudio />}
             {tab === 'marketing' && <MarketingPanel />}
             {status}
           </main>

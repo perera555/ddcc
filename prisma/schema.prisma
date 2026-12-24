@@ -262,6 +262,7 @@ model Project {
   websites       Website[]
   fileBaseline   FileBaseline?
   backupLocation BackupLocation?
+  products       Product[]
 }
 
 enum SiteEnvironment {
@@ -754,4 +755,23 @@ model Build {
   finishedAt  DateTime?
 
   @@index([appId, startedAt])
+}
+
+/// Phase 14: a project prepared for commercial sale (Commercial Product Studio). Removing it never touches the project's files.
+model Product {
+  id          String    @id @default(cuid())
+  projectId   String?
+  project     Project?  @relation(fields: [projectId], references: [id], onDelete: SetNull)
+  name        String
+  version     String    @default("1.0.0")
+  /// ids of the project's apps that belong to the product
+  appIds      Json
+  /// last readiness review (credentials masked, licences, SBOM components)
+  review      Json?
+  reviewedAt  DateTime?
+  createdById String?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  @@index([projectId])
 }
