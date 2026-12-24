@@ -266,7 +266,7 @@ export interface IpcContract {
   'runner:installPlan': { request: { appId: string }; response: InstallPlan }
   'runner:install': { request: InstallInput; response: ActionResult }
   'runner:settings': { request: RunSettingsInput; response: ActionResult }
-  'runner:startProject': { request: { projectId: string }; response: ActionResult }
+  'runner:startProject': { request: { projectId: string; roles?: string[]; restart?: boolean }; response: ActionResult }
   'runner:stopProject': { request: { projectId: string }; response: ActionResult }
   'runner:projectStatus': { request: { projectId: string }; response: ProjectRun | null }
   'runner:overview': { request: void; response: RunningOverview | null }
@@ -296,6 +296,8 @@ export interface IpcContract {
   'build:history': { request: { projectId: string }; response: import('./build').BuildRow[] | null }
   'build:open': { request: { id: string }; response: ActionResult }
   'build:remove': { request: { id: string; confirm: boolean }; response: ActionResult }
+  'build:startAll': { request: { projectId: string }; response: { ok: true; queued: string[]; skipped: { name: string; why: string }[] } | { ok: false; error: string } }
+  'backups:runProjectAll': { request: { projectId: string }; response: { ok: true; results: { what: string; ok: boolean; path?: string; error?: string }[] } | { ok: false; error: string } }
   'build:removeOlder': { request: { projectId: string; keep: number; confirm: boolean }; response: { ok: true; builds: number; bytes: number; removed: boolean } | { ok: false; error: string } }
   'server:probe': { request: { host: string; port?: number }; response: ServerProbeResult }
   'server:add': { request: ServerAddRequest; response: ServerAddResult }
@@ -457,6 +459,8 @@ export const IPC_ACCESS: Readonly<Record<IpcChannel, Access>> = {
   'backups:run': 'admin',
   'backups:runProject': 'admin',
   'backups:runFiles': 'admin',
+  'backups:runProjectAll': 'admin',
+  'build:startAll': 'admin',
   'backups:inspect': 'admin',
   'backups:restore': 'admin',
   'backups:schedule': 'admin',

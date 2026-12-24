@@ -11,6 +11,7 @@ import { callBackend } from '../lib/backend'
 import { ServerDeployBox } from './ServerDeployBox'
 import { BuildSection } from './BuildSection'
 import { AddSourcesBox } from './AddSourcesBox'
+import { MasterControls } from './MasterControls'
 import { FixDialog } from './SystemPanel'
 
 const input = 'w-full rounded-md border border-slate-600 bg-slate-900 px-2 py-1.5 text-sm outline-none focus:border-sky-500'
@@ -187,6 +188,7 @@ export default function ProjectDetailsDialog(props: { id: string; onClose: () =>
                 needs approving again.
               </p>
               {d.canApprove && <ProjectRunBar projectId={props.id} />}
+              {d.canApprove && d.apps.length > 1 && <MasterControls projectId={props.id} apps={d.apps} />}
               <div className="space-y-3">
                 {byRole(d.apps).map(([role, list]) => (
                   <div key={role} className="space-y-3" data-testid="apps-role-group" data-role={role}>

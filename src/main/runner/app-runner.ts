@@ -10,6 +10,7 @@ import type { Actor } from '../auth/auth-service'
 import { findOnPath } from '../core/safe-exec'
 import { getPrisma } from '../database/client'
 import { projectRunEnv } from '../projects/readiness'
+import { APP_ROLES, APP_ROLE_LABELS, type AppRoleKey } from '../../shared/projects'
 
 /**
  * Local hosting (Phase 6 step 1): runs a project's app on this computer.
@@ -778,16 +779,38 @@ async function startOrderOf(projectId: string) {
 
 const isActive = (r: Run | undefined): boolean => !!r && (r.status === 'starting' || r.status === 'running' || r.status === 'stopping')
 
-export async function startProject(actor: Actor, req: { projectId?: unknown } | undefined): Promise<ActionResult> {
+/**
+ * Start the project in order (Phase 6 step 3). Phase 5 step 2: `roles` starts only the apps with those roles plus
+ * the apps they need first; `restart` stops those apps first (last started first), then starts them again.
+ */
+export async function startProject(actor: Actor, req: { projectId?: unknown; roles?: unknown; restart?: unknown } | undefined): Promise<ActionResult> {
   if (!isAdmin(actor)) return { ok: false, error: 'Only administrators start projects.' }
   const projectId = String(req?.projectId ?? '')
   const project = await getPrisma().project.findUnique({ where: { id: projectId }, select: { id: true, name: true } })
   if (!project) return { ok: false, error: 'Project not found.' }
   const current = projectRuns.get(projectId)
   if (current && (current.state === 'starting' || current.state === 'stopping')) return { ok: false, error: `${project.name} is already ${current.state === 'starting' ? 'starting' : 'stopping'}.` }
-  const order = await startOrderOf(projectId)
-  if (!order) return { ok: false, error: 'Some apps need each other, so there is no start order. Fix "Needs running first" in the Details.' }
-  if (!order.length) return { ok: false, error: `${project.name} has no apps.` }
+  const all = await startOrderOf(projectId)
+  if (!all) return { ok: false, error: 'Some apps need each other, so there is no start order. Fix "Needs running first" in the Details.' }
+  if (!all.length) return { ok: false, error: `${project.name} has no apps.` }
+  const roles = Array.isArray(req?.roles) ? req.roles.map(String) : []
+  if (roles.some((r) => !APP_ROLES.includes(r as AppRoleKey))) return { ok: false, error: 'Unknown role.' }
+  let order = all
+  if (roles.length) {
+    const want = new Set(all.filter((a) => roles.includes(a.role)).map((a) => a.id))
+    if (!want.size) return { ok: false, error: `${project.name} has no ${roles.map((r) => APP_ROLE_LABELS[r as AppRoleKey]).join(' / ')} app.` }
+    for (let grew = true; grew; ) {
+      grew = false
+      for (const a of all)
+        for (const d of want.has(a.id) ? a.dependsOn : [])
+          if (!want.has(d.dependsOnId) && all.some((x) => x.id === d.dependsOnId)) {
+            want.add(d.dependsOnId)
+            grew = true
+          }
+    }
+    order = all.filter((a) => want.has(a.id))
+  }
+  const restart = req?.restart === true
   const pr: ProjectRun = {
     projectId,
     state: 'starting',
@@ -797,8 +820,20 @@ export async function startProject(actor: Actor, req: { projectId?: unknown } | 
     endedAt: null
   }
   projectRuns.set(projectId, pr)
-  await audit(actor.id, 'project.startAll', projectId, { project: project.name, order: order.map((a) => a.name) })
-  void runSequence(pr, order, actor.id, project.name)
+  await audit(actor.id, restart ? 'project.restartAll' : 'project.startAll', projectId, { project: project.name, order: order.map((a) => a.name), roles })
+  void (async () => {
+    if (restart) {
+      for (const app of [...order].reverse()) {
+        const run = runs.get(app.id)
+        if (!isActive(run) || run!.task !== 'run') continue
+        const step = pr.steps.find((x) => x.appId === app.id)!
+        step.note = 'stopping first'
+        const r = await stopAppAs(app.id, actor.id)
+        step.note = r.ok ? null : `could not stop: ${r.error}`
+      }
+    }
+    await runSequence(pr, order, actor.id, project.name)
+  })()
   return { ok: true }
 }
 

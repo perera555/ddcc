@@ -34,7 +34,7 @@ import { addAppsToProject, extractZip } from './projects/more-sources'
 import { approveCommands, projectDetail, rescanProject, updateApp, updateProject } from './projects/project-details'
 import { dataLoad, dataPreview, dataSources } from './projects/project-data'
 import { applyFix, codeCheck, undoFix } from './projects/code-fixes'
-import { backupsView, pickBackupFolder, inspectBackup, restoreBackup, runBackupNow, saveSchedule, startBackupScheduler, stopBackupScheduler, runProjectBackup, runProjectFilesBackup, saveBackupSettings, verifyBackup } from './backup/ddcc-backup'
+import { backupsView, pickBackupFolder, inspectBackup, restoreBackup, runBackupNow, saveSchedule, startBackupScheduler, stopBackupScheduler, runProjectBackup, runProjectFilesBackup, runProjectAllBackup, saveBackupSettings, verifyBackup } from './backup/ddcc-backup'
 import { resourcesView, startResourceMonitor, stopResourceMonitor } from './resources/monitor'
 import { saveResourceLimits } from './resources/resource-alerts'
 import { cleanupItems, exportStorageReport, startStorageScan, storageState } from './resources/storage'
@@ -43,7 +43,7 @@ import { projectDeployPlan } from './deploy/planner'
 import { deployResources, deployView, linkDeploy, prepareDeploy, startDeploy } from './deploy/git-deploy'
 import { prepareUpload, startUpload } from './deploy/upload-deploy'
 import { projectBuildPlan } from './build/compat'
-import { buildHistory, openBuild, removeBuild, removeOlderBuilds, startBuild } from './build/builds'
+import { buildAll, buildHistory, openBuild, removeBuild, removeOlderBuilds, startBuild } from './build/builds'
 import { addServer, linkServer, listServers, prepareServerDeploy, probeServer, removeServer, startServerDeploy, testServer } from './deploy/server-deploy'
 import { checkComputer } from './system/computer-check'
 import { mariaInstallPlan, mariaStartStop, mariaStatus, startMaria, startMariaInstall, stopMaria } from './database/mariadb-manager'
@@ -7160,6 +7160,112 @@ async function smokeTestMultiSource(win: BrowserWindow): Promise<string[]> {
   return failures
 }
 
+/** Phase 5 step 2: master controls – start by role (with what it needs), restart all, build all, backup all. */
+async function smokeTestMaster(win: BrowserWindow): Promise<string[]> {
+  const failures: string[] = []
+  const call = (channel: string, req?: unknown): Promise<any> =>
+    win.webContents.executeJavaScript(`window.ddcc.invoke(${JSON.stringify(channel)}, ${JSON.stringify(req ?? null)})`)
+  const expect = (cond: boolean, msg: string): void => {
+    if (!cond) failures.push(msg)
+  }
+  const fs = await import('node:fs')
+  const net = await import('node:net')
+  const { tmpdir } = await import('node:os')
+  const base = join(tmpdir(), `ddcc-master-${process.pid}`)
+  fs.rmSync(base, { recursive: true, force: true })
+  const root = join(base, 'suite')
+  const server = "require('http').createServer((q, s) => s.end('hi ' + process.env.npm_package_name)).listen(Number(process.env.PORT), process.env.HOST, () => console.log('listening ' + process.env.npm_package_name))"
+  for (const n of ['api', 'admin', 'user']) {
+    fs.mkdirSync(join(root, n, 'node_modules'), { recursive: true })
+    fs.writeFileSync(join(root, n, 'package.json'), JSON.stringify({ name: `suite-${n}`, version: '1.0.0', scripts: { start: 'node server.js', build: 'node b.js' } }, null, 2))
+    fs.writeFileSync(join(root, n, 'server.js'), server)
+    fs.writeFileSync(join(root, n, 'b.js'), "require('fs').writeFileSync(__dirname + '/out.txt', 'built'); console.log('built')")
+  }
+  const freePort = (): Promise<number> =>
+    new Promise((resolve) => {
+      const sv = net.createServer().listen(0, '127.0.0.1', () => {
+        const p = (sv.address() as { port: number }).port
+        sv.close(() => resolve(p))
+      })
+    })
+  const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms))
+  const settle = async (id: string): Promise<any> => {
+    let pr: any = null
+    for (let i = 0; i < 400; i++) {
+      pr = (await call('runner:projectStatus', { projectId: id })).data
+      if (pr && pr.state !== 'starting' && pr.state !== 'stopping') return pr
+      await sleep(300)
+    }
+    return pr
+  }
+  const status = async (appId: string): Promise<any> => (await call('runner:status', { appIds: [appId] })).data?.[0]
+  let id = ''
+  try {
+    await call('auth:logout')
+    await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+    const added = (await call('projects:add', { path: root, name: 'Master Suite' })).data
+    id = added?.id
+    const apps = (await call('projects:detail', { id })).data?.apps ?? []
+    const [api, admin, user] = ['api', 'admin', 'user'].map((n) => apps.find((a: any) => a.name === `suite-${n}`))
+    expect(!!api && !!admin && !!user, `apps: ${JSON.stringify(apps.map((a: any) => a.name))}`)
+    const edit = async (a: any, role: string, needs: string[]): Promise<any> =>
+      (await call('projects:updateApp', { id: a.id, name: a.name, role, port: await freePort(), startOrder: 0, startScript: 'start', buildScript: 'build', ownsMigrations: false, needs })).data
+    expect((await edit(api, 'BACKEND', []))?.ok && (await edit(admin, 'ADMIN', [api.id]))?.ok && (await edit(user, 'USER', [api.id]))?.ok, 'app edits failed')
+    for (const a of [api, admin, user]) await call('projects:approveCommands', { id: a.id, approve: true })
+
+    await call('auth:logout')
+    await call('auth:login', { mode: 'user', login: 'expiring', password: 'Us3r-Passw0rd!' })
+    expect(!(await call('build:startAll', { projectId: id })).ok && !(await call('backups:runProjectAll', { projectId: id })).ok && !(await call('runner:startProject', { projectId: id, roles: ['ADMIN'] })).ok, 'a user reached the master controls')
+    await call('auth:logout')
+    await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+
+    expect((await call('runner:startProject', { projectId: id, roles: ['NOPE'] })).data?.ok === false, 'unknown role accepted')
+    expect(/no Worker app/i.test((await call('runner:startProject', { projectId: id, roles: ['WORKER'] })).data?.error ?? ''), 'missing role not explained')
+    // Start Admin: the backend it needs first, then admin; the user app stays stopped.
+    expect((await call('runner:startProject', { projectId: id, roles: ['ADMIN'] })).data?.ok, 'start admin refused')
+    const p1 = await settle(id)
+    const s1 = (p1?.steps ?? []).map((x: any) => `${x.name}:${x.state}`).join(',')
+    expect(p1?.state === 'started' && s1 === 'suite-api:running,suite-admin:running', `start admin: ${JSON.stringify(p1)}`)
+    expect((await status(user.id))?.status !== 'running', 'user app started with admin')
+    const apiFirst = (await status(api.id))?.startedAt
+    // Restart all: stops what runs, then starts all three in order, each checked.
+    await sleep(1100)
+    expect((await call('runner:startProject', { projectId: id, restart: true })).data?.ok, 'restart refused')
+    const p2 = await settle(id)
+    const s2 = (p2?.steps ?? []).map((x: any) => `${x.name}:${x.state}`).join(',')
+    const apiAgain = (await status(api.id))?.startedAt
+    expect(p2?.state === 'started' && /suite-api:running/.test(s2) && /suite-admin:running/.test(s2) && /suite-user:running/.test(s2) && !/already/.test(s2), `restart: ${JSON.stringify(p2)}`)
+    expect(!!apiFirst && !!apiAgain && apiAgain > apiFirst, 'restart did not start the backend again')
+    await call('runner:stopProject', { projectId: id })
+
+    // Build all: one after another, each its own outputs.
+    const b = (await call('build:startAll', { projectId: id })).data
+    expect(b?.ok && b.queued.length === 3 && b.skipped.length === 0, `build all: ${JSON.stringify(b)}`)
+    expect((await call('build:startAll', { projectId: id })).data?.ok === false, 'build all twice at once')
+    let hist: any[] = []
+    for (let i = 0; i < 300; i++) {
+      hist = (await call('build:history', { projectId: id })).data ?? []
+      if (hist.length === 3 && hist.every((h: any) => h.state !== 'running')) break
+      await sleep(500)
+    }
+    expect(hist.length === 3 && hist.every((h: any) => h.state === 'succeeded') && new Set(hist.map((h: any) => h.appId)).size === 3, `build history: ${JSON.stringify(hist.map((h: any) => [h.appId, h.state, h.message]))}`)
+
+    // Backup all: each part listed with its own result.
+    const folder = join(base, 'bk')
+    fs.mkdirSync(folder, { recursive: true })
+    expect((await call('backups:settings', { folder, mode: 'windows' })).data?.ok, 'backup settings')
+    const bk = (await call('backups:runProjectAll', { projectId: id })).data
+    expect(bk?.ok && bk.results.some((r: any) => r.what === 'Project files' && r.ok && fs.existsSync(r.path)), `backup all: ${JSON.stringify(bk)}`)
+  } finally {
+    if (id) await call('runner:stopProject', { projectId: id })
+    await call('auth:logout')
+    await sleep(500)
+    fs.rmSync(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 300 })
+  }
+  console.log(`SMOKE_MASTER ${failures.length ? 'issues' : 'ok'}`)
+  return failures
+}
+
 /** Phase 4 step 4: loading project data (SQL files, Prisma migrations) with preview and approval. */
 async function smokeTestProjectData(win: BrowserWindow): Promise<string[]> {
   const failures: string[] = []
@@ -9368,6 +9474,7 @@ async function smokeTestDatabase(win: BrowserWindow): Promise<string[]> {
   if (restarted.state === 'running' && want('BuildPlan')) failures.push(...(await smokeTestBuildPlan(win)).map((f) => `build plan: ${f}`))
   if (restarted.state === 'running' && want('BuildRun')) failures.push(...(await smokeTestBuildRun(win)).map((f) => `build run: ${f}`))
   if (restarted.state === 'running' && want('MultiSource')) failures.push(...(await smokeTestMultiSource(win)).map((f) => `multi source: ${f}`))
+  if (restarted.state === 'running' && want('Master')) failures.push(...(await smokeTestMaster(win)).map((f) => `master controls: ${f}`))
   if (restarted.state === 'running' && want('Computer')) failures.push(...(await smokeTestComputer(win)).map((f) => `computer: ${f}`))
   if (restarted.state === 'running' && want('OneClick')) failures.push(...(await smokeTestOneClick(win)).map((f) => `one-click setup: ${f}`))
   if (restarted.state === 'running' && want('Readiness')) failures.push(...(await smokeTestReadiness(win)).map((f) => `readiness: ${f}`))
@@ -9514,6 +9621,7 @@ function registerHandlers(): void {
   handle('backups:run', (_req, { actor }) => runBackupNow(actor!))
   handle('backups:runProject', (req, { actor }) => runProjectBackup(actor!, req))
   handle('backups:runFiles', (req, { actor }) => runProjectFilesBackup(actor!, req))
+  handle('backups:runProjectAll', (req, { actor }) => runProjectAllBackup(actor!, req))
   handle('backups:inspect', (req, { actor }) => inspectBackup(actor!, req))
   handle('backups:restore', (req, { actor }) => restoreBackup(actor!, req))
   handle('backups:schedule', (req, { actor }) => saveSchedule(actor!, req))
@@ -9553,6 +9661,7 @@ function registerHandlers(): void {
   handle('server:list', (_req, { actor }) => listServers(actor!))
   handle('build:plan', (req, { actor }) => projectBuildPlan(actor!, req))
   handle('build:start', (req, { actor }) => startBuild(actor!, req))
+  handle('build:startAll', (req, { actor }) => buildAll(actor!, req))
   handle('build:history', (req, { actor }) => buildHistory(actor!, req))
   handle('build:open', (req, { actor }) => openBuild(actor!, req))
   handle('build:remove', (req, { actor }) => removeBuild(actor!, req))

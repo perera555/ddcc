@@ -475,6 +475,28 @@ export async function projectDatabaseRows(): Promise<BackupsView['projectDatabas
 
 // ── Project files (Phase 16 step 3) ─────────────────────────────────────────
 
+/**
+ * Phase 5 step 2, "Backup all": each of the project's databases on DDCC's own server, then the files of all
+ * its folders, as separate checked backups. Databases elsewhere are listed as not covered, never skipped silently.
+ */
+export async function runProjectAllBackup(actor: Actor, req: { projectId?: unknown } | undefined): Promise<{ ok: true; results: { what: string; ok: boolean; path?: string; error?: string }[] } | { ok: false; error: string }> {
+  if (!isAdmin(actor)) return { ok: false, error: 'Only administrators make backups.' }
+  const prisma = getPrisma()
+  const project = await prisma.project.findUnique({ where: { id: String(req?.projectId ?? '') }, select: { id: true, name: true } })
+  if (!project) return { ok: false, error: 'Project not found.' }
+  const s = await settings()
+  if (!s.folder) return { ok: false, error: 'Choose a backup folder first.' }
+  const results: { what: string; ok: boolean; path?: string; error?: string }[] = []
+  for (const db of await prisma.projectDatabase.findMany({ where: { projectId: project.id }, orderBy: { createdAt: 'asc' } })) {
+    const r = await runProjectBackup(actor, { databaseId: db.id })
+    results.push({ what: `Database ${db.label}`, ok: r.ok, ...(r.ok ? { path: r.path } : { error: r.error }) })
+  }
+  const f = await runProjectFilesBackup(actor, { projectId: project.id })
+  results.push({ what: 'Project files', ok: f.ok, ...(f.ok ? { path: f.path } : { error: f.error }) })
+  await prisma.auditLog.create({ data: { actorId: actor.id, action: 'backup.projectAll', targetType: 'Project', targetId: project.id, details: { project: project.name, done: results.filter((x) => x.ok).length, failed: results.filter((x) => !x.ok).map((x) => x.what) } } })
+  return { ok: true, results }
+}
+
 export async function runProjectFilesBackup(actor: Actor | null, req: { projectId?: unknown } | undefined, reason: 'manual' | 'scheduled' = 'manual'): Promise<BackupRunResult> {
   if (actor && !isAdmin(actor)) return { ok: false, error: 'Only administrators make backups.' }
   const prisma = getPrisma()

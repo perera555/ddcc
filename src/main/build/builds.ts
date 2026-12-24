@@ -93,6 +93,44 @@ export async function startBuild(actor: Actor, req: { appId?: unknown } | undefi
   return { ok: true }
 }
 
+const buildingAll = new Set<string>()
+
+/**
+ * Phase 5 step 2: build every app of the project that has an approved build script, one after another
+ * (each with its own separate outputs, as a single build). A failed build does not stop the others.
+ */
+export async function buildAll(actor: Actor, req: { projectId?: unknown } | undefined): Promise<{ ok: true; queued: string[]; skipped: { name: string; why: string }[] } | { ok: false; error: string }> {
+  if (!isAdmin(actor)) return { ok: false, error: 'Only administrators build apps.' }
+  const prisma = getPrisma()
+  const project = await prisma.project.findUnique({ where: { id: String(req?.projectId ?? '') }, select: { id: true, name: true, apps: { select: { id: true, name: true, buildCommand: true, commandsApproved: true }, orderBy: [{ startOrder: 'asc' }, { name: 'asc' }] } } })
+  if (!project) return { ok: false, error: 'Project not found.' }
+  if (buildingAll.has(project.id)) return { ok: false, error: `${project.name} is already being built.` }
+  const skipped: { name: string; why: string }[] = []
+  const queue = project.apps.filter((a) => {
+    const why = !a.buildCommand ? 'has no build script' : !a.commandsApproved ? 'its build script is not approved' : active.has(a.id) ? 'is already being built' : null
+    if (why) skipped.push({ name: a.name, why })
+    return !why
+  })
+  if (!queue.length) return { ok: false, error: `Nothing to build: ${skipped.map((x) => `${x.name} ${x.why}`).join('; ') || 'the project has no apps'}.` }
+  buildingAll.add(project.id)
+  await prisma.auditLog.create({ data: { actorId: actor.id, action: 'build.allStarted', targetType: 'Project', targetId: project.id, details: { project: project.name, apps: queue.map((a) => a.name), skipped } } })
+  void (async () => {
+    try {
+      for (const a of queue) {
+        const r = await startBuild(actor, { appId: a.id })
+        if (!r.ok) {
+          await prisma.auditLog.create({ data: { actorId: actor.id, action: 'app.buildFailed', targetType: 'AppUnit', targetId: a.id, details: { app: a.name, error: r.error, buildAll: true } } })
+          continue
+        }
+        while (active.has(a.id)) await new Promise((x) => setTimeout(x, 500))
+      }
+    } finally {
+      buildingAll.delete(project.id)
+    }
+  })()
+  return { ok: true, queued: queue.map((a) => a.name), skipped }
+}
+
 async function finish(idOf: () => string, app: { id: string; name: string; path: string; framework: string | null; project: { slug: string; name: string } }, r: { exitCode: number | null; stopped: boolean; startedAt: Date; lines: string[] }): Promise<void> {
   const prisma = getPrisma()
   // The row is written right after the task started; wait for it if the build was very quick.
