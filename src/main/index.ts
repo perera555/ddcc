@@ -45,6 +45,7 @@ import { prepareUpload, startUpload } from './deploy/upload-deploy'
 import { projectBuildPlan } from './build/compat'
 import { projectRelations } from './projects/relations'
 import { configPreview, logoData, pickLogo, productDetail, removeCustomer, saveBranding, saveCustomer, setLogo } from './products/branding'
+import { listPackages, preparePackage, showPackage, startPackage } from './products/packaging'
 import { listProducts, productReview, removeProduct, reviewProduct, saveProduct } from './products/products'
 import { buildAll, buildHistory, openBuild, removeBuild, removeOlderBuilds, startBuild } from './build/builds'
 import { addServer, linkServer, listServers, prepareServerDeploy, probeServer, removeServer, startServerDeploy, testServer } from './deploy/server-deploy'
@@ -7492,6 +7493,106 @@ async function smokeTestProductBrand(win: BrowserWindow): Promise<string[]> {
   return failures
 }
 
+/** Phase 14 step 3: the final package, only after approval. */
+async function smokeTestProductPackage(win: BrowserWindow): Promise<string[]> {
+  const failures: string[] = []
+  const call = (channel: string, req?: unknown): Promise<any> =>
+    win.webContents.executeJavaScript(`window.ddcc.invoke(${JSON.stringify(channel)}, ${JSON.stringify(req ?? null)})`)
+  const expect = (cond: boolean, msg: string): void => {
+    if (!cond) failures.push(msg)
+  }
+  const fs = await import('node:fs')
+  const { createHash, randomBytes } = await import('node:crypto')
+  const { tmpdir } = await import('node:os')
+  const prisma = (await import('./database/client')).getPrisma()
+  const base = join(tmpdir(), `ddcc-package-${process.pid}`)
+  fs.rmSync(base, { recursive: true, force: true })
+  const put = (rel: string, data: string): void => {
+    fs.mkdirSync(dirname(join(base, rel)), { recursive: true })
+    fs.writeFileSync(join(base, rel), data)
+  }
+  const token = 'ghp_' + randomBytes(27).toString('base64').replace(/[^A-Za-z0-9]/g, 'x').slice(0, 36)
+  let id = ''
+  try {
+    put('pkgapp/web/package.json', JSON.stringify({ name: 'pkg-web', scripts: { build: 'vite build' }, dependencies: { express: '4' } }))
+    put('pkgapp/web/package-lock.json', JSON.stringify({ lockfileVersion: 3, packages: { '': {}, 'node_modules/express': { version: '4.19.0', license: 'MIT' }, 'node_modules/@scope/tool': { version: '1.0.0', license: 'GPL-3.0' } } }))
+    put('pkgapp/web/node_modules/express/LICENSE', 'The MIT License\n\nCopyright (c) Express authors\n')
+    put('pkgapp/api/package.json', JSON.stringify({ name: 'pkg-api', scripts: { start: 'node s.js' } }))
+    put('out-web/web/index.html', '<h1>hi</h1>')
+    put('out-web/web/app.js', `const t = '${token}'\n`)
+    put('out-web/web/app.js.map', '{}')
+    put('out-web/web/.env', 'X=1')
+    put('out-web/setup.exe', 'MZ fake')
+    put('out-api/server.js', 'console.log(1)')
+    await call('auth:logout')
+    await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+    const projectId = (await call('projects:add', { path: join(base, 'pkgapp'), name: 'Pkg App' })).data?.id
+    const apps = (await call('projects:detail', { id: projectId })).data?.apps ?? []
+    const web = apps.find((a: any) => a.name === 'pkg-web')
+    const api = apps.find((a: any) => a.name === 'pkg-api')
+    id = (await call('products:save', { projectId, name: 'Pkg Suite', version: '3.0.0', appIds: [web?.id, api?.id] })).data?.id
+    await call('products:saveBranding', { id, branding: { company: 'Acme Ltd', productName: 'Pkg Suite' }, settings: [{ key: 'SITE_TITLE', label: 'Title', default: 'Pkg' }] })
+    const cust = (await call('products:saveCustomer', { productId: id, name: 'Delta Corp', branding: {}, values: { SITE_TITLE: 'Delta Portal' } })).data?.id
+    const prep = async (req: any = {}): Promise<any> => (await call('products:preparePackage', { id, customerId: cust, ...req })).data
+    let pl = await prep()
+    expect(!pl?.token && pl?.blockers?.some((b: string) => /Review for sale/.test(b)), `no review: ${JSON.stringify(pl)}`)
+    await call('products:review', { id })
+    pl = await prep()
+    expect(!pl?.token && pl.blockers.some((b: string) => /block a sale/.test(b)) && pl.blockers.some((b: string) => /pkg-web has no kept successful build/.test(b)), `blocked: ${JSON.stringify(pl?.blockers)}`)
+    await prisma.build.create({ data: { appId: web.id, command: 'npm run build', state: 'succeeded', outputPath: join(base, 'out-web'), createdById: null } })
+    await prisma.build.create({ data: { appId: api.id, command: 'npm run build', state: 'succeeded', outputPath: join(base, 'out-api'), createdById: null } })
+    pl = await prep({ acceptReview: true })
+    expect(!pl?.token && pl.blockers.some((b: string) => /build output contains/.test(b)), `secret in build not blocked: ${JSON.stringify(pl?.blockers)}`)
+    put('out-web/web/app.js', 'console.log("clean")\n')
+    pl = await prep({ acceptReview: true })
+    expect(!!pl?.token && pl.blockers.length === 0 && pl.warnings.some((w: string) => /although the review/.test(w)), `plan: ${JSON.stringify(pl)}`)
+    const ex = (pl?.excluded ?? []).map((x: any) => x.file).sort().join(',')
+    expect(ex === 'apps/pkg-web/web/.env,apps/pkg-web/web/app.js.map', `excluded: ${ex}`)
+    expect(/^Pkg-Suite-3\.0\.0-Delta-Corp-\d{8}-\d{6}\.zip$/.test(pl?.fileName ?? ''), `file name: ${pl?.fileName}`)
+    expect((await call('products:startPackage', { token: pl?.token, confirm: false })).data?.ok === false, 'packaged without approval')
+    pl = await prep({ acceptReview: true })
+    await call('auth:logout')
+    await call('auth:login', { mode: 'user', login: 'expiring', password: 'Us3r-Passw0rd!' })
+    expect(!(await call('products:startPackage', { token: pl?.token, confirm: true })).ok && !(await call('products:preparePackage', { id })).ok, 'a user reached packaging')
+    await call('auth:logout')
+    await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+    // A file changing after the preview stops the packaging.
+    await new Promise((r) => setTimeout(r, 30))
+    put('out-api/server.js', 'console.log(2)')
+    expect(/changed after the preview/.test((await call('products:startPackage', { token: pl?.token, confirm: true })).data?.error ?? ''), 'changed file not noticed')
+    pl = await prep({ acceptReview: true })
+    const done = (await call('products:startPackage', { token: pl?.token, confirm: true, releaseNotes: 'First public release.' })).data
+    expect(done?.ok, `package: ${JSON.stringify(done)}`)
+    expect((await call('products:startPackage', { token: pl?.token, confirm: true })).data?.ok === false, 'approval used twice')
+    const list = (await call('products:packages', { id })).data ?? []
+    expect(list.length === 1 && list[0].file === done?.file && list[0].sha256 === done?.sha256, `packages: ${JSON.stringify(list)}`)
+    const { productsRoot } = await import('./products/branding')
+    const zipPath = join(productsRoot(), id, 'packages', done?.file ?? 'x')
+    expect(fs.existsSync(zipPath) && createHash('sha256').update(fs.readFileSync(zipPath)).digest('hex') === done?.sha256, 'zip or checksum wrong')
+    const un = (await call('projects:extractZip', { zipPath, destParent: base, folderName: 'unz' })).data
+    expect(un?.ok, `unpack: ${JSON.stringify(un)}`)
+    const u = (rel: string): string => (fs.existsSync(join(base, 'unz', rel)) ? fs.readFileSync(join(base, 'unz', rel), 'utf8') : '')
+    expect(/Licensee: Delta Corp/.test(u('LICENSE.txt')) && /Acme Ltd/.test(u('LICENSE.txt')) && /not legal advice/.test(u('LICENSE.txt')), 'licence text wrong')
+    expect(/express 4\.19\.0/.test(u('THIRD-PARTY-NOTICES.txt')) && /Copyright \(c\) Express authors/.test(u('THIRD-PARTY-NOTICES.txt')) && /@scope\/tool 1\.0\.0/.test(u('THIRD-PARTY-NOTICES.txt')), 'notices wrong')
+    const sbom = JSON.parse(u('sbom.cdx.json') || '{}')
+    expect(sbom.bomFormat === 'CycloneDX' && sbom.specVersion === '1.5' && sbom.components?.some((c: any) => c.purl === 'pkg:npm/%40scope/tool@1.0.0' && c.licenses?.[0]?.license?.id === 'GPL-3.0'), `sbom: ${u('sbom.cdx.json').slice(0, 300)}`)
+    expect(JSON.parse(u('config/settings.json') || '{}').SITE_TITLE === 'Delta Portal' && JSON.parse(u('config/branding.json') || '{}').company === 'Acme Ltd', 'config wrong')
+    expect(/First public release/.test(u('RELEASE-NOTES.md')) && /apps\/pkg-web\/web/.test(u('INSTALL.md')) && /setup\.exe/.test(u('INSTALL.md')), 'docs wrong')
+    expect(u('apps/pkg-web/web/index.html') === '<h1>hi</h1>' && u('apps/pkg-api/server.js') === 'console.log(2)' && !fs.existsSync(join(base, 'unz', 'apps/pkg-web/web/.env')) && !fs.existsSync(join(base, 'unz', 'apps/pkg-web/web/app.js.map')), 'app files wrong')
+    expect(fs.existsSync(join(base, 'pkgapp', 'web', 'package.json')) && fs.existsSync(join(base, 'out-web', 'web', '.env')), 'source or build files removed')
+  } finally {
+    if (id) {
+      const { productsRoot } = await import('./products/branding')
+      fs.rmSync(join(productsRoot(), id), { recursive: true, force: true })
+      await call('products:remove', { id, confirm: true })
+    }
+    await call('auth:logout')
+    fs.rmSync(base, { recursive: true, force: true })
+  }
+  console.log(`SMOKE_PRODUCTPACKAGE ${failures.length ? 'issues' : 'ok'}`)
+  return failures
+}
+
 /** Phase 4 step 4: loading project data (SQL files, Prisma migrations) with preview and approval. */
 async function smokeTestProjectData(win: BrowserWindow): Promise<string[]> {
   const failures: string[] = []
@@ -9704,6 +9805,7 @@ async function smokeTestDatabase(win: BrowserWindow): Promise<string[]> {
   if (restarted.state === 'running' && want('Relations')) failures.push(...(await smokeTestRelations(win)).map((f) => `relations: ${f}`))
   if (restarted.state === 'running' && want('ProductReview')) failures.push(...(await smokeTestProductReview(win)).map((f) => `product review: ${f}`))
   if (restarted.state === 'running' && want('ProductBrand')) failures.push(...(await smokeTestProductBrand(win)).map((f) => `product brand: ${f}`))
+  if (restarted.state === 'running' && want('ProductPackage')) failures.push(...(await smokeTestProductPackage(win)).map((f) => `product package: ${f}`))
   if (restarted.state === 'running' && want('Computer')) failures.push(...(await smokeTestComputer(win)).map((f) => `computer: ${f}`))
   if (restarted.state === 'running' && want('OneClick')) failures.push(...(await smokeTestOneClick(win)).map((f) => `one-click setup: ${f}`))
   if (restarted.state === 'running' && want('Readiness')) failures.push(...(await smokeTestReadiness(win)).map((f) => `readiness: ${f}`))
@@ -9841,6 +9943,10 @@ function registerHandlers(): void {
   handle('products:saveCustomer', (req, { actor }) => saveCustomer(actor!, req))
   handle('products:removeCustomer', (req, { actor }) => removeCustomer(actor!, req))
   handle('products:preview', (req, { actor }) => configPreview(actor!, req))
+  handle('products:preparePackage', (req, { actor }) => preparePackage(actor!, req))
+  handle('products:startPackage', (req, { actor }) => startPackage(actor!, req))
+  handle('products:packages', (req, { actor }) => listPackages(actor!, req))
+  handle('products:showPackage', (req, { actor }) => showPackage(actor!, req))
   handle('projects:scan', (req) => scanProject(req))
   handle('projects:add', (req, { actor }) => addProject(actor!, req))
   handle('projects:addParts', (req, { actor }) => addProjectFromParts(actor!, req))

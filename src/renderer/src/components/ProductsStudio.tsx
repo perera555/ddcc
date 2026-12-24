@@ -3,6 +3,7 @@ import { LICENCE_CATEGORY_TEXT, type LicenceCategory, type ProductReview, type P
 import type { ProjectRow } from '../../../shared/projects'
 import { callBackend } from '../lib/backend'
 import { ProductBrandingView } from './ProductBranding'
+import { ProductPackageView } from './ProductPackage'
 
 const STATE_TEXT: Record<ProductRow['reviewState'], [string, string]> = {
   none: ['Not reviewed yet', 'text-slate-400'],
@@ -118,17 +119,17 @@ export function ProductsStudio(): React.JSX.Element {
 }
 
 function ProductTabs(props: { id: string; onDone: () => void }): React.JSX.Element {
-  const [tab, setTab] = useState<'review' | 'branding'>('review')
+  const [tab, setTab] = useState<'review' | 'branding' | 'package'>('review')
   return (
     <div>
       <div className="mt-3 flex gap-1 border-b border-slate-700 text-xs">
-        {(['review', 'branding'] as const).map((t) => (
+        {(['review', 'branding', 'package'] as const).map((t) => (
           <button key={t} className={`px-3 py-1 ${tab === t ? 'border-b-2 border-sky-500 text-white' : 'text-slate-400'}`} onClick={() => setTab(t)} data-testid={`product-tab-${t}`}>
-            {t === 'review' ? 'Review for sale' : 'Branding & customers'}
+            {t === 'review' ? 'Review for sale' : t === 'branding' ? 'Branding & customers' : 'Package'}
           </button>
         ))}
       </div>
-      {tab === 'review' ? <ReviewView id={props.id} onDone={props.onDone} /> : <ProductBrandingView id={props.id} />}
+      {tab === 'review' ? <ReviewView id={props.id} onDone={props.onDone} /> : tab === 'branding' ? <ProductBrandingView id={props.id} /> : <ProductPackageView id={props.id} />}
     </div>
   )
 }

@@ -104,6 +104,7 @@ export const ACTION_LABELS: Record<string, string> = {
   'product.customerAdded': 'Added a product customer',
   'product.customerUpdated': 'Changed a product customer',
   'product.customerRemoved': 'Removed a product customer',
+  'product.packaged': 'Made a customer package (approved)',
   'build.allStarted': 'Built all apps of a project',
   'backup.projectAll': 'Backed up a whole project',
   'project.zipUnpacked': 'Unpacked a ZIP archive into a new folder',
