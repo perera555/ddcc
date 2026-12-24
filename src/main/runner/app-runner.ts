@@ -62,10 +62,20 @@ const runs = new Map<string, Run>()
  * the app below it would keep running. So DDCC remembers each process of an app's tree (pid + start time, never a
  * process that merely reuses the pid) and ends all of them – and anything they started – when the app stops.
  */
-function remember(run: Run, sample: Sample): void {
+function remember(run: Run, sample: Sample, portOwners: number[] = []): void {
   if (sample.error) return
   const since = run.startedAt.getTime() - 2000
   for (const p of treeOf(run.pid, sample.procs)) if (p.created >= since) run.seen.set(p.pid, p.created)
+  // Started directly by the app's first program while it was running – also when that program has ended since
+  // (a reading taken under load can miss the moment both were alive). The time limit keeps a later process that
+  // happens to reuse the pid out.
+  const until = (run.endedAt?.getTime() ?? Date.now()) + 1000
+  for (const p of sample.procs.values()) if (p.ppid === run.pid && p.pid !== run.pid && p.created >= since && p.created <= until) run.seen.set(p.pid, p.created)
+  // The program serving the app's own port, if it started after the app did.
+  for (const pid of portOwners) {
+    const p = sample.procs.get(pid)
+    if (p && p.created >= since && pid !== process.pid) run.seen.set(pid, p.created)
+  }
   // Programs whose parent was one of ours (also after that parent ended), and what they started.
   let grew = true
   while (grew) {
@@ -98,9 +108,9 @@ async function endLeftovers(run: Run): Promise<number> {
   if (process.platform !== 'win32') return 0
   let ended = 0
   for (let round = 0; round < 3; round++) {
-    const sample = await freshProcesses()
+    const [sample, owners] = await Promise.all([freshProcesses(), run.port ? portOwners(run.port) : Promise.resolve([])])
     if (sample.error) return ended
-    remember(run, sample)
+    remember(run, sample, owners)
     const alive = [...run.seen].filter(([pid, created]) => sample.procs.get(pid)?.created === created).map(([pid]) => pid)
     if (!alive.length) return ended
     await Promise.all(alive.map((pid) => killTree(pid)))
@@ -171,6 +181,28 @@ export function listeningAddresses(port: number): Promise<string[]> {
           }
         }
         resolve([...found])
+      })
+    })
+  })
+}
+
+/** The processes listening on a TCP port (netstat -o: fixed program, fixed arguments). */
+function portOwners(port: number): Promise<number[]> {
+  if (process.platform !== 'win32') return Promise.resolve([])
+  const exe = join(process.env['SystemRoot'] ?? 'C:\\Windows', 'System32', 'NETSTAT.EXE')
+  return new Promise((resolve) => {
+    execFile(exe, ['-a', '-n', '-o', '-p', 'TCP'], { windowsHide: true, timeout: 15000, maxBuffer: 8 * 1024 * 1024 }, (err, out) => {
+      const pids = new Set<number>()
+      const scan = (text: string): void => {
+        for (const line of text.split(/\r?\n/)) {
+          const m = /^\s*TCP\s+\S+:(\d+)\s+\S+\s+LISTENING\s+(\d+)/i.exec(line)
+          if (m && Number(m[1]) === port && Number(m[2]) > 4) pids.add(Number(m[2]))
+        }
+      }
+      if (!err) scan(String(out))
+      execFile(exe, ['-a', '-n', '-o', '-p', 'TCPv6'], { windowsHide: true, timeout: 15000, maxBuffer: 8 * 1024 * 1024 }, (err6, out6) => {
+        if (!err6) scan(String(out6))
+        resolve([...pids])
       })
     })
   })
@@ -334,7 +366,7 @@ async function watchReady(run: Run): Promise<void> {
       run.exposure = exposureOf(addrs)
       run.status = 'running'
       run.ready = true
-      void freshProcesses().then((sm) => remember(run, sm))
+      void Promise.all([freshProcesses(), portOwners(run.port)]).then(([sm, owners]) => remember(run, sm, owners))
       pushLine(run, run.exposure === 'network' ? `[DDCC] Warning: port ${run.port} listens on ${addrs.join(', ')} – other devices on your network may reach it if Windows Firewall allows. Set the app to listen on 127.0.0.1.` : `[DDCC] Ready on http://127.0.0.1:${run.port} (this computer only).`)
       return
     }
@@ -358,7 +390,8 @@ async function stopAppAs(appId: string, actorId: string): Promise<ActionResult> 
   run.stopRequested = true
   run.actorId = actorId
   run.status = 'stopping'
-  remember(run, await freshProcesses())
+  const [first, owners] = await Promise.all([freshProcesses(), run.port ? portOwners(run.port) : Promise.resolve([])])
+  remember(run, first, owners)
   await killTree(run.pid)
   // Wait (briefly) until it is really gone, so "Stopped" on screen is true.
   for (let i = 0; i < 40 && run.endedAt === null; i++) await new Promise((r) => setTimeout(r, 250))

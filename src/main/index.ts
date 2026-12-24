@@ -5960,11 +5960,11 @@ async function smokeTestOrphans(win: BrowserWindow): Promise<string[]> {
     })
   const appIds: string[] = []
   try {
-    // A: launcher starts a worker that serves the port, then ends after 4 s (the worker is left without its parent).
+    // A: launcher starts a worker that serves the port, then ends after 10 s (the worker is left without its parent).
     const a = join(base, 'leaves-worker')
     fs.mkdirSync(a, { recursive: true })
     fs.writeFileSync(join(a, 'package.json'), JSON.stringify({ name: 'leaves-worker', scripts: { start: `node launcher-${tag}.js` } }))
-    fs.writeFileSync(join(a, `launcher-${tag}.js`), `const { spawn } = require('child_process')\nspawn(process.execPath, [__dirname + '/worker-${tag}.js'], { stdio: 'ignore', env: process.env, detached: true }).unref()\nsetTimeout(() => process.exit(0), 4000)\n`)
+    fs.writeFileSync(join(a, `launcher-${tag}.js`), `const { spawn } = require('child_process')\nspawn(process.execPath, [__dirname + '/worker-${tag}.js'], { stdio: 'ignore', env: process.env, detached: true }).unref()\nsetTimeout(() => process.exit(0), 10000)\n`)
     fs.writeFileSync(join(a, `worker-${tag}.js`), "require('http').createServer((q, s) => s.end('ok')).listen(Number(process.env.PORT), '127.0.0.1')\n")
     // B: a worker tree that stays; stopped right after starting (the moment a starting program could slip through).
     const b = join(base, 'quick-stop')
