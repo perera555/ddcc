@@ -39,6 +39,26 @@ export function BuildSection(props: { projectId: string }) {
     setMsg({ appId, text: ok ? 'Building… (output also in Running apps)' : r.ok ? (r.data as { error: string }).error : r.error, error: !ok })
     void loadHistory()
   }
+  const [removing, setRemoving] = useState<string | null>(null)
+  const [older, setOlder] = useState<{ builds: number; bytes: number } | null>(null)
+  const removeOne = async (id: string): Promise<void> => {
+    const r = await callBackend('build:remove', { id, confirm: true })
+    setRemoving(null)
+    if (!r.ok || !r.data.ok) setMsg({ appId: '', text: r.ok ? (r.data as { error: string }).error : r.error, error: true })
+    void loadHistory()
+  }
+  const previewOlder = async (): Promise<void> => {
+    const r = await callBackend('build:removeOlder', { projectId: props.projectId, keep: 3, confirm: false })
+    if (r.ok && r.data.ok) setOlder({ builds: r.data.builds, bytes: r.data.bytes })
+  }
+  const removeOlder = async (): Promise<void> => {
+    const r = await callBackend('build:removeOlder', { projectId: props.projectId, keep: 3, confirm: true })
+    setOlder(null)
+    setMsg({ appId: '', text: r.ok && r.data.ok ? `Removed the outputs of ${r.data.builds} older build(s), ${(r.data.bytes / 1024 / 1024).toFixed(1)} MB freed.` : 'Removing failed.', error: !(r.ok && r.data.ok) })
+    void loadHistory()
+  }
+  const kept = history.filter((b) => b.outputPath)
+  const mb = (n: number): string => `${(n / 1024 / 1024).toFixed(1)} MB`
   const openFolder = async (id: string): Promise<void> => {
     const r = await callBackend('build:open', { id })
     if (!r.ok || !r.data.ok) setMsg({ appId: '', text: r.ok ? (r.data as { error: string }).error : r.error, error: true })
@@ -61,6 +81,29 @@ export function BuildSection(props: { projectId: string }) {
           </span>
         ))}
       </p>
+      {kept.length > 0 && (
+        <div className="mb-3 flex flex-wrap items-center gap-2 text-slate-300" data-testid="build-storage">
+          Kept builds: <b>{kept.length}</b> · {mb(kept.reduce((n, b) => n + b.bytes, 0))} in DDCC&apos;s builds folder
+          {older ? (
+            older.builds ? (
+              <button className="btn-secondary text-xs text-red-300" onClick={() => void removeOlder()} data-testid="build-remove-older-confirm">
+                Remove {older.builds} older build(s), {mb(older.bytes)}? (the newest 3 per app stay)
+              </button>
+            ) : (
+              <span className="text-slate-500">Nothing older than the newest 3 per app.</span>
+            )
+          ) : (
+            <button className="btn-secondary text-xs" onClick={() => void previewOlder()} data-testid="build-remove-older">
+              Remove older outputs…
+            </button>
+          )}
+        </div>
+      )}
+      {msg && !msg.appId && (
+        <p className={`mb-2 ${msg.error ? 'text-red-300' : 'text-emerald-300'}`} data-testid="build-message">
+          {msg.text}
+        </p>
+      )}
       <div className="space-y-3">
         {plan.apps.map((a) => (
           <div key={a.appId} className="rounded-md border border-slate-700/70 bg-slate-950/40 p-3" data-testid="build-app" data-app={a.name}>
@@ -133,6 +176,16 @@ export function BuildSection(props: { projectId: string }) {
                             Open folder
                           </button>
                         )}
+                        {b.outputPath &&
+                          (removing === b.id ? (
+                            <button className="btn-secondary text-xs text-red-300" onClick={() => void removeOne(b.id)} data-testid="build-remove-confirm">
+                              Remove {mb(b.bytes)}? (DDCC&apos;s copy only)
+                            </button>
+                          ) : (
+                            <button className="btn-secondary text-xs" onClick={() => setRemoving(b.id)} data-testid="build-remove">
+                              Remove outputs
+                            </button>
+                          ))}
                         {b.log && (
                           <button className="btn-secondary text-xs" onClick={() => setShowLog(showLog === b.id ? null : b.id)}>
                             Log

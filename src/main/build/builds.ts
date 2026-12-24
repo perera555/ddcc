@@ -1,5 +1,5 @@
 import { shell } from 'electron'
-import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs'
 import { basename, extname, join, relative, resolve, sep } from 'node:path'
 import type { ActionResult } from '../../shared/ipc'
 import type { BuildArtifact, BuildRow } from '../../shared/build'
@@ -23,7 +23,7 @@ const MAX_FILE = 4 * 1024 * 1024 * 1024
 
 const KIND: Record<string, string> = { '.exe': 'Windows EXE', '.msi': 'Windows MSI', '.msix': 'Windows MSIX', '.appx': 'Windows APPX', '.apk': 'Android APK', '.aab': 'Android AAB', '.ipa': 'iOS IPA', '.dmg': 'macOS DMG', '.pkg': 'macOS PKG', '.appimage': 'Linux AppImage', '.deb': 'Linux DEB', '.zip': 'ZIP' }
 const safe = (s: string): string => s.replace(/[^\w.-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60) || 'app'
-const stamp = (d = new Date()): string => d.toISOString().replace(/[-:]/g, '').replace('T', '-').slice(0, 15)
+const stamp = (d = new Date()): string => d.toISOString().replace(/[-:]/g, '').replace('T', '-').replace('.', '-').slice(0, 19)
 
 /** Package files (installers, APKs …) written after `since` in the usual output folders of the packagers. */
 function findPackages(dir: string, since: number): string[] {
@@ -184,4 +184,38 @@ export async function openBuild(actor: Actor, req: { id?: unknown } | undefined)
   if (process.env['DDCC_SMOKE_TEST'] === '1') return { ok: true }
   const err = await shell.openPath(p)
   return err ? { ok: false, error: err } : { ok: true }
+}
+
+/** Removes a build's kept outputs (DDCC's copy only) after confirmation; the history line stays. */
+async function removeOutputs(actorId: string, b: { id: string; appId: string; outputPath: string | null; bytes: bigint }): Promise<number> {
+  if (!b.outputPath) return 0
+  const p = resolve(b.outputPath)
+  if (!p.startsWith(resolve(buildsRoot()) + sep)) throw new Error('not inside DDCC\u2019s builds folder')
+  rmSync(p, { recursive: true, force: true })
+  await getPrisma().build.update({ where: { id: b.id }, data: { outputPath: null, message: `Outputs removed ${new Date().toLocaleString()} (${(Number(b.bytes) / 1024 / 1024).toFixed(1)} MB freed).` } })
+  await getPrisma().auditLog.create({ data: { actorId, action: 'build.removed', targetType: 'AppUnit', targetId: b.appId, details: { build: b.id, bytes: Number(b.bytes) } } })
+  return Number(b.bytes)
+}
+
+export async function removeBuild(actor: Actor, req: { id?: unknown; confirm?: unknown } | undefined): Promise<ActionResult> {
+  if (!isAdmin(actor)) return { ok: false, error: 'Only administrators remove builds.' }
+  if (req?.confirm !== true) return { ok: false, error: 'Confirm removing the outputs.' }
+  const b = await getPrisma().build.findUnique({ where: { id: String(req?.id ?? '') } })
+  if (!b?.outputPath) return { ok: false, error: 'This build has no kept outputs.' }
+  if (b.state === 'running') return { ok: false, error: 'The build is still running.' }
+  await removeOutputs(actor.id, b)
+  return { ok: true }
+}
+
+/** Older kept outputs of a project's apps beyond the newest `keep` per app: a preview, or removed when confirmed. */
+export async function removeOlderBuilds(actor: Actor, req: { projectId?: unknown; keep?: unknown; confirm?: unknown } | undefined): Promise<{ ok: true; builds: number; bytes: number; removed: boolean } | { ok: false; error: string }> {
+  if (!isAdmin(actor)) return { ok: false, error: 'Only administrators remove builds.' }
+  const keep = Math.max(1, Math.min(50, Number(req?.keep) || 3))
+  const rows = await getPrisma().build.findMany({ where: { app: { projectId: String(req?.projectId ?? '') }, outputPath: { not: null }, state: { not: 'running' } }, orderBy: { startedAt: 'desc' } })
+  const per = new Map<string, number>()
+  const old = rows.filter((b) => (per.set(b.appId, (per.get(b.appId) ?? 0) + 1).get(b.appId) ?? 0) > keep)
+  const bytes = old.reduce((n, b) => n + Number(b.bytes), 0)
+  if (req?.confirm !== true) return { ok: true, builds: old.length, bytes, removed: false }
+  for (const b of old) await removeOutputs(actor.id, b)
+  return { ok: true, builds: old.length, bytes, removed: true }
 }

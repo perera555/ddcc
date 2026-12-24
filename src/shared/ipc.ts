@@ -292,6 +292,8 @@ export interface IpcContract {
   'build:start': { request: { appId: string }; response: ActionResult }
   'build:history': { request: { projectId: string }; response: import('./build').BuildRow[] | null }
   'build:open': { request: { id: string }; response: ActionResult }
+  'build:remove': { request: { id: string; confirm: boolean }; response: ActionResult }
+  'build:removeOlder': { request: { projectId: string; keep: number; confirm: boolean }; response: { ok: true; builds: number; bytes: number; removed: boolean } | { ok: false; error: string } }
   'server:probe': { request: { host: string; port?: number }; response: ServerProbeResult }
   'server:add': { request: ServerAddRequest; response: ServerAddResult }
   'server:test': { request: { id: string }; response: ServerTestResult }
@@ -492,6 +494,8 @@ export const IPC_ACCESS: Readonly<Record<IpcChannel, Access>> = {
   'build:start': 'admin',
   'build:history': 'admin',
   'build:open': 'admin',
+  'build:remove': 'admin',
+  'build:removeOlder': 'admin',
   'server:probe': 'admin',
   'server:add': 'admin',
   'server:test': 'admin',

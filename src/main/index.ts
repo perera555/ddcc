@@ -42,7 +42,7 @@ import { projectDeployPlan } from './deploy/planner'
 import { deployResources, deployView, linkDeploy, prepareDeploy, startDeploy } from './deploy/git-deploy'
 import { prepareUpload, startUpload } from './deploy/upload-deploy'
 import { projectBuildPlan } from './build/compat'
-import { buildHistory, openBuild, startBuild } from './build/builds'
+import { buildHistory, openBuild, removeBuild, removeOlderBuilds, startBuild } from './build/builds'
 import { addServer, linkServer, listServers, prepareServerDeploy, probeServer, removeServer, startServerDeploy, testServer } from './deploy/server-deploy'
 import { checkComputer } from './system/computer-check'
 import { mariaInstallPlan, mariaStartStop, mariaStatus, startMaria, startMariaInstall, stopMaria } from './database/mariadb-manager'
@@ -7020,6 +7020,18 @@ async function smokeTestBuildRun(win: BrowserWindow): Promise<string[]> {
     expect(fs.existsSync(join(base, 'shop/release/old.exe')) && fs.existsSync(join(base, 'shop/dist/index.html')), "the project's own files were changed")
     expect((await call('build:open', { id: b1.id })).data?.ok, 'open folder failed')
 
+    // Removing kept outputs: preview first, only DDCC's copy, the newest stay.
+    await call('build:start', { appId: app.id })
+    const b1b = await waitDone()
+    expect(b1b?.state === 'succeeded' && b1b.outputPath && b1b.outputPath !== b1.outputPath, `second build: ${JSON.stringify(b1b)}`)
+    const pre = (await call('build:removeOlder', { projectId, keep: 1, confirm: false })).data
+    expect(pre?.ok && pre.builds === 1 && !pre.removed && fs.existsSync(b1.outputPath), `remove preview: ${JSON.stringify(pre)}`)
+    const done = (await call('build:removeOlder', { projectId, keep: 1, confirm: true })).data
+    const rows = await history()
+    expect(done?.removed && !fs.existsSync(b1.outputPath) && fs.existsSync(b1b.outputPath) && !rows.find((r: any) => r.id === b1.id)?.outputPath && /removed/.test(rows.find((r: any) => r.id === b1.id)?.message ?? ''), 'remove older wrong')
+    expect(!(await call('build:remove', { id: b1b.id })).data?.ok && fs.existsSync(b1b.outputPath), 'removed without confirmation')
+    expect((await call('build:remove', { id: b1b.id, confirm: true })).data?.ok && !fs.existsSync(b1b.outputPath) && fs.existsSync(join(base, 'shop/dist/index.html')), 'remove one wrong')
+
     // A failing script keeps nothing; a changed script is refused.
     await setScript('bad')
     await call('projects:approveCommands', { id: app.id, approve: true })
@@ -7029,7 +7041,7 @@ async function smokeTestBuildRun(win: BrowserWindow): Promise<string[]> {
     put('shop/package.json', JSON.stringify({ name: 'shop', scripts: { build: 'node build.js', bad: 'node evil.js' }, dependencies: { vite: '5', react: '18' } }))
     expect(/changed since it was approved/.test((await call('build:start', { appId: app.id })).data?.error ?? ''), 'a changed script was run')
     const prisma = (await import('./database/client')).getPrisma()
-    expect((await prisma.auditLog.count({ where: { action: 'build.started', targetId: app.id } })) === 2, 'build audit wrong')
+    expect((await prisma.auditLog.count({ where: { action: 'build.started', targetId: app.id } })) === 3 && (await prisma.auditLog.count({ where: { action: 'build.removed', targetId: app.id } })) === 2, 'build audit wrong')
   } finally {
     await call('auth:logout')
     fs.rmSync(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
@@ -9429,6 +9441,8 @@ function registerHandlers(): void {
   handle('build:start', (req, { actor }) => startBuild(actor!, req))
   handle('build:history', (req, { actor }) => buildHistory(actor!, req))
   handle('build:open', (req, { actor }) => openBuild(actor!, req))
+  handle('build:remove', (req, { actor }) => removeBuild(actor!, req))
+  handle('build:removeOlder', (req, { actor }) => removeOlderBuilds(actor!, req))
   handle('server:probe', (req, { actor }) => probeServer(actor!, req))
   handle('server:add', (req, { actor }) => addServer(actor!, req as unknown as Record<string, unknown>))
   handle('server:test', (req, { actor }) => testServer(actor!, req))

@@ -94,6 +94,7 @@ export const ACTION_LABELS: Record<string, string> = {
   'server.added': 'Added a server (identity confirmed)',
   'server.removed': 'Removed a server',
   'build.started': 'Started a build',
+  'build.removed': 'Removed a build\u2019s kept outputs',
   'app.built': 'App built',
   'app.buildFailed': 'Build failed',
   'app.buildStopped': 'Build stopped',
