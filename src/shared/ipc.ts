@@ -12,7 +12,7 @@ import type { DatabaseCentreResult } from './databases'
 import type { BackupInspect, BackupRunResult, BackupSchedule, BackupSettingsInput, BackupsView, RestoreInput, RestoreResult } from './backups'
 import type { ComputerCheck } from './computer'
 import type { MariaInstallPlan, MariaStatus } from './mariadb'
-import type { AppDeployView, DeployLinkRequest, DeployPrepareResult, DeployStartResult, ProjectDeployPlan } from './deploy'
+import type { AppDeployView, DeployLinkRequest, DeployPrepareResult, DeployStartResult, ProjectDeployPlan, UploadPrepareResult } from './deploy'
 import type { GitBranchRequest, GitBranchResult, GitCommitRequest, GitCommitResult, GitProjectView, GitRemoteRequest, GitRemoteResult, GitTagRequest, GitTagResult } from './git'
 import type { CleanupRequest, CleanupResult, ResourceLimits, ResourcesView, StorageScanState } from './resources'
 import type { InstallInput, InstallPlan, ProjectRun, RunningApp, RunningOverview, RunSettingsInput } from './runner'
@@ -285,6 +285,8 @@ export interface IpcContract {
   'deploy:view': { request: { projectId: string }; response: AppDeployView[] | null }
   'deploy:prepare': { request: { appId: string }; response: DeployPrepareResult }
   'deploy:start': { request: { token: string; githubConnectionId?: string; acceptTerms: boolean }; response: DeployStartResult }
+  'deploy:uploadPrepare': { request: { appId: string; production: boolean }; response: UploadPrepareResult }
+  'deploy:uploadStart': { request: { token: string; acceptTerms: boolean }; response: DeployStartResult }
   'storage:cleanup': { request: CleanupRequest; response: CleanupResult }
   'storage:export': { request: { projectId: string; format: 'csv' | 'html' }; response: ActionResult & { path?: string; cancelled?: boolean } }
   'runner:stopAll': { request: void; response: ActionResult & { stopped?: number } }
@@ -470,6 +472,8 @@ export const IPC_ACCESS: Readonly<Record<IpcChannel, Access>> = {
   'deploy:view': 'admin',
   'deploy:prepare': 'admin',
   'deploy:start': 'admin',
+  'deploy:uploadPrepare': 'admin',
+  'deploy:uploadStart': 'admin',
   'runner:stopAll': 'admin',
   'security:report': 'admin',
   'security:audit': 'admin',

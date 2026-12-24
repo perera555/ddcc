@@ -40,6 +40,7 @@ import { cleanupItems, exportStorageReport, startStorageScan, storageState } fro
 import { branchAction, commitFiles, projectGit, remoteAction, tagAction } from './git/git'
 import { projectDeployPlan } from './deploy/planner'
 import { deployResources, deployView, linkDeploy, prepareDeploy, startDeploy } from './deploy/git-deploy'
+import { prepareUpload, startUpload } from './deploy/upload-deploy'
 import { checkComputer } from './system/computer-check'
 import { mariaInstallPlan, mariaStartStop, mariaStatus, startMaria, startMariaInstall, stopMaria } from './database/mariadb-manager'
 import { autoFillRunSettings, projectReadiness, saveProjectRunSettings } from './projects/readiness'
@@ -6241,6 +6242,230 @@ async function smokeTestDeployGit(win: BrowserWindow): Promise<string[]> {
   return failures
 }
 
+/** Phase 13 step 3: direct upload of a built folder to Netlify / Cloudflare Pages – after confirmation, secrets never sent. */
+async function smokeTestDeployUpload(win: BrowserWindow): Promise<string[]> {
+  const failures: string[] = []
+  const call = (channel: string, req?: unknown): Promise<any> =>
+    win.webContents.executeJavaScript(`window.ddcc.invoke(${JSON.stringify(channel)}, ${JSON.stringify(req ?? null)})`)
+  const expect = (cond: boolean, msg: string): void => {
+    if (!cond) failures.push(msg)
+  }
+  const js = (code: string): Promise<any> => win.webContents.executeJavaScript(code)
+  const fs = await import('node:fs')
+  const http = await import('node:http')
+  const { createHash } = await import('node:crypto')
+  const { tmpdir } = await import('node:os')
+  const { blake3 } = await import('hash-wasm')
+  const { setHostingTestRoutes } = await import('./hosting/hosting-api')
+  const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms))
+  const base = join(tmpdir(), `ddcc-upload-${process.pid}`)
+  fs.rmSync(base, { recursive: true, force: true })
+  const put = (rel: string, data: string): void => {
+    fs.mkdirSync(dirname(join(base, rel)), { recursive: true })
+    fs.writeFileSync(join(base, rel), data)
+  }
+  const NTOKEN = 'nfp_' + 'UploadTest'.repeat(3)
+  const CTOKEN = 'cf_' + 'UploadTest'.repeat(3)
+  // What the stand-in received.
+  const got = { nDrafts: [] as boolean[], nDigests: {} as Record<string, string>, nPut: new Map<string, string>(), cfUploaded: new Map<string, string>(), cfManifest: '', cfForm: '', badAuth: [] as string[] }
+  const nKnown = new Set<string>()
+  let nReadyAfter = 0
+  let cfPolls = 0
+  const srv = http.createServer((q, s) => {
+    const chunks: Buffer[] = []
+    q.on('data', (c: Buffer) => chunks.push(c))
+    q.on('end', () => {
+      const body = Buffer.concat(chunks)
+      const u = new URL(q.url ?? '/', 'http://x')
+      const auth = String(q.headers.authorization ?? '')
+      const json = (o: unknown, code = 200): void => {
+        s.writeHead(code, { 'Content-Type': 'application/json' })
+        s.end(JSON.stringify(o))
+      }
+      const p = u.pathname
+      if (p.startsWith('/api/v1')) {
+        if (auth !== `Bearer ${NTOKEN}`) got.badAuth.push(p)
+        if (p === '/api/v1/user') return json({ full_name: 'Uploader' })
+        if (p === '/api/v1/sites') return json([{ id: 'site1', name: 'shop-site', ssl_url: 'https://shop-site.netlify.app' }])
+        if (p === '/api/v1/sites/site1') return json({ id: 'site1', build_settings: { repo_branch: 'main' } })
+        if (p === '/api/v1/sites/site1/deploys' && q.method === 'POST') {
+          const b = JSON.parse(body.toString('utf8'))
+          got.nDrafts.push(b.draft === true)
+          got.nDigests = b.files
+          nReadyAfter = 2
+          return json({ id: `dep${got.nDrafts.length}`, required: [...new Set(Object.values(b.files as Record<string, string>))].filter((h) => !nKnown.has(h)) })
+        }
+        const m = /^\/api\/v1\/deploys\/(dep\d+)\/files\/(.+)$/.exec(p)
+        if (m && q.method === 'PUT') {
+          got.nPut.set(decodeURIComponent(m[2]!), createHash('sha1').update(body).digest('hex'))
+          return json({})
+        }
+        if (p === '/api/v1/sites/site1/deploys') {
+          nReadyAfter--
+          return json(got.nDrafts.map((d, i) => ({ id: `dep${i + 1}`, state: i + 1 < got.nDrafts.length || nReadyAfter <= 0 ? 'ready' : 'processing', deploy_ssl_url: `https://dep${i + 1}--shop-site.netlify.app`, context: d ? 'deploy-preview' : 'production' })).reverse())
+        }
+      }
+      if (p.startsWith('/client/v4')) {
+        const jwtCall = p.startsWith('/client/v4/pages/assets')
+        if (auth !== (jwtCall ? 'Bearer JWT123' : `Bearer ${CTOKEN}`)) got.badAuth.push(p)
+        if (p === '/client/v4/zones') return json({ success: true, result: [{ account: { name: 'Acc' } }] })
+        if (p === '/client/v4/accounts') return json({ result: [{ id: 'acc1', name: 'Acc' }] })
+        if (p === '/client/v4/accounts/acc1/pages/projects') return json({ result: [{ name: 'docs', production_branch: 'main', subdomain: 'docs.pages.dev' }] })
+        if (p === '/client/v4/accounts/acc1/pages/projects/docs') return json({ result: { production_branch: 'main' } })
+        if (p === '/client/v4/accounts/acc1/pages/projects/docs/upload-token') return json({ result: { jwt: 'JWT123' } })
+        if (p === '/client/v4/pages/assets/check-missing') return json({ result: JSON.parse(body.toString('utf8')).hashes })
+        if (p === '/client/v4/pages/assets/upload') {
+          for (const it of JSON.parse(body.toString('utf8'))) got.cfUploaded.set(it.key, it.value)
+          return json({ success: true })
+        }
+        if (p === '/client/v4/pages/assets/upsert-hashes') return json({ success: true })
+        if (p === '/client/v4/accounts/acc1/pages/projects/docs/deployments' && q.method === 'POST') {
+          got.cfForm = body.toString('utf8')
+          const mm = /name="manifest"\r\n\r\n(.*?)\r\n--/s.exec(got.cfForm)
+          got.cfManifest = mm?.[1] ?? ''
+          return json({ result: { id: 'cfdep1', url: 'https://abc.docs.pages.dev' } })
+        }
+        if (p === '/client/v4/accounts/acc1/pages/projects/docs/deployments') {
+          cfPolls++
+          return json({ result: [{ id: 'cfdep1', url: 'https://abc.docs.pages.dev', environment: 'production', latest_stage: { name: 'deploy', status: cfPolls > 1 ? 'success' : 'active' }, deployment_trigger: { metadata: { branch: 'main' } } }] })
+        }
+      }
+      json({ error: 'not found' }, 404)
+    })
+  })
+  const apiUrl: string = await new Promise((resolve) => srv.listen(0, '127.0.0.1', () => resolve(`http://127.0.0.1:${(srv.address() as { port: number }).port}`)))
+  const conns: string[] = []
+  try {
+    // A built React app (dist with secrets and hidden files in it) and a plain static site.
+    put('shop/package.json', JSON.stringify({ name: 'shop', scripts: { build: 'vite build' }, dependencies: { vite: '5', react: '18' } }))
+    put('shop/dist/index.html', '<h1>shop</h1>')
+    put('shop/dist/assets/app.js', 'console.log(1)')
+    put('shop/dist/logo.svg', '<svg/>')
+    put('shop/dist/.env', 'API_KEY=should-never-leave')
+    put('shop/dist/secret.pem', '-----BEGIN PRIVATE KEY-----')
+    put('shop/dist/.hidden/x.txt', 'x')
+    put('docs/index.html', '<h1>docs</h1>')
+    put('docs/page/about.html', '<p>about</p>')
+    put('docs/_redirects', '/old /new 301')
+    put('docs/.env.local', 'SECRET=1')
+    put('docs/notes.key', 'k')
+    put('api/package.json', JSON.stringify({ name: 'api', scripts: { start: 'node s.js' }, dependencies: { express: '4' } }))
+    put('unbuilt/package.json', JSON.stringify({ name: 'unbuilt', scripts: { build: 'vite build' }, dependencies: { vite: '5', vue: '3' } }))
+    setHostingTestRoutes({ NETLIFY: apiUrl, CLOUDFLARE: apiUrl })
+    await call('auth:logout')
+    await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+    const addProject = async (dir: string, name: string): Promise<{ projectId: string; appId: string }> => {
+      const projectId = (await call('projects:add', { path: join(base, dir), name })).data?.id
+      return { projectId, appId: (await call('projects:detail', { id: projectId })).data?.apps?.[0]?.id }
+    }
+    const shop = await addProject('shop', 'Upload Shop')
+    const docs = await addProject('docs', 'Upload Docs')
+    const api = await addProject('api', 'Upload Api')
+    const unbuilt = await addProject('unbuilt', 'Upload Unbuilt')
+    const nId = (await call('hosting:add', { provider: 'NETLIFY', token: NTOKEN, label: 'Upload test Netlify' })).data?.connection?.id
+    const cId = (await call('hosting:add', { provider: 'CLOUDFLARE', token: CTOKEN, label: 'Upload test Cloudflare' })).data?.connection?.id
+    conns.push(nId, cId)
+    for (const [app, target, conn, res] of [
+      [shop.appId, 'NETLIFY', nId, 'site1'],
+      [api.appId, 'NETLIFY', nId, 'site1'],
+      [unbuilt.appId, 'NETLIFY', nId, 'site1'],
+      [docs.appId, 'CLOUDFLARE_PAGES', cId, 'acc1:docs']
+    ] as const)
+      expect((await call('deploy:link', { appId: app, target, connectionId: conn, resourceId: res })).data?.ok, `link ${target} failed`)
+
+    await call('auth:logout')
+    await call('auth:login', { mode: 'user', login: 'expiring', password: 'Us3r-Passw0rd!' })
+    expect(!(await call('deploy:uploadPrepare', { appId: shop.appId, production: true })).ok, 'a user prepared an upload')
+    await call('auth:logout')
+    await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+
+    expect(/server|functions/.test((await call('deploy:uploadPrepare', { appId: api.appId, production: true })).data?.error ?? ''), 'a server app was offered upload')
+    expect(/does not exist yet/.test((await call('deploy:uploadPrepare', { appId: unbuilt.appId, production: true })).data?.error ?? ''), 'missing build folder not explained')
+
+    const history = async (projectId: string, appId: string): Promise<any> => (await call('deploy:view', { projectId })).data?.find((v: any) => v.appId === appId)?.history?.[0]
+    const waitDone = async (projectId: string, appId: string): Promise<any> => {
+      let h: any = null
+      for (let i = 0; i < 120 && !/ready|error|timeout|canceled/.test(h?.state ?? ''); i++) {
+        await sleep(250)
+        h = await history(projectId, appId)
+      }
+      return h
+    }
+
+    // Netlify, live site: only the website files, only what Netlify does not have.
+    nKnown.add(createHash('sha1').update('<svg/>').digest('hex'))
+    const p1 = (await call('deploy:uploadPrepare', { appId: shop.appId, production: true })).data
+    expect(p1?.ok && p1.prep.files === 3 && p1.prep.production && p1.prep.skippedTotal === 3 && p1.prep.warnings.some((w: string) => /secret or key/.test(w)), `netlify prepare: ${JSON.stringify(p1)}`)
+    expect(!(await call('deploy:uploadStart', { token: p1.prep.token, acceptTerms: false })).data?.ok, 'uploaded without accepting the terms')
+    expect(got.nDrafts.length === 0, 'something was sent before confirmation')
+    const s1 = (await call('deploy:uploadStart', { token: p1.prep.token, acceptTerms: true })).data
+    expect(s1?.ok && s1.deployment.state === 'uploading', `netlify start: ${JSON.stringify(s1)}`)
+    const h1 = await waitDone(shop.projectId, shop.appId)
+    expect(h1?.state === 'ready' && h1.production && /dep1--shop-site/.test(h1.url ?? ''), `netlify result: ${JSON.stringify(h1)}`)
+    expect(Object.keys(got.nDigests).sort().join() === '/assets/app.js,/index.html,/logo.svg' && got.nDrafts[0] === false, `netlify digests: ${JSON.stringify(got.nDigests)}`)
+    expect([...got.nPut.keys()].sort().join() === 'assets/app.js,index.html' && [...got.nPut].every(([k, h]) => got.nDigests[`/${k}`] === h), `netlify uploads: ${[...got.nPut.keys()]}`)
+    const sent = JSON.stringify(got.nDigests) + [...got.nPut.keys()].join()
+    expect(!/\.env|secret\.pem|hidden/.test(sent), 'a secret or hidden file was uploaded')
+
+    // Netlify preview; and files changed after confirming are refused.
+    const p2 = (await call('deploy:uploadPrepare', { appId: shop.appId, production: false })).data
+    put('shop/dist/index.html', '<h1>changed</h1>')
+    expect(/changed/.test((await call('deploy:uploadStart', { token: p2.prep.token, acceptTerms: true })).data?.error ?? ''), 'changed files not refused')
+    const p3 = (await call('deploy:uploadPrepare', { appId: shop.appId, production: false })).data
+    await call('deploy:uploadStart', { token: p3.prep.token, acceptTerms: true })
+    const h3 = await waitDone(shop.projectId, shop.appId)
+    expect(h3?.state === 'ready' && !h3.production && got.nDrafts[1] === true && /preview/.test(h3.message ?? ''), `netlify preview: ${JSON.stringify(h3)} drafts ${got.nDrafts}`)
+
+    // Cloudflare Pages: Cloudflare's file hashes, special files beside the manifest, secrets left out.
+    const p4 = (await call('deploy:uploadPrepare', { appId: docs.appId, production: true })).data
+    expect(p4?.ok && p4.prep.files === 3 && p4.prep.branch === 'main', `cloudflare prepare: ${JSON.stringify(p4)}`)
+    await call('deploy:uploadStart', { token: p4.prep.token, acceptTerms: true })
+    const h4 = await waitDone(docs.projectId, docs.appId)
+    expect(h4?.state === 'ready' && h4.url === 'https://abc.docs.pages.dev', `cloudflare result: ${JSON.stringify(h4)}`)
+    const manifest = JSON.parse(got.cfManifest || '{}')
+    const want = async (content: string, ext: string): Promise<string> => (await blake3(Buffer.from(content).toString('base64') + ext)).slice(0, 32)
+    expect(Object.keys(manifest).sort().join() === '/index.html,/page/about.html' && manifest['/index.html'] === (await want('<h1>docs</h1>', 'html')), `cloudflare manifest: ${got.cfManifest}`)
+    expect(got.cfUploaded.size === 2 && Buffer.from(got.cfUploaded.get(manifest['/page/about.html']) ?? '', 'base64').toString() === '<p>about</p>', 'cloudflare assets wrong')
+    expect(/name="_redirects"/.test(got.cfForm) && /name="branch"\r\n\r\nmain/.test(got.cfForm) && !/SECRET=1|notes\.key/.test(got.cfForm + JSON.stringify([...got.cfUploaded.values()])), 'cloudflare form wrong or a secret was sent')
+    expect(got.badAuth.length === 0, `wrong credentials sent to: ${got.badAuth.join(', ')}`)
+    const prisma = (await import('./database/client')).getPrisma()
+    expect((await prisma.auditLog.count({ where: { action: 'deploy.uploaded', targetId: { in: [shop.appId, docs.appId] } } })) === 3, 'upload audit wrong')
+
+    // UI: the confirmation lists what is left out.
+    const slug = (await prisma.project.findUniqueOrThrow({ where: { id: shop.projectId } })).slug
+    await win.webContents.reload()
+    let ready = false
+    for (let i = 0; i < 360 && !ready; i++) {
+      await sleep(250)
+      ready = await js(`(() => {
+        const tab = [...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'Projects');
+        if (tab && !document.querySelector('[data-testid=projects-panel]')) tab.click();
+        const card = document.querySelector('[data-testid=project-row-${slug}]');
+        if (card && !document.querySelector('[data-testid=project-details]')) card.querySelector('[data-testid=project-open]')?.click();
+        return !!document.querySelector('[data-testid=upload-prepare]');
+      })()`)
+    }
+    await js(`document.querySelector('[data-testid=detail-tab-publish]').click()`)
+    await js(`document.querySelector('[data-testid=upload-prepare]').click()`)
+    let text = ''
+    for (let i = 0; i < 40 && !text; i++) {
+      await sleep(250)
+      text = await js(`document.querySelector('[data-testid=upload-confirm]')?.textContent ?? ''`)
+    }
+    expect(/3 file\(s\)/.test(text) && /\.env \(secret settings file\)/.test(text) && /the live site/.test(text), `upload confirmation: ${text.slice(0, 300)}`)
+    await js(`document.querySelector('[data-testid=upload-confirm]')?.scrollIntoView({ block: 'center' })`)
+    await screenshot(win, 'upload-confirm')
+  } finally {
+    setHostingTestRoutes(null)
+    for (const id of conns) if (id) await call('hosting:remove', { id, confirm: true }).catch(() => undefined)
+    await call('auth:logout')
+    srv.close()
+    fs.rmSync(base, { recursive: true, force: true })
+  }
+  console.log(`SMOKE_DEPLOYUPLOAD ${failures.length ? 'issues' : 'ok'}`)
+  return failures
+}
+
 /** Phase 4 step 4: loading project data (SQL files, Prisma migrations) with preview and approval. */
 async function smokeTestProjectData(win: BrowserWindow): Promise<string[]> {
   const failures: string[] = []
@@ -8443,6 +8668,7 @@ async function smokeTestDatabase(win: BrowserWindow): Promise<string[]> {
   if (restarted.state === 'running' && want('Layout')) failures.push(...(await smokeTestLayout(win)).map((f) => `layout: ${f}`))
   if (restarted.state === 'running' && want('Orphans')) failures.push(...(await smokeTestOrphans(win)).map((f) => `orphans: ${f}`))
   if (restarted.state === 'running' && want('DeployGit')) failures.push(...(await smokeTestDeployGit(win)).map((f) => `deploy git: ${f}`))
+  if (restarted.state === 'running' && want('DeployUpload')) failures.push(...(await smokeTestDeployUpload(win)).map((f) => `deploy upload: ${f}`))
   if (restarted.state === 'running' && want('Computer')) failures.push(...(await smokeTestComputer(win)).map((f) => `computer: ${f}`))
   if (restarted.state === 'running' && want('OneClick')) failures.push(...(await smokeTestOneClick(win)).map((f) => `one-click setup: ${f}`))
   if (restarted.state === 'running' && want('Readiness')) failures.push(...(await smokeTestReadiness(win)).map((f) => `readiness: ${f}`))
@@ -8622,6 +8848,8 @@ function registerHandlers(): void {
   handle('deploy:view', (req, { actor }) => deployView(actor!, req))
   handle('deploy:prepare', (req, { actor }) => prepareDeploy(actor!, req))
   handle('deploy:start', (req, { actor }) => startDeploy(actor!, req))
+  handle('deploy:uploadPrepare', (req, { actor }) => prepareUpload(actor!, req))
+  handle('deploy:uploadStart', (req, { actor }) => startUpload(actor!, req))
   handle('runner:stopAll', (_req, { actor }) => stopEverything(actor!))
   handle('security:report', (_req, { actor }) => securityReport(actor!))
   handle('security:audit', (req) => auditLog(req))

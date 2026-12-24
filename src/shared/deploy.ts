@@ -163,7 +163,7 @@ export interface ProjectDeployPlan {
 // ---- Phase 13 step 2: deploying through Git to a linked hosting project ----
 
 export type GitDeployTarget = 'VERCEL' | 'NETLIFY' | 'CLOUDFLARE_PAGES' | 'GITHUB_PAGES'
-export type DeploymentState = 'pushing' | 'waiting' | 'building' | 'ready' | 'error' | 'canceled' | 'timeout' | 'unknown'
+export type DeploymentState = 'pushing' | 'uploading' | 'waiting' | 'building' | 'ready' | 'error' | 'canceled' | 'timeout' | 'unknown'
 export const DEPLOY_FINAL: DeploymentState[] = ['ready', 'error', 'canceled', 'timeout', 'unknown']
 
 export interface DeployLinkView {
@@ -179,6 +179,8 @@ export interface DeploymentRow {
   id: string
   target: GitDeployTarget
   resourceName: string
+  /** 'git' (pushed, the host builds) or 'upload' (built folder uploaded). */
+  method: string
   branch: string
   commit: string
   production: boolean
@@ -222,3 +224,29 @@ export interface DeployPreparation {
 
 export type DeployPrepareResult = { ok: true; prep: DeployPreparation } | { ok: false; error: string }
 export type DeployStartResult = { ok: true; deployment: DeploymentRow } | { ok: false; error: string }
+
+// ---- Phase 13 step 3: direct upload of a built folder (Netlify, Cloudflare Pages) ----
+
+export interface UploadPreparation {
+  token: string
+  target: 'NETLIFY' | 'CLOUDFLARE_PAGES'
+  resourceName: string
+  /** the folder whose files are uploaded */
+  folder: string
+  files: number
+  bytes: number
+  /** a few of the files, for a look */
+  sample: string[]
+  /** left out on purpose, with the reason (secrets, hidden files, dependencies …) */
+  skipped: Array<{ path: string; why: string }>
+  skippedTotal: number
+  production: boolean
+  /** the branch name the deployment is recorded under (Cloudflare Pages) */
+  branch: string
+  /** when the newest file in the folder was written, and the last commit */
+  builtAt: string | null
+  lastCommitAt: string | null
+  warnings: string[]
+}
+
+export type UploadPrepareResult = { ok: true; prep: UploadPreparation } | { ok: false; error: string }

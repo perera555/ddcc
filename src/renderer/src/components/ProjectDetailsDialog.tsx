@@ -5,7 +5,7 @@ import type { GitCommitWarning, GitHubAccount, GitProjectView, GitRepoView } fro
 import type { InstallPlan, ProjectRun, ProjectStepState, RunningApp } from '../../../shared/runner'
 import type { ProjectReadiness, SettingSource } from '../../../shared/readiness'
 import type { MariaInstallPlan } from '../../../shared/mariadb'
-import { DEPLOY_FINAL, DEPLOY_TARGETS, type AppDeployPlan, type AppDeployView, type DeployPreparation, type DeployTargetKey, type GitDeployTarget, type ProjectDeployPlan } from '../../../shared/deploy'
+import { DEPLOY_FINAL, DEPLOY_TARGETS, type AppDeployPlan, type AppDeployView, type DeployPreparation, type DeployTargetKey, type GitDeployTarget, type ProjectDeployPlan, type UploadPreparation } from '../../../shared/deploy'
 import type { HostingConnectionRow } from '../../../shared/hosting'
 import { callBackend } from '../lib/backend'
 import { FixDialog } from './SystemPanel'
@@ -1869,7 +1869,7 @@ function DeploySection(props: { projectId: string }) {
 
 const PROVIDER_OF: Record<GitDeployTarget, HostingConnectionRow['provider']> = { VERCEL: 'VERCEL', NETLIFY: 'NETLIFY', CLOUDFLARE_PAGES: 'CLOUDFLARE', GITHUB_PAGES: 'GITHUB' }
 const STATE_STYLE: Record<string, string> = { ready: 'text-emerald-300', error: 'text-red-300', canceled: 'text-slate-400', timeout: 'text-amber-300', unknown: 'text-amber-300' }
-const STATE_TEXT: Record<string, string> = { pushing: 'Pushing…', waiting: 'Waiting for the build…', building: 'Building…', ready: 'Ready', error: 'Failed', canceled: 'Canceled', timeout: 'No result in time', unknown: 'Not followed' }
+const STATE_TEXT: Record<string, string> = { uploading: 'Uploading…', pushing: 'Pushing…', waiting: 'Waiting for the build…', building: 'Building…', ready: 'Ready', error: 'Failed', canceled: 'Canceled', timeout: 'No result in time', unknown: 'Not followed' }
 
 /** Phase 13 step 2: link the app to its hosting project, deploy through Git after confirming the facts, history. */
 function DeployBox(props: { app: AppDeployPlan; view: AppDeployView | null; connections: HostingConnectionRow[]; onChanged: () => void }) {
@@ -1881,6 +1881,8 @@ function DeployBox(props: { app: AppDeployPlan; view: AppDeployView | null; conn
   const [resources, setResources] = useState<Array<{ id: string; name: string; detail: string }> | null>(null)
   const [resource, setResource] = useState('')
   const [prep, setPrep] = useState<DeployPreparation | null>(null)
+  const [upload, setUpload] = useState<UploadPreparation | null>(null)
+  const [uploadProd, setUploadProd] = useState(true)
   const [github, setGithub] = useState('')
   const [accept, setAccept] = useState(false)
   const [busy, setBusy] = useState(false)
@@ -1937,7 +1939,26 @@ function DeployBox(props: { app: AppDeployPlan; view: AppDeployView | null; conn
       props.onChanged()
       return { ok: true }
     })
-  const facts = prep ? DEPLOY_TARGETS.find((t) => t.key === prep.target)! : null
+  const prepareUpload = (): Promise<void> =>
+    run(async () => {
+      const r = await callBackend('deploy:uploadPrepare', { appId: a.appId, production: uploadProd })
+      if (!r.ok) return { ok: false, error: r.error }
+      if (!r.data.ok) return { ok: false, error: r.data.error }
+      setUpload(r.data.prep)
+      setAccept(false)
+      return { ok: true }
+    })
+  const startUpload = (): Promise<void> =>
+    run(async () => {
+      const r = await callBackend('deploy:uploadStart', { token: upload!.token, acceptTerms: accept })
+      if (!r.ok) return { ok: false, error: r.error }
+      if (!r.data.ok) return { ok: false, error: r.data.error }
+      setUpload(null)
+      props.onChanged()
+      return { ok: true }
+    })
+  const canUpload = !!link && (link.target === 'NETLIFY' || link.target === 'CLOUDFLARE_PAGES') && (a.kind === 'static' || a.kind === 'static-build')
+  const facts = prep ? DEPLOY_TARGETS.find((t) => t.key === prep.target)! : upload ? DEPLOY_TARGETS.find((t) => t.key === upload.target)! : null
   return (
     <div className="mt-3 rounded-md border border-slate-700 bg-slate-900/50 p-3" data-testid="deploy-box" data-app={a.name}>
       <div className="mb-2 font-semibold text-slate-200">Deploy through Git</div>
@@ -1992,9 +2013,20 @@ function DeployBox(props: { app: AppDeployPlan; view: AppDeployView | null; conn
             Linked to <span className="text-slate-100">{DEPLOY_TARGETS.find((t) => t.key === link.target)!.label}</span>: <span className="font-mono text-slate-100">{link.resourceName}</span>
             <span className="text-slate-500"> · production branch {link.productionBranch ?? 'not reported'} · account {link.connectionLabel}</span>
           </span>
-          <button className="btn-primary ml-auto text-xs" disabled={busy || !!prep} onClick={() => void prepare()} data-testid="deploy-prepare">
+          <button className="btn-primary ml-auto text-xs" disabled={busy || !!prep || !!upload} onClick={() => void prepare()} data-testid="deploy-prepare">
             Deploy…
           </button>
+          {canUpload && (
+            <>
+              <select className={inputCompact} value={uploadProd ? 'prod' : 'preview'} onChange={(e) => setUploadProd(e.target.value === 'prod')} data-testid="upload-mode">
+                <option value="prod">as the live site</option>
+                <option value="preview">as a preview</option>
+              </select>
+              <button className="btn-secondary text-xs" disabled={busy || !!prep || !!upload} onClick={() => void prepareUpload()} data-testid="upload-prepare">
+                Upload built folder…
+              </button>
+            </>
+          )}
           <button className="btn-secondary text-xs" disabled={busy} onClick={() => void unlink()} data-testid="deploy-unlink">
             Unlink
           </button>
@@ -2046,6 +2078,53 @@ function DeployBox(props: { app: AppDeployPlan; view: AppDeployView | null; conn
           </div>
         </div>
       )}
+      {upload && facts && (
+        <div className="mt-3 space-y-2 rounded-md border border-sky-700 bg-sky-950/30 p-3" data-testid="upload-confirm">
+          <p className="font-semibold text-slate-100">Before uploading to {facts.label}</p>
+          <p>
+            DDCC uploads <b>{upload.files}</b> file(s) ({(upload.bytes / 1024 / 1024).toFixed(1)} MB) from <span className="font-mono break-all">{upload.folder}</span> to{' '}
+            <span className="font-mono">{upload.resourceName}</span> as {upload.production ? <b className="text-emerald-300">the live site</b> : <b className="text-amber-300">a preview</b>}. Only new or changed files are sent.
+          </p>
+          <p className="text-slate-400">
+            Built {upload.builtAt ? new Date(upload.builtAt).toLocaleString() : '?'}
+            {upload.lastCommitAt && ` · last commit ${new Date(upload.lastCommitAt).toLocaleString()}`} · e.g. <span className="font-mono">{upload.sample.join(', ')}</span>
+          </p>
+          {upload.skippedTotal > 0 && (
+            <p className="text-slate-400" data-testid="upload-skipped">
+              Left out ({upload.skippedTotal}): {upload.skipped.map((x) => `${x.path} (${x.why})`).join(', ')}
+              {upload.skippedTotal > upload.skipped.length ? ' …' : ''}
+            </p>
+          )}
+          {upload.warnings.map((w) => (
+            <p key={w} className="text-amber-300" data-testid="upload-warning">
+              ! {w}
+            </p>
+          ))}
+          <dl className="grid gap-x-3 gap-y-1 md:grid-cols-[9rem_1fr]">
+            <dt className="text-slate-400">Costs</dt>
+            <dd>
+              {facts.costs} <span className="font-mono text-sky-300">{facts.pricingUrl}</span>
+            </dd>
+            <dt className="text-slate-400">Free tier</dt>
+            <dd>{facts.freeTier}</dd>
+            <dt className="text-slate-400">Limits</dt>
+            <dd>{facts.limits}</dd>
+            <dt className="text-slate-400">Commercial use</dt>
+            <dd>{facts.commercialUse}</dd>
+          </dl>
+          <div className="flex flex-wrap items-center gap-3">
+            <label className="flex items-center gap-1 text-slate-300">
+              <input type="checkbox" checked={accept} onChange={(e) => setAccept(e.target.checked)} data-testid="upload-accept" />I have read the costs, limits and terms
+            </label>
+            <button className="btn-primary text-xs" disabled={busy || !accept} onClick={() => void startUpload()} data-testid="upload-start">
+              Upload now
+            </button>
+            <button className="btn-secondary text-xs" disabled={busy} onClick={() => setUpload(null)}>
+              Cancel
+            </button>
+          </div>
+        </div>
+      )}
       {msg && (
         <p className={`mt-2 ${msg.error ? 'text-red-300' : 'text-emerald-300'}`} data-testid="deploy-message">
           {msg.text}
@@ -2058,7 +2137,7 @@ function DeployBox(props: { app: AppDeployPlan; view: AppDeployView | null; conn
               <div className="flex flex-wrap items-center gap-2">
                 <span className={`font-semibold ${STATE_STYLE[h.state] ?? 'text-sky-300'}`}>{STATE_TEXT[h.state] ?? h.state}</span>
                 <span className="font-mono text-slate-300">
-                  {h.branch}@{h.commit.slice(0, 7)}
+                  {h.method === 'upload' ? `upload · ${h.branch}` : `${h.branch}@${h.commit.slice(0, 7)}`}
                 </span>
                 <span className={h.production ? 'text-emerald-400' : 'text-slate-500'}>{h.production ? 'production' : 'preview'}</span>
                 {h.url && <span className="font-mono text-sky-300">{h.url}</span>}

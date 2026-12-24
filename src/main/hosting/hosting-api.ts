@@ -21,6 +21,9 @@ export function setHostingTestRoutes(r: typeof testRoutes): void {
   if (process.env['DDCC_SMOKE_TEST'] === '1') testRoutes = r
 }
 
+/** The API address for a provider (a local stand-in during smoke tests). */
+export const providerBase = (provider: HostingProviderKey): string => testRoutes?.[provider] ?? BASE[provider]
+
 export class HostingApiError extends Error {
   constructor(
     message: string,

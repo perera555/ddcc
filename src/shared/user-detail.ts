@@ -87,6 +87,7 @@ export const ACTION_LABELS: Record<string, string> = {
   'deploy.linked': 'Linked an app to a hosting project',
   'deploy.unlinked': 'Removed an app\u2019s hosting link',
   'deploy.started': 'Started a deployment',
+  'deploy.uploaded': 'Uploaded a site to a host',
   'deploy.finished': 'Deployment finished',
   'backup.restoreFailed': 'A restore failed (nothing was changed)',
   'backup.failed': 'A backup failed',
