@@ -177,9 +177,9 @@ export interface DeployLinkView {
 
 export interface DeploymentRow {
   id: string
-  target: GitDeployTarget
+  target: GitDeployTarget | 'VPS'
   resourceName: string
-  /** 'git' (pushed, the host builds) or 'upload' (built folder uploaded). */
+  /** 'git' (pushed, the host builds), 'upload' (built folder uploaded) or 'ssh' (copied to your server; branch = release folder). */
   method: string
   branch: string
   commit: string
@@ -194,6 +194,8 @@ export interface DeploymentRow {
 export interface AppDeployView {
   appId: string
   link: DeployLinkView | null
+  /** Phase 13 step 4: linked folder on one of your servers */
+  server: ServerLinkView | null
   history: DeploymentRow[]
 }
 
@@ -250,3 +252,92 @@ export interface UploadPreparation {
 }
 
 export type UploadPrepareResult = { ok: true; prep: UploadPreparation } | { ok: false; error: string }
+
+// ---- Phase 13 step 4: your own server over SSH ----
+
+export interface DeployServerRow {
+  id: string
+  label: string
+  host: string
+  port: number
+  username: string
+  /** the server's identity as confirmed when it was added */
+  hostKeyType: string
+  hostKeyFingerprint: string
+  /** DDCC's public key – this line goes into ~/.ssh/authorized_keys on the server */
+  publicKey: string
+  keyFingerprint: string
+  /** false when the key was saved on another computer (Windows protects it per computer and user) */
+  usableHere: boolean
+  lastCheckedAt: string | null
+  lastError: string | null
+  links: number
+}
+
+/** The server's identity, read before anything is saved – for the administrator to compare and confirm. */
+export type ServerProbeResult = { ok: true; token: string; host: string; port: number; hostKeyType: string; hostKeyFingerprint: string } | { ok: false; error: string }
+
+export interface ServerAddRequest {
+  probeToken: string
+  label: string
+  username: string
+  /** generate = DDCC makes a new key for this server (recommended); paste = the administrator's own private key */
+  keyMode: 'generate' | 'paste'
+  privateKey?: string
+  passphrase?: string
+  /** the administrator compared the fingerprint with the server */
+  confirmHostKey: boolean
+}
+
+export type ServerAddResult = { ok: true; server: DeployServerRow } | { ok: false; error: string }
+export type ServerTestResult = { ok: true; home: string } | { ok: false; error: string }
+
+export interface ServerLinkView {
+  serverId: string
+  serverLabel: string
+  host: string
+  port: number
+  username: string
+  hostKeyFingerprint: string
+  remotePath: string
+  afterCommand: string | null
+}
+
+export interface ServerLinkRequest {
+  appId: string
+  serverId?: string
+  remotePath?: string
+  afterCommand?: string
+  unlink?: boolean
+}
+
+export interface ServerPreparation {
+  token: string
+  serverLabel: string
+  /** user@host:port */
+  address: string
+  hostKeyFingerprint: string
+  remotePath: string
+  /** the new folder releases/<release> */
+  release: string
+  /** built = the build output folder; source = the app folder (servers that run it) */
+  sends: 'built' | 'source'
+  folder: string
+  files: number
+  bytes: number
+  sample: string[]
+  skipped: Array<{ path: string; why: string }>
+  skippedTotal: number
+  afterCommand: string | null
+  /** files already in the folder that are not DDCC's releases/current – they stay untouched */
+  otherEntries: number
+  /** earlier releases already on the server (kept) */
+  releases: number
+  /** "current" exists already (it will point to the new release) */
+  hasCurrent: boolean
+  commit: string
+  builtAt: string | null
+  warnings: string[]
+}
+
+export type ServerPrepareResult = { ok: true; prep: ServerPreparation } | { ok: false; error: string }

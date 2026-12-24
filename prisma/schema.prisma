@@ -449,6 +449,7 @@ model AppUnit {
   dependents AppDependency[] @relation("Dependency")
   deployLink  DeployLink?
   deployments Deployment[]
+  serverLink  ServerDeployLink?
 
   @@unique([projectId, name])
 }
@@ -476,6 +477,7 @@ model Secret {
 
   database          ProjectDatabase?
   hostingConnection HostingConnection?
+  deployServer      DeployServer?
 
   @@unique([scope, name])
 }
@@ -686,4 +688,45 @@ model Deployment {
   finishedAt   DateTime?
 
   @@index([appId, createdAt])
+}
+
+/// Phase 13 step 4: one of the administrator's own servers, reached over SSH. The server's identity (host key) was
+/// shown to and confirmed by the administrator; every connection must present exactly that key.
+model DeployServer {
+  id                 String             @id @default(cuid())
+  label              String
+  host               String
+  port               Int                @default(22)
+  username           String
+  /// e.g. ssh-ed25519
+  hostKeyType        String
+  /// SHA256:… as OpenSSH shows it
+  hostKeyFingerprint String
+  /// DDCC's public key for this server (for ~/.ssh/authorized_keys); the private key is in the encrypted secret
+  publicKey          String
+  keyFingerprint     String
+  secretId           String             @unique
+  secret             Secret             @relation(fields: [secretId], references: [id])
+  lastCheckedAt      DateTime?
+  lastError          String?
+  createdById        String?
+  createdAt          DateTime           @default(now())
+  updatedAt          DateTime           @updatedAt
+  links              ServerDeployLink[]
+}
+
+/// An app linked to a folder on one of the administrator's servers.
+model ServerDeployLink {
+  id           String       @id @default(cuid())
+  appId        String       @unique
+  app          AppUnit      @relation(fields: [appId], references: [id], onDelete: Cascade)
+  serverId     String
+  server       DeployServer @relation(fields: [serverId], references: [id], onDelete: Cascade)
+  /// releases/<time>/ and the "current" link are made inside it
+  remotePath   String
+  /// optional command the administrator set, run on the server in the new release folder after the switch
+  afterCommand String?
+  createdById  String?
+  createdAt    DateTime     @default(now())
+  updatedAt    DateTime     @updatedAt
 }

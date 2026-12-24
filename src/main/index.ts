@@ -41,6 +41,7 @@ import { branchAction, commitFiles, projectGit, remoteAction, tagAction } from '
 import { projectDeployPlan } from './deploy/planner'
 import { deployResources, deployView, linkDeploy, prepareDeploy, startDeploy } from './deploy/git-deploy'
 import { prepareUpload, startUpload } from './deploy/upload-deploy'
+import { addServer, linkServer, listServers, prepareServerDeploy, probeServer, removeServer, startServerDeploy, testServer } from './deploy/server-deploy'
 import { checkComputer } from './system/computer-check'
 import { mariaInstallPlan, mariaStartStop, mariaStatus, startMaria, startMariaInstall, stopMaria } from './database/mariadb-manager'
 import { autoFillRunSettings, projectReadiness, saveProjectRunSettings } from './projects/readiness'
@@ -6466,6 +6467,329 @@ async function smokeTestDeployUpload(win: BrowserWindow): Promise<string[]> {
   return failures
 }
 
+/** Phase 13 step 4: own server over SSH – identity confirmed first, key login, new release folder, nothing overwritten. */
+async function smokeTestDeployServer(win: BrowserWindow): Promise<string[]> {
+  const failures: string[] = []
+  const call = (channel: string, req?: unknown): Promise<any> =>
+    win.webContents.executeJavaScript(`window.ddcc.invoke(${JSON.stringify(channel)}, ${JSON.stringify(req ?? null)})`)
+  const expect = (cond: boolean, msg: string): void => {
+    if (!cond) failures.push(msg)
+  }
+  const js = (code: string): Promise<any> => win.webContents.executeJavaScript(code)
+  const fs = await import('node:fs')
+  const { createHash } = await import('node:crypto')
+  const { tmpdir } = await import('node:os')
+  const { posix } = await import('node:path')
+  const ssh2Mod: any = await import('ssh2')
+  const { Server, utils } = (ssh2Mod.default ?? ssh2Mod) as typeof import('ssh2')
+  const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms))
+  const base = join(tmpdir(), `ddcc-server-${process.pid}`)
+  fs.rmSync(base, { recursive: true, force: true })
+  const put = (rel: string, data: string): void => {
+    fs.mkdirSync(dirname(join(base, rel)), { recursive: true })
+    fs.writeFileSync(join(base, rel), data)
+  }
+  // ---- A stand-in SSH server with an in-memory file system (home /home/deploy). ----
+  type Node = { type: 'dir' } | { type: 'file'; data: Buffer } | { type: 'link'; target: string }
+  const vfs = new Map<string, Node>()
+  for (const d of ['/', '/home', '/home/deploy', '/var', '/var/www', '/var/www/site', '/var/www/blocked', '/var/www/blocked/current']) vfs.set(d, { type: 'dir' })
+  vfs.set('/var/www/site/keep.txt', { type: 'file', data: Buffer.from('my own file') })
+  const HOME = '/home/deploy'
+  const abs = (p: string): string => posix.normalize(p.startsWith('/') ? p : posix.join(HOME, p)).replace(/(.)\/$/, '$1')
+  const allowed: any[] = []
+  const commands: string[] = []
+  const auths: Record<string, number> = { a: 0, b: 0 }
+  const { STATUS_CODE } = utils.sftp
+  const mode = (n: Node): number => (n.type === 'dir' ? 0o40755 : n.type === 'file' ? 0o100644 : 0o120777)
+  const attrs = (n: Node): any => ({ mode: mode(n), uid: 0, gid: 0, size: n.type === 'file' ? n.data.length : 0, atime: 0, mtime: 0 })
+  const makeServer = (name: 'a' | 'b', hostKey: string): any =>
+    new Server({ hostKeys: [hostKey] }, (client: any) => {
+      client.on('error', () => undefined)
+      client.on('authentication', (ctx: any) => {
+        if (ctx.method !== 'publickey') return ctx.reject(['publickey'])
+        const k = allowed.find((x) => x.getPublicSSH().equals(ctx.key.data))
+        if (!k) return ctx.reject(['publickey'])
+        if (ctx.signature && k.verify(ctx.blob, ctx.signature, ctx.hashAlgo) !== true) return ctx.reject(['publickey'])
+        if (ctx.signature) auths[name]!++
+        ctx.accept()
+      })
+      client.on('ready', () =>
+        client.on('session', (accept: any) => {
+          const session = accept()
+          session.on('exec', (acc: any, _rej: any, info: any) => {
+            const stream = acc()
+            commands.push(info.command)
+            stream.write(info.command.includes('fail-now') ? 'something broke\n' : 'restarted ok\n')
+            stream.exit(info.command.includes('fail-now') ? 3 : 0)
+            stream.end()
+          })
+          session.on('sftp', (acc: any) => {
+            const sftp = acc()
+            const handles = new Map<string, { path: string; list?: string[] }>()
+            let next = 0
+            const newHandle = (v: { path: string; list?: string[] }): Buffer => {
+              const h = Buffer.from(String(++next))
+              handles.set(h.toString(), v)
+              return h
+            }
+            const parentOk = (p: string): boolean => vfs.get(posix.dirname(p))?.type === 'dir'
+            sftp.on('OPEN', (id: number, filename: string, flags: number) => {
+              const p = abs(filename)
+              const f = utils.sftp.flagsToString(flags) ?? ''
+              if (vfs.has(p) && f.includes('x')) return sftp.status(id, STATUS_CODE.FAILURE)
+              if (!parentOk(p)) return sftp.status(id, STATUS_CODE.NO_SUCH_FILE)
+              vfs.set(p, { type: 'file', data: Buffer.alloc(0) })
+              sftp.handle(id, newHandle({ path: p }))
+            })
+            sftp.on('WRITE', (id: number, h: Buffer, offset: number, data: Buffer) => {
+              const n = vfs.get(handles.get(h.toString())?.path ?? '')
+              if (!n || n.type !== 'file') return sftp.status(id, STATUS_CODE.FAILURE)
+              const b = Buffer.alloc(Math.max(n.data.length, offset + data.length))
+              n.data.copy(b)
+              data.copy(b, offset)
+              n.data = b
+              sftp.status(id, STATUS_CODE.OK)
+            })
+            sftp.on('CLOSE', (id: number, h: Buffer) => {
+              handles.delete(h.toString())
+              sftp.status(id, STATUS_CODE.OK)
+            })
+            sftp.on('MKDIR', (id: number, path: string) => {
+              const p = abs(path)
+              if (vfs.has(p)) return sftp.status(id, STATUS_CODE.FAILURE)
+              if (!parentOk(p)) return sftp.status(id, STATUS_CODE.NO_SUCH_FILE)
+              vfs.set(p, { type: 'dir' })
+              sftp.status(id, STATUS_CODE.OK)
+            })
+            const stat = (id: number, path: string, follow: boolean): void => {
+              let p = abs(path)
+              let n = vfs.get(p)
+              if (follow && n?.type === 'link') n = vfs.get((p = abs(posix.join(posix.dirname(p), n.target))))
+              if (!n) return sftp.status(id, STATUS_CODE.NO_SUCH_FILE)
+              sftp.attrs(id, attrs(n))
+            }
+            sftp.on('LSTAT', (id: number, path: string) => stat(id, path, false))
+            sftp.on('STAT', (id: number, path: string) => stat(id, path, true))
+            sftp.on('OPENDIR', (id: number, path: string) => {
+              const p = abs(path)
+              if (vfs.get(p)?.type !== 'dir') return sftp.status(id, STATUS_CODE.NO_SUCH_FILE)
+              sftp.handle(id, newHandle({ path: p, list: [...vfs.keys()].filter((k) => k !== p && posix.dirname(k) === p) }))
+            })
+            sftp.on('READDIR', (id: number, h: Buffer) => {
+              const e = handles.get(h.toString())
+              if (!e?.list) return sftp.status(id, STATUS_CODE.FAILURE)
+              if (!e.list.length) return sftp.status(id, STATUS_CODE.EOF)
+              const names = e.list.map((k) => ({ filename: posix.basename(k), longname: posix.basename(k), attrs: attrs(vfs.get(k)!) }))
+              e.list = []
+              sftp.name(id, names)
+            })
+            sftp.on('REALPATH', (id: number, path: string) => sftp.name(id, [{ filename: abs(path), longname: abs(path), attrs: {} }]))
+            sftp.on('SYMLINK', (id: number, linkPath: string, targetPath: string) => {
+              const p = abs(linkPath)
+              if (vfs.has(p) || !parentOk(p)) return sftp.status(id, STATUS_CODE.FAILURE)
+              vfs.set(p, { type: 'link', target: targetPath })
+              sftp.status(id, STATUS_CODE.OK)
+            })
+            sftp.on('REMOVE', (id: number, path: string) => {
+              const n = vfs.get(abs(path))
+              if (!n || n.type === 'dir') return sftp.status(id, STATUS_CODE.FAILURE)
+              vfs.delete(abs(path))
+              sftp.status(id, STATUS_CODE.OK)
+            })
+            sftp.on('RENAME', (id: number, from: string, to: string) => {
+              const n = vfs.get(abs(from))
+              if (!n || vfs.has(abs(to)) || n.type === 'dir') return sftp.status(id, STATUS_CODE.FAILURE)
+              vfs.delete(abs(from))
+              vfs.set(abs(to), n)
+              sftp.status(id, STATUS_CODE.OK)
+            })
+            sftp.on('EXTENDED', (id: number) => sftp.status(id, STATUS_CODE.OP_UNSUPPORTED))
+          })
+        })
+      )
+    })
+  const hostA = utils.generateKeyPairSync('ed25519')
+  const hostB = utils.generateKeyPairSync('ed25519')
+  const fp = (pub: string): string => {
+    const k: any = utils.parseKey(pub)
+    return `SHA256:${createHash('sha256').update(k.getPublicSSH()).digest('base64').replace(/=+$/, '')}`
+  }
+  const srvA = makeServer('a', hostA.private)
+  const srvB = makeServer('b', hostB.private)
+  const listen = (s: any): Promise<number> => new Promise((r) => s.listen(0, '127.0.0.1', () => r(s.address().port)))
+  const portA = await listen(srvA)
+  const portB = await listen(srvB)
+  const serverIds: string[] = []
+  const prisma = (await import('./database/client')).getPrisma()
+  try {
+    put('site/package.json', JSON.stringify({ name: 'site', scripts: { build: 'vite build' }, dependencies: { vite: '5', react: '18' } }))
+    put('site/dist/index.html', '<h1>site</h1>')
+    put('site/dist/assets/app.js', 'console.log("site")')
+    put('site/dist/.env', 'TOKEN=never-send')
+    put('api/package.json', JSON.stringify({ name: 'api', scripts: { start: 'node server.js' }, dependencies: { express: '4' } }))
+    put('api/server.js', 'require("express")')
+    put('api/.env', 'DB_PASSWORD=never-send')
+    put('api/node_modules/express/index.js', 'x')
+    await call('auth:logout')
+    await call('auth:login', { mode: 'user', login: 'expiring', password: 'Us3r-Passw0rd!' })
+    for (const ch of ['server:list', 'server:probe', 'server:add', 'server:test', 'server:remove', 'server:link', 'server:prepare', 'server:start']) expect(!(await call(ch, { host: '127.0.0.1', port: portA, id: 'x', appId: 'x', token: 'x' })).ok, `a user could call ${ch}`)
+    await call('auth:logout')
+    await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+    const addProject = async (dir: string, name: string): Promise<{ projectId: string; appId: string }> => {
+      const projectId = (await call('projects:add', { path: join(base, dir), name })).data?.id
+      return { projectId, appId: (await call('projects:detail', { id: projectId })).data?.apps?.[0]?.id }
+    }
+    const site = await addProject('site', 'Server Site')
+    const api = await addProject('api', 'Server Api')
+
+    // Identity first, nothing saved; then the key.
+    expect(!(await call('server:probe', { host: '-oProxyCommand=calc', port: 22 })).data?.ok, 'an option-like host was accepted')
+    const probe = (await call('server:probe', { host: '127.0.0.1', port: portA })).data
+    expect(probe?.ok && probe.hostKeyFingerprint === fp(hostA.public) && probe.hostKeyType === 'ssh-ed25519', `probe: ${JSON.stringify(probe)}`)
+    expect(!(await call('server:add', { probeToken: probe.token, label: 'VPS one', username: 'deploy', keyMode: 'generate', confirmHostKey: false })).data?.ok, 'saved without confirming the identity')
+    const pubOnly = utils.generateKeyPairSync('ed25519').public
+    expect(/public key/.test((await call('server:add', { probeToken: probe.token, label: 'VPS one', username: 'deploy', keyMode: 'paste', privateKey: pubOnly, confirmHostKey: true })).data?.error ?? ''), 'a public key was accepted as login key')
+    const added = (await call('server:add', { probeToken: probe.token, label: 'VPS one', username: 'deploy', keyMode: 'generate', confirmHostKey: true })).data
+    expect(added?.ok && /^ssh-ed25519 \S+ ddcc-VPS-one$/.test(added.server.publicKey) && added.server.hostKeyFingerprint === fp(hostA.public), `add: ${JSON.stringify(added)}`)
+    const s1 = added.server.id
+    serverIds.push(s1)
+    expect(!(await call('server:add', { probeToken: probe.token, label: 'again', username: 'deploy', keyMode: 'generate', confirmHostKey: true })).data?.ok, 'a probe was used twice')
+    expect(!JSON.stringify(await call('server:list')).includes('PRIVATE KEY'), 'the private key reached the interface')
+    expect(/did not accept/.test((await call('server:test', { id: s1 })).data?.error ?? ''), 'login without authorized key not explained')
+    allowed.push(utils.parseKey(added.server.publicKey))
+    const t1 = (await call('server:test', { id: s1 })).data
+    expect(t1?.ok && t1.home === HOME, `test login: ${JSON.stringify(t1)}`)
+
+    // Own protected key; then the identity changes (another server answers) – no login.
+    const own = utils.generateKeyPairSync('ed25519', { passphrase: 'pw-123', cipher: 'aes256-ctr', rounds: 16 })
+    const probe2 = (await call('server:probe', { host: '127.0.0.1', port: portA })).data
+    expect(/passphrase/.test((await call('server:add', { probeToken: probe2.token, label: 'VPS two', username: 'deploy', keyMode: 'paste', privateKey: own.private, confirmHostKey: true })).data?.error ?? ''), 'protected key without passphrase not explained')
+    const added2 = (await call('server:add', { probeToken: probe2.token, label: 'VPS two', username: 'deploy', keyMode: 'paste', privateKey: own.private, passphrase: 'pw-123', confirmHostKey: true })).data
+    expect(added2?.ok, `add own key: ${JSON.stringify(added2)}`)
+    serverIds.push(added2.server.id)
+    allowed.push(utils.parseKey(own.public))
+    expect((await call('server:test', { id: added2.server.id })).data?.ok, 'own key login failed')
+    await prisma.deployServer.update({ where: { id: added2.server.id }, data: { port: portB } })
+    const changed = (await call('server:test', { id: added2.server.id })).data
+    expect(/CHANGED/.test(changed?.error ?? '') && auths['b'] === 0, `changed identity: ${JSON.stringify(changed)} logins on other server ${auths['b']}`)
+
+    // Links: unsafe folders and commands refused.
+    for (const bad of ['/', '/etc', '/etc/nginx', '/var', '~/x', '../x', 'apps/../x', '/home'])
+      expect(!(await call('server:link', { appId: site.appId, serverId: s1, remotePath: bad })).data?.ok, `folder ${bad} was accepted`)
+    expect(!(await call('server:link', { appId: site.appId, serverId: s1, remotePath: '/var/www/site', afterCommand: 'a\nb' })).data?.ok, 'a two-line command was accepted')
+    expect((await call('server:link', { appId: site.appId, serverId: s1, remotePath: '/var/www/site' })).data?.ok, 'link site failed')
+    expect((await call('server:link', { appId: api.appId, serverId: s1, remotePath: 'apps/api', afterCommand: 'npm ci && pm2 restart api' })).data?.ok, 'link api failed')
+
+    const history = async (projectId: string, appId: string): Promise<any> => (await call('deploy:view', { projectId })).data?.find((v: any) => v.appId === appId)
+    const waitDone = async (projectId: string, appId: string): Promise<any> => {
+      let h: any = null
+      for (let i = 0; i < 120 && !/ready|error|timeout|canceled/.test(h?.state ?? ''); i++) {
+        await sleep(250)
+        h = (await history(projectId, appId))?.history?.[0]
+      }
+      return h
+    }
+    const snapshot = (): string => JSON.stringify([...vfs.entries()].map(([k, v]) => [k, v.type, v.type === 'file' ? v.data.toString() : v.type === 'link' ? v.target : '']))
+
+    // Static site: confirm, first release, nothing written before.
+    const before = snapshot()
+    const p1 = (await call('server:prepare', { appId: site.appId })).data
+    expect(p1?.ok && p1.prep.sends === 'built' && p1.prep.files === 2 && p1.prep.otherEntries === 1 && !p1.prep.hasCurrent && p1.prep.warnings.some((w: string) => /stay untouched/.test(w)), `site prepare: ${JSON.stringify(p1)}`)
+    expect(snapshot() === before, 'preparing changed something on the server')
+    expect(!(await call('server:start', { token: p1.prep.token, acceptTerms: false })).data?.ok, 'deployed without confirming')
+    const st1 = (await call('server:start', { token: p1.prep.token, acceptTerms: true })).data
+    expect(st1?.ok && st1.deployment.method === 'ssh' && st1.deployment.target === 'VPS', `site start: ${JSON.stringify(st1)}`)
+    expect(!(await call('server:start', { token: p1.prep.token, acceptTerms: true })).data?.ok, 'a confirmation was used twice')
+    const h1 = await waitDone(site.projectId, site.appId)
+    const r1 = p1.prep.release
+    const cur = vfs.get('/var/www/site/current') as any
+    expect(h1?.state === 'ready' && cur?.type === 'link' && cur.target === `releases/${r1}`, `site result: ${JSON.stringify(h1)} current ${JSON.stringify(cur)}`)
+    expect((vfs.get(`/var/www/site/releases/${r1}/index.html`) as any)?.data?.toString() === '<h1>site</h1>' && !!vfs.get(`/var/www/site/releases/${r1}/assets/app.js`), 'site files missing on the server')
+    expect((vfs.get('/var/www/site/keep.txt') as any)?.data?.toString() === 'my own file', 'an existing server file was changed')
+
+    // Second release: the link moves, the first release stays.
+    await sleep(1100)
+    put('site/dist/index.html', '<h1>site v2</h1>')
+    const p2 = (await call('server:prepare', { appId: site.appId })).data
+    expect(p2?.ok && p2.prep.hasCurrent && p2.prep.releases === 1, `second prepare: ${JSON.stringify(p2?.prep ?? p2)}`)
+    await call('server:start', { token: p2.prep.token, acceptTerms: true })
+    const h2 = await waitDone(site.projectId, site.appId)
+    expect(h2?.state === 'ready' && (vfs.get('/var/www/site/current') as any)?.target === `releases/${p2.prep.release}` && (vfs.get(`/var/www/site/releases/${r1}/index.html`) as any)?.data?.toString() === '<h1>site</h1>', `second release: ${JSON.stringify(h2)}`)
+
+    // Changed files after confirming are refused.
+    const p3 = (await call('server:prepare', { appId: site.appId })).data
+    put('site/dist/index.html', '<h1>site v3</h1>')
+    expect(/changed/.test((await call('server:start', { token: p3.prep.token, acceptTerms: true })).data?.error ?? ''), 'changed files not refused')
+
+    // Node server: own files without secrets/dependencies, then the administrator's command in the release folder.
+    const p4 = (await call('server:prepare', { appId: api.appId })).data
+    expect(p4?.ok && p4.prep.sends === 'source' && p4.prep.files === 2 && p4.prep.afterCommand === 'npm ci && pm2 restart api', `api prepare: ${JSON.stringify(p4)}`)
+    await call('server:start', { token: p4.prep.token, acceptTerms: true })
+    const h4 = await waitDone(api.projectId, api.appId)
+    expect(h4?.state === 'ready' && /restarted ok/.test(h4.message ?? '') && commands.at(-1) === `cd '${HOME}/apps/api/releases/${p4.prep.release}' && npm ci && pm2 restart api`, `api result: ${JSON.stringify(h4)} cmd ${commands.at(-1)}`)
+    expect(![...vfs.keys()].some((k) => /\.env|node_modules/.test(k)), 'a secret file or dependencies were copied')
+    await sleep(1100)
+    await call('server:link', { appId: api.appId, serverId: s1, remotePath: 'apps/api', afterCommand: 'fail-now' })
+    const p5 = (await call('server:prepare', { appId: api.appId })).data
+    await call('server:start', { token: p5.prep.token, acceptTerms: true })
+    const h5 = await waitDone(api.projectId, api.appId)
+    expect(h5?.state === 'error' && /exit code 3/.test(h5.message ?? '') && /something broke/.test(h5.message ?? ''), `failing command: ${JSON.stringify(h5)}`)
+
+    // A real folder named current is never replaced.
+    await call('server:link', { appId: site.appId, serverId: s1, remotePath: '/var/www/blocked' })
+    expect(/real folder/.test((await call('server:prepare', { appId: site.appId })).data?.error ?? ''), 'a real "current" folder was not refused')
+    await call('server:link', { appId: site.appId, serverId: s1, remotePath: '/var/www/site' })
+    expect((await prisma.auditLog.count({ where: { action: 'deploy.started', targetId: { in: [site.appId, api.appId] } } })) === 4, 'deploy audit wrong')
+    expect((await prisma.auditLog.count({ where: { action: 'server.added', targetId: { in: serverIds } } })) === 2, 'server audit wrong')
+
+    // UI: the confirmation says where the files go and what runs.
+    const slug = (await prisma.project.findUniqueOrThrow({ where: { id: site.projectId } })).slug
+    await win.webContents.reload()
+    let ready = false
+    for (let i = 0; i < 360 && !ready; i++) {
+      await sleep(250)
+      ready = await js(`(() => {
+        const tab = [...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'Projects');
+        if (tab && !document.querySelector('[data-testid=projects-panel]')) tab.click();
+        const card = document.querySelector('[data-testid=project-row-${slug}]');
+        if (card && !document.querySelector('[data-testid=project-details]')) card.querySelector('[data-testid=project-open]')?.click();
+        return !!document.querySelector('[data-testid=server-prepare]');
+      })()`)
+    }
+    await js(`document.querySelector('[data-testid=detail-tab-publish]').click()`)
+    await js(`document.querySelector('[data-testid=server-prepare]').click()`)
+    let text = ''
+    for (let i = 0; i < 60 && !text; i++) {
+      await sleep(250)
+      text = await js(`document.querySelector('[data-testid=server-confirm]')?.textContent ?? ''`)
+    }
+    expect(/\/var\/www\/site\/releases\//.test(text) && /nothing \(no command set\)/.test(text) && /stay untouched/.test(text) && text.includes(fp(hostA.public)), `server confirmation: ${text.slice(0, 400)}`)
+    await js(`document.querySelector('[data-testid=server-manage]')?.click()`)
+    await sleep(300)
+    const rows = await js(`document.querySelectorAll('[data-testid=server-row]').length`)
+    expect(rows === 2, `server list shows ${rows} rows`)
+    const histText = await js(`[...document.querySelectorAll('[data-testid=deploy-box][data-app=site] [data-testid=deploy-row]')].map(r => r.textContent).join(' | ')`)
+    expect(/server · VPS one:\/var\/www\/site/.test(histText), `server history label: ${histText.slice(0, 200)}`)
+    await js(`document.querySelector('[data-testid=server-confirm]')?.scrollIntoView({ block: 'start' })`)
+    await screenshot(win, 'server-confirm')
+
+    // Removing a server forgets it and its links; the server is not touched.
+    const snap = snapshot()
+    expect(!(await call('server:remove', { id: s1 })).data?.ok, 'removed without confirmation')
+    expect((await call('server:remove', { id: s1, confirm: true })).data?.ok, 'remove failed')
+    serverIds.shift()
+    expect(!(await history(site.projectId, site.appId))?.server && snapshot() === snap, 'links kept or the server changed on remove')
+  } finally {
+    for (const id of serverIds) await call('server:remove', { id, confirm: true }).catch(() => undefined)
+    await call('auth:logout')
+    srvA.close()
+    srvB.close()
+    fs.rmSync(base, { recursive: true, force: true })
+  }
+  console.log(`SMOKE_DEPLOYSERVER ${failures.length ? 'issues' : 'ok'}`)
+  return failures
+}
+
 /** Phase 4 step 4: loading project data (SQL files, Prisma migrations) with preview and approval. */
 async function smokeTestProjectData(win: BrowserWindow): Promise<string[]> {
   const failures: string[] = []
@@ -8669,6 +8993,7 @@ async function smokeTestDatabase(win: BrowserWindow): Promise<string[]> {
   if (restarted.state === 'running' && want('Orphans')) failures.push(...(await smokeTestOrphans(win)).map((f) => `orphans: ${f}`))
   if (restarted.state === 'running' && want('DeployGit')) failures.push(...(await smokeTestDeployGit(win)).map((f) => `deploy git: ${f}`))
   if (restarted.state === 'running' && want('DeployUpload')) failures.push(...(await smokeTestDeployUpload(win)).map((f) => `deploy upload: ${f}`))
+  if (restarted.state === 'running' && want('DeployServer')) failures.push(...(await smokeTestDeployServer(win)).map((f) => `deploy server: ${f}`))
   if (restarted.state === 'running' && want('Computer')) failures.push(...(await smokeTestComputer(win)).map((f) => `computer: ${f}`))
   if (restarted.state === 'running' && want('OneClick')) failures.push(...(await smokeTestOneClick(win)).map((f) => `one-click setup: ${f}`))
   if (restarted.state === 'running' && want('Readiness')) failures.push(...(await smokeTestReadiness(win)).map((f) => `readiness: ${f}`))
@@ -8848,6 +9173,14 @@ function registerHandlers(): void {
   handle('deploy:view', (req, { actor }) => deployView(actor!, req))
   handle('deploy:prepare', (req, { actor }) => prepareDeploy(actor!, req))
   handle('deploy:start', (req, { actor }) => startDeploy(actor!, req))
+  handle('server:list', (_req, { actor }) => listServers(actor!))
+  handle('server:probe', (req, { actor }) => probeServer(actor!, req))
+  handle('server:add', (req, { actor }) => addServer(actor!, req as unknown as Record<string, unknown>))
+  handle('server:test', (req, { actor }) => testServer(actor!, req))
+  handle('server:remove', (req, { actor }) => removeServer(actor!, req))
+  handle('server:link', (req, { actor }) => linkServer(actor!, req))
+  handle('server:prepare', (req, { actor }) => prepareServerDeploy(actor!, req))
+  handle('server:start', (req, { actor }) => startServerDeploy(actor!, req))
   handle('deploy:uploadPrepare', (req, { actor }) => prepareUpload(actor!, req))
   handle('deploy:uploadStart', (req, { actor }) => startUpload(actor!, req))
   handle('runner:stopAll', (_req, { actor }) => stopEverything(actor!))

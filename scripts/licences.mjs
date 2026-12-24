@@ -20,8 +20,11 @@ const packages = Object.entries(lock.packages)
   .map(([path, info]) => {
     const name = path.slice(path.lastIndexOf('node_modules/') + 'node_modules/'.length)
     const pkg = JSON.parse(readFileSync(join(root, path, 'package.json'), 'utf8'))
-    const licence = String(info.license ?? pkg.license ?? 'UNKNOWN')
-    return { name, version: info.version ?? pkg.version, licence, text: licenceText(join(root, path)) }
+    const text = licenceText(join(root, path))
+    let licence = String(info.license ?? pkg.license ?? 'UNKNOWN')
+    // No licence field, but the licence file is the standard MIT text (e.g. ssh2): say so, from the file.
+    if (licence === 'UNKNOWN' && text && /Permission is hereby granted, free of charge/.test(text) && /THE SOFTWARE IS PROVIDED "AS IS"/.test(text)) licence = 'MIT (from its licence file)'
+    return { name, version: info.version ?? pkg.version, licence, text }
   })
   .sort((a, b) => a.name.localeCompare(b.name))
 

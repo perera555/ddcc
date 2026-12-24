@@ -5,9 +5,10 @@ import type { GitCommitWarning, GitHubAccount, GitProjectView, GitRepoView } fro
 import type { InstallPlan, ProjectRun, ProjectStepState, RunningApp } from '../../../shared/runner'
 import type { ProjectReadiness, SettingSource } from '../../../shared/readiness'
 import type { MariaInstallPlan } from '../../../shared/mariadb'
-import { DEPLOY_FINAL, DEPLOY_TARGETS, type AppDeployPlan, type AppDeployView, type DeployPreparation, type DeployTargetKey, type GitDeployTarget, type ProjectDeployPlan, type UploadPreparation } from '../../../shared/deploy'
+import { DEPLOY_FINAL, DEPLOY_TARGETS, type AppDeployPlan, type AppDeployView, type DeployPreparation, type DeployTargetKey, type GitDeployTarget, type ProjectDeployPlan, type UploadPreparation, type DeployServerRow } from '../../../shared/deploy'
 import type { HostingConnectionRow } from '../../../shared/hosting'
 import { callBackend } from '../lib/backend'
+import { ServerDeployBox } from './ServerDeployBox'
 import { FixDialog } from './SystemPanel'
 
 const input = 'w-full rounded-md border border-slate-600 bg-slate-900 px-2 py-1.5 text-sm outline-none focus:border-sky-500'
@@ -1736,6 +1737,11 @@ function DeploySection(props: { projectId: string }) {
   const [open, setOpen] = useState<{ appId: string; key: DeployTargetKey } | null>(null)
   const [views, setViews] = useState<AppDeployView[]>([])
   const [connections, setConnections] = useState<HostingConnectionRow[]>([])
+  const [servers, setServers] = useState<DeployServerRow[]>([])
+  const loadServers = useCallback(async () => {
+    const r = await callBackend('server:list')
+    if (r.ok && r.data) setServers(r.data)
+  }, [])
   const loadViews = useCallback(async () => {
     const r = await callBackend('deploy:view', { projectId: props.projectId })
     if (r.ok && r.data) setViews(r.data)
@@ -1748,7 +1754,8 @@ function DeploySection(props: { projectId: string }) {
       if (r.ok) setConnections(r.data.filter((c) => c.usableHere))
     })
     void loadViews()
-  }, [props.projectId, loadViews])
+    void loadServers()
+  }, [props.projectId, loadViews, loadServers])
   // Follow deployments in progress.
   const busyDeploy = views.some((v) => v.history.some((h) => !DEPLOY_FINAL.includes(h.state)))
   useEffect(() => {
@@ -1857,6 +1864,18 @@ function DeploySection(props: { projectId: string }) {
                 </dl>
               )}
               {a.kind !== 'not-web' && <DeployBox app={a} view={views.find((v) => v.appId === a.appId) ?? null} connections={connections} onChanged={() => void loadViews()} />}
+              {a.kind !== 'not-web' && a.targets.some((t) => t.key === 'VPS' && t.fit !== 'no') && (
+                <ServerDeployBox
+                  app={a}
+                  view={views.find((v) => v.appId === a.appId) ?? null}
+                  servers={servers}
+                  onServersChanged={() => void loadServers()}
+                  onChanged={() => {
+                    void loadViews()
+                    void loadServers()
+                  }}
+                />
+              )}
             </div>
           )
         })}
@@ -1964,7 +1983,7 @@ function DeployBox(props: { app: AppDeployPlan; view: AppDeployView | null; conn
       <div className="mb-2 font-semibold text-slate-200">Deploy through Git</div>
       {!link ? (
         choices.length === 0 ? (
-          <p className="text-slate-500">None of the Git-based hosts suits this app (see above); a VPS comes in a later step.</p>
+          <p className="text-slate-500">None of the Git-based hosts suits this app (see above); your own server is below.</p>
         ) : (
           <div className="flex flex-wrap items-center gap-2">
             <select className={inputCompact} value={target} onChange={(e) => { setTarget(e.target.value as GitDeployTarget); setConn(''); setResources(null) }} data-testid="deploy-link-target">
@@ -2137,7 +2156,7 @@ function DeployBox(props: { app: AppDeployPlan; view: AppDeployView | null; conn
               <div className="flex flex-wrap items-center gap-2">
                 <span className={`font-semibold ${STATE_STYLE[h.state] ?? 'text-sky-300'}`}>{STATE_TEXT[h.state] ?? h.state}</span>
                 <span className="font-mono text-slate-300">
-                  {h.method === 'upload' ? `upload · ${h.branch}` : `${h.branch}@${h.commit.slice(0, 7)}`}
+                  {h.method === 'upload' ? `upload · ${h.branch}` : h.method === 'ssh' ? `server · ${h.resourceName} · ${h.branch}` : `${h.branch}@${h.commit.slice(0, 7)}`}
                 </span>
                 <span className={h.production ? 'text-emerald-400' : 'text-slate-500'}>{h.production ? 'production' : 'preview'}</span>
                 {h.url && <span className="font-mono text-sky-300">{h.url}</span>}

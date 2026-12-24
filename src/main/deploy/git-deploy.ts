@@ -8,6 +8,7 @@ import { getPrisma } from '../database/client'
 import { remoteAction, repoTopOf, runGit } from '../git/git'
 import { connectionToken } from '../hosting/hosting'
 import { isUploadFollowed } from './upload-deploy'
+import { isServerFollowed } from './server-deploy'
 import { HostingApiError, listDeployResources, productionBranchOf, providerOf, recentDeployments, type RemoteDeployment } from '../hosting/hosting-api'
 
 /**
@@ -28,7 +29,7 @@ const pollMs = (): number => (process.env['DDCC_SMOKE_TEST'] === '1' ? 300 : 500
 const following = new Set<string>()
 
 export function row(d: { id: string; target: string; resourceName: string; method: string; branch: string; commit: string; production: boolean; state: string; url: string | null; message: string | null; createdAt: Date; finishedAt: Date | null }): DeploymentRow {
-  return { id: d.id, target: d.target as GitDeployTarget, resourceName: d.resourceName, method: d.method, branch: d.branch, commit: d.commit, production: d.production, state: d.state as DeploymentState, url: d.url, message: d.message, createdAt: d.createdAt.toISOString(), finishedAt: d.finishedAt?.toISOString() ?? null }
+  return { id: d.id, target: d.target as GitDeployTarget | 'VPS', resourceName: d.resourceName, method: d.method, branch: d.branch, commit: d.commit, production: d.production, state: d.state as DeploymentState, url: d.url, message: d.message, createdAt: d.createdAt.toISOString(), finishedAt: d.finishedAt?.toISOString() ?? null }
 }
 
 const apiError = (e: unknown): string => (e instanceof HostingApiError || e instanceof Error ? e.message : String(e))
@@ -82,18 +83,19 @@ export async function deployView(actor: Actor, req: { projectId?: unknown } | un
   const prisma = getPrisma()
   const apps = await prisma.appUnit.findMany({
     where: { projectId: String(req?.projectId ?? '') },
-    select: { id: true, deployLink: { include: { connection: { select: { label: true } } } }, deployments: { orderBy: { createdAt: 'desc' }, take: 20 } }
+    select: { id: true, deployLink: { include: { connection: { select: { label: true } } } }, serverLink: { include: { server: { select: { label: true, host: true, port: true, username: true, hostKeyFingerprint: true } } } }, deployments: { orderBy: { createdAt: 'desc' }, take: 20 } }
   })
   // In progress but not followed by this DDCC run: DDCC was closed meanwhile.
   for (const a of apps)
     for (const d of a.deployments)
-      if (!DEPLOY_FINAL.includes(d.state as DeploymentState) && !following.has(d.id) && !isUploadFollowed(d.id)) {
+      if (!DEPLOY_FINAL.includes(d.state as DeploymentState) && !following.has(d.id) && !isUploadFollowed(d.id) && !isServerFollowed(d.id)) {
         const upd = await prisma.deployment.update({ where: { id: d.id }, data: { state: 'unknown', message: 'DDCC was closed while following this deployment. See its result at the provider.', finishedAt: new Date() } })
         Object.assign(d, upd)
       }
   return apps.map((a) => ({
     appId: a.id,
     link: a.deployLink ? { target: a.deployLink.target as GitDeployTarget, connectionId: a.deployLink.connectionId, connectionLabel: a.deployLink.connection.label, resourceId: a.deployLink.resourceId, resourceName: a.deployLink.resourceName, productionBranch: a.deployLink.productionBranch } : null,
+    server: a.serverLink ? { serverId: a.serverLink.serverId, serverLabel: a.serverLink.server.label, host: a.serverLink.server.host, port: a.serverLink.server.port, username: a.serverLink.server.username, hostKeyFingerprint: a.serverLink.server.hostKeyFingerprint, remotePath: a.serverLink.remotePath, afterCommand: a.serverLink.afterCommand } : null,
     history: a.deployments.map(row)
   }))
 }

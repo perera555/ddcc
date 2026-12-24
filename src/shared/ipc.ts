@@ -12,7 +12,7 @@ import type { DatabaseCentreResult } from './databases'
 import type { BackupInspect, BackupRunResult, BackupSchedule, BackupSettingsInput, BackupsView, RestoreInput, RestoreResult } from './backups'
 import type { ComputerCheck } from './computer'
 import type { MariaInstallPlan, MariaStatus } from './mariadb'
-import type { AppDeployView, DeployLinkRequest, DeployPrepareResult, DeployStartResult, ProjectDeployPlan, UploadPrepareResult } from './deploy'
+import type { AppDeployView, DeployLinkRequest, DeployPrepareResult, DeployServerRow, DeployStartResult, ProjectDeployPlan, ServerAddRequest, ServerAddResult, ServerLinkRequest, ServerPrepareResult, ServerProbeResult, ServerTestResult, UploadPrepareResult } from './deploy'
 import type { GitBranchRequest, GitBranchResult, GitCommitRequest, GitCommitResult, GitProjectView, GitRemoteRequest, GitRemoteResult, GitTagRequest, GitTagResult } from './git'
 import type { CleanupRequest, CleanupResult, ResourceLimits, ResourcesView, StorageScanState } from './resources'
 import type { InstallInput, InstallPlan, ProjectRun, RunningApp, RunningOverview, RunSettingsInput } from './runner'
@@ -287,6 +287,14 @@ export interface IpcContract {
   'deploy:start': { request: { token: string; githubConnectionId?: string; acceptTerms: boolean }; response: DeployStartResult }
   'deploy:uploadPrepare': { request: { appId: string; production: boolean }; response: UploadPrepareResult }
   'deploy:uploadStart': { request: { token: string; acceptTerms: boolean }; response: DeployStartResult }
+  'server:list': { request: void; response: DeployServerRow[] | null }
+  'server:probe': { request: { host: string; port?: number }; response: ServerProbeResult }
+  'server:add': { request: ServerAddRequest; response: ServerAddResult }
+  'server:test': { request: { id: string }; response: ServerTestResult }
+  'server:remove': { request: { id: string; confirm: boolean }; response: ActionResult }
+  'server:link': { request: ServerLinkRequest; response: ActionResult }
+  'server:prepare': { request: { appId: string }; response: ServerPrepareResult }
+  'server:start': { request: { token: string; acceptTerms: boolean }; response: DeployStartResult }
   'storage:cleanup': { request: CleanupRequest; response: CleanupResult }
   'storage:export': { request: { projectId: string; format: 'csv' | 'html' }; response: ActionResult & { path?: string; cancelled?: boolean } }
   'runner:stopAll': { request: void; response: ActionResult & { stopped?: number } }
@@ -474,6 +482,14 @@ export const IPC_ACCESS: Readonly<Record<IpcChannel, Access>> = {
   'deploy:start': 'admin',
   'deploy:uploadPrepare': 'admin',
   'deploy:uploadStart': 'admin',
+  'server:list': 'admin',
+  'server:probe': 'admin',
+  'server:add': 'admin',
+  'server:test': 'admin',
+  'server:remove': 'admin',
+  'server:link': 'admin',
+  'server:prepare': 'admin',
+  'server:start': 'admin',
   'runner:stopAll': 'admin',
   'security:report': 'admin',
   'security:audit': 'admin',
