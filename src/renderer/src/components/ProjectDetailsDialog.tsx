@@ -12,6 +12,7 @@ import { ServerDeployBox } from './ServerDeployBox'
 import { BuildSection } from './BuildSection'
 import { AddSourcesBox } from './AddSourcesBox'
 import { MasterControls } from './MasterControls'
+import { RelationMap } from './RelationMap'
 import { FixDialog } from './SystemPanel'
 
 const input = 'w-full rounded-md border border-slate-600 bg-slate-900 px-2 py-1.5 text-sm outline-none focus:border-sky-500'
@@ -181,6 +182,7 @@ export default function ProjectDetailsDialog(props: { id: string; onClose: () =>
             </div>
             <div className={detailTab === 'apps' ? 'space-y-5' : 'hidden'} onClickCapture={() => setDetailTab('apps')} data-testid="detail-panel-apps">
             <AddSourcesBox projectId={props.id} isAdmin={d.canApprove} onAdded={() => void load()} />
+            <RelationMap projectId={props.id} stamp={d.apps.map((a) => `${a.id}${a.port}${a.role}`).join()} />
             <div>
               <h4 className="mb-1 text-sm font-semibold">Apps</h4>
               <p className="mb-2 text-xs text-slate-400">

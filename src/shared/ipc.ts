@@ -231,6 +231,7 @@ export interface IpcContract {
   'projects:pickFolder': { request: void; response: string | null }
   'projects:pickZip': { request: void; response: string | null }
   'projects:extractZip': { request: { zipPath: string; destParent: string; folderName: string }; response: { ok: true; path: string; files: number; bytes: number } | { ok: false; error: string } }
+  'projects:relations': { request: { projectId: string }; response: import('./relations').ProjectRelations | null }
   'projects:addApps': { request: { projectId: string; path: string; role?: string }; response: { ok: true; apps: string[] } | { ok: false; error: string } }
   'projects:scan': { request: { path: string }; response: ScanResult }
   'projects:add': { request: AddProjectInput; response: AddProjectResult }
@@ -436,6 +437,7 @@ export const IPC_ACCESS: Readonly<Record<IpcChannel, Access>> = {
   'projects:pickZip': 'admin',
   'projects:extractZip': 'admin',
   'projects:addApps': { module: 'projects' },
+  'projects:relations': { module: 'projects' },
   'projects:scan': { module: 'projects' },
   'projects:add': { module: 'projects' },
   'projects:addParts': { module: 'projects' },

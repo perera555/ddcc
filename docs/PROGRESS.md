@@ -19,7 +19,7 @@ _Last updated: 2026-12-23_
 | Setup assistant (user request 2026-12-22; extends Phases 2–4) | ✅ All 4 steps done (2026-12-23) |
 | 13 – Public deployment centre | ✅ All 5 steps done (2026-12-24). Deployments not yet tried against real accounts / a real server |
 | 10 – Build centre | ✅ All 3 steps done (2026-12-24). Not yet tried with real Electron / Android / Flutter projects |
-| 5 – Multiple applications in one project | 🟡 Steps 1–2 of 3 done (2026-12-24) |
+| 5 – Multiple applications in one project | ✅ All 3 steps done (2026-12-24). Not yet tried with a real multi-repository project |
 | 14–15, 17 | ⬜ Not started |
 | 18 – Digital Marketing & Promotion Centre (added by the user 2026-12-20; to be done after the security steps) | ⬜ Planned |
 
@@ -40,7 +40,7 @@ The owner's three parts are the main tabs, each showing only its own pages: **We
 |---|---|---|
 | 1 | Add more sources to an existing project (Details › Apps › "Add more apps"): another folder on any drive, another GitHub repository (downloaded into a new folder), or a ZIP (administrators). Each source keeps its own folder, Git history and repository settings; nothing is moved, copied into the project or merged. Role detected or chosen. Refuses a folder that already belongs to another project or lies inside this project's folder. ZIPs are checked completely before anything is written: no "..", absolute or drive paths, links, password-protected entries, duplicate names, unknown compression, "zip bombs" (ratio > 1000, > 512 MB per file, > 2 GB total); unpacked only into a new folder, never over existing files | ✅ Done (2026-12-24) – smoke test "MULTISOURCE" |
 | 2 | Master controls (Details, projects with more than one app, administrators): Restart all (stops what runs, last started first, then the checked ordered start); Start Admin / User / Backend (that app plus the apps it needs first, nothing else); Open Admin / User (only a running app, its own local address); Combined logs (all apps' output, labelled by app); Build all (approved build scripts one after another, each with its own outputs; skipped apps listed with the reason); Backup all (each DDCC-hosted database, then the project files, each checked; other databases listed as not covered). Success is reported only after ports / health checks answer | ✅ Done (2026-12-24) – smoke test "MASTER" |
-| 3 | Relationship map from evidence only (ports, API addresses, shared databases, dependencies) | ⬜ |
+| 3 | "How the apps connect" map (Details › Apps): boxes per app (role, port), arrows only with a reason – "Needs running first" settings, another app's local address (localhost / 127.0.0.1 with its port) found in a file, a code package taken from another app – each with file and line; passwords in addresses masked; .env files and dependency/build folders never read; a port set for two apps is not attributed. Lists databases seen and migration folders per app and warns when more than one app has migrations (or owns them) so they do not compete. Read-only, limited to 3000 files per app | ✅ Done (2026-12-24) – smoke test "RELATIONS" |
 
 ### Phase 10 steps (small pieces) – build centre
 Packaging for Web (production build, PWA), Windows (EXE, MSI, Portable), macOS (APP, DMG, PKG), Android (APK, AAB), iOS (IPA where supported). Compatibility is analysed before building; each project's outputs are kept separate; it says when certificates, signing, Xcode/a Mac or other infrastructure are needed, and never claims Windows can produce signed Apple apps.

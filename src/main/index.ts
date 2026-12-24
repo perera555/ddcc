@@ -43,6 +43,7 @@ import { projectDeployPlan } from './deploy/planner'
 import { deployResources, deployView, linkDeploy, prepareDeploy, startDeploy } from './deploy/git-deploy'
 import { prepareUpload, startUpload } from './deploy/upload-deploy'
 import { projectBuildPlan } from './build/compat'
+import { projectRelations } from './projects/relations'
 import { buildAll, buildHistory, openBuild, removeBuild, removeOlderBuilds, startBuild } from './build/builds'
 import { addServer, linkServer, listServers, prepareServerDeploy, probeServer, removeServer, startServerDeploy, testServer } from './deploy/server-deploy'
 import { checkComputer } from './system/computer-check'
@@ -7266,6 +7267,68 @@ async function smokeTestMaster(win: BrowserWindow): Promise<string[]> {
   return failures
 }
 
+/** Phase 5 step 3: relationship map from evidence only. */
+async function smokeTestRelations(win: BrowserWindow): Promise<string[]> {
+  const failures: string[] = []
+  const call = (channel: string, req?: unknown): Promise<any> =>
+    win.webContents.executeJavaScript(`window.ddcc.invoke(${JSON.stringify(channel)}, ${JSON.stringify(req ?? null)})`)
+  const expect = (cond: boolean, msg: string): void => {
+    if (!cond) failures.push(msg)
+  }
+  const fs = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const base = join(tmpdir(), `ddcc-relations-${process.pid}`)
+  fs.rmSync(base, { recursive: true, force: true })
+  const root = join(base, 'rel')
+  const put = (rel: string, data: string): void => {
+    fs.mkdirSync(dirname(join(root, rel)), { recursive: true })
+    fs.writeFileSync(join(root, rel), data)
+  }
+  try {
+    put('api/package.json', JSON.stringify({ name: 'rel-api', scripts: { start: 'node s.js' }, dependencies: { express: '4' } }))
+    put('api/prisma/migrations/1_init/migration.sql', 'select 1;')
+    put('web/package.json', JSON.stringify({ name: 'rel-web', scripts: { start: 'vite' }, dependencies: { react: '18', vite: '5' } }))
+    put('web/src/api.ts', "export const API = 'http://localhost:4711/api'\nconst db = 'postgres://bob:hunter2@localhost:5432/x'\nexport const other = 'http://127.0.0.1:9999'\n")
+    put('web/.env', 'SECRET_URL=http://localhost:4712\n')
+    put('web/node_modules/x/index.js', "fetch('http://localhost:4712')")
+    put('worker/package.json', JSON.stringify({ name: 'rel-worker', scripts: { start: 'node w.js' }, dependencies: { 'rel-shared': 'file:../shared' } }))
+    put('worker/migrations/001.sql', 'select 1;')
+    put('worker/w.js', "const u = 'http://user:Pa55word@127.0.0.1:4712/q'\n")
+    put('shared/package.json', JSON.stringify({ name: 'rel-shared', version: '1.0.0', main: 'index.js', dependencies: { lodash: '4' } }))
+    put('shared/index.js', 'module.exports = {}\n')
+    await call('auth:logout')
+    await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+    const id = (await call('projects:add', { path: root, name: 'Rel Map' })).data?.id
+    const apps = (await call('projects:detail', { id })).data?.apps ?? []
+    const app = (n: string): any => apps.find((a: any) => a.name === `rel-${n}`)
+    const [api, web, worker, shared] = ['api', 'web', 'worker', 'shared'].map(app)
+    expect(!!api && !!web && !!worker && !!shared, `apps: ${JSON.stringify(apps.map((a: any) => a.name))}`)
+    const edit = async (a: any, port: number | null, needs: string[]): Promise<any> =>
+      (await call('projects:updateApp', { id: a.id, name: a.name, role: a.role, port, startOrder: 0, startScript: a.startCommand ? 'start' : null, buildScript: null, ownsMigrations: false, needs })).data
+    expect((await edit(api, 4711, []))?.ok && (await edit(worker, 4712, []))?.ok && (await edit(web, 5173, [api.id]))?.ok, 'edits failed')
+    const r = (await call('projects:relations', { projectId: id })).data
+    const link = (f: any, t: any, k: string): any => r?.links?.find((l: any) => l.fromId === f.id && l.toId === t.id && l.kind === k)
+    const calls = link(web, api, 'calls')
+    expect(!!calls && calls.evidence[0]?.file === 'src/api.ts' && calls.evidence[0]?.line === 1, `web→api calls: ${JSON.stringify(r?.links)}`)
+    expect(!!link(web, api, 'configured'), 'configured link missing')
+    expect(!!link(worker, shared, 'package'), 'package link missing')
+    expect(!link(web, worker, 'calls'), 'a link from .env or node_modules was made')
+    expect(!r?.links?.some((l: any) => l.evidence.some((e: any) => /\.env$|node_modules/.test(e.file))), 'evidence from .env / node_modules')
+    expect(r?.links?.length === 3, `unexpected links: ${JSON.stringify(r?.links?.map((l: any) => [l.fromId, l.toId, l.kind]))}`)
+    expect(!JSON.stringify(r).includes('hunter2') && !JSON.stringify(r).includes('Pa55word'), 'a password appeared')
+    expect(r?.notes?.some((n: string) => /migration folders/.test(n) && /rel-api/.test(n) && /rel-worker/.test(n)), `migration note: ${JSON.stringify(r?.notes)}`)
+    expect(r?.apps?.find((a: any) => a.id === api.id)?.migrations?.includes('prisma/migrations'), 'migrations folder not listed')
+    await call('auth:logout')
+    await call('auth:login', { mode: 'user', login: 'expiring', password: 'Us3r-Passw0rd!' })
+    expect(!(await call('projects:relations', { projectId: id })).data, "a user read another person's project map")
+  } finally {
+    await call('auth:logout')
+    fs.rmSync(base, { recursive: true, force: true })
+  }
+  console.log(`SMOKE_RELATIONS ${failures.length ? 'issues' : 'ok'}`)
+  return failures
+}
+
 /** Phase 4 step 4: loading project data (SQL files, Prisma migrations) with preview and approval. */
 async function smokeTestProjectData(win: BrowserWindow): Promise<string[]> {
   const failures: string[] = []
@@ -9475,6 +9538,7 @@ async function smokeTestDatabase(win: BrowserWindow): Promise<string[]> {
   if (restarted.state === 'running' && want('BuildRun')) failures.push(...(await smokeTestBuildRun(win)).map((f) => `build run: ${f}`))
   if (restarted.state === 'running' && want('MultiSource')) failures.push(...(await smokeTestMultiSource(win)).map((f) => `multi source: ${f}`))
   if (restarted.state === 'running' && want('Master')) failures.push(...(await smokeTestMaster(win)).map((f) => `master controls: ${f}`))
+  if (restarted.state === 'running' && want('Relations')) failures.push(...(await smokeTestRelations(win)).map((f) => `relations: ${f}`))
   if (restarted.state === 'running' && want('Computer')) failures.push(...(await smokeTestComputer(win)).map((f) => `computer: ${f}`))
   if (restarted.state === 'running' && want('OneClick')) failures.push(...(await smokeTestOneClick(win)).map((f) => `one-click setup: ${f}`))
   if (restarted.state === 'running' && want('Readiness')) failures.push(...(await smokeTestReadiness(win)).map((f) => `readiness: ${f}`))
@@ -9598,6 +9662,7 @@ function registerHandlers(): void {
   handle('projects:pickZip', (_req, { event }) => pickZip(event.sender))
   handle('projects:extractZip', (req, { actor }) => extractZip(actor!, req))
   handle('projects:addApps', (req, { actor }) => addAppsToProject(actor!, req))
+  handle('projects:relations', (req, { actor }) => projectRelations(actor!, req))
   handle('projects:scan', (req) => scanProject(req))
   handle('projects:add', (req, { actor }) => addProject(actor!, req))
   handle('projects:addParts', (req, { actor }) => addProjectFromParts(actor!, req))
