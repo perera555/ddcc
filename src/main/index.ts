@@ -42,6 +42,7 @@ import { projectDeployPlan } from './deploy/planner'
 import { deployResources, deployView, linkDeploy, prepareDeploy, startDeploy } from './deploy/git-deploy'
 import { prepareUpload, startUpload } from './deploy/upload-deploy'
 import { projectBuildPlan } from './build/compat'
+import { buildHistory, openBuild, startBuild } from './build/builds'
 import { addServer, linkServer, listServers, prepareServerDeploy, probeServer, removeServer, startServerDeploy, testServer } from './deploy/server-deploy'
 import { checkComputer } from './system/computer-check'
 import { mariaInstallPlan, mariaStartStop, mariaStatus, startMaria, startMariaInstall, stopMaria } from './database/mariadb-manager'
@@ -6963,6 +6964,80 @@ async function smokeTestBuildPlan(win: BrowserWindow): Promise<string[]> {
   return failures
 }
 
+/** Phase 10 step 2: build with the approved script, keep the outputs separately, history. */
+async function smokeTestBuildRun(win: BrowserWindow): Promise<string[]> {
+  const failures: string[] = []
+  const call = (channel: string, req?: unknown): Promise<any> =>
+    win.webContents.executeJavaScript(`window.ddcc.invoke(${JSON.stringify(channel)}, ${JSON.stringify(req ?? null)})`)
+  const expect = (cond: boolean, msg: string): void => {
+    if (!cond) failures.push(msg)
+  }
+  const fs = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { paths } = await import('./core/paths')
+  const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms))
+  const base = join(tmpdir(), `ddcc-buildrun-${process.pid}`)
+  fs.rmSync(base, { recursive: true, force: true })
+  const put = (rel: string, data: string): void => {
+    fs.mkdirSync(dirname(join(base, rel)), { recursive: true })
+    fs.writeFileSync(join(base, rel), data)
+  }
+  try {
+    put('shop/package.json', JSON.stringify({ name: 'shop', scripts: { build: 'node build.js', bad: 'node -e "process.exit(3)"' }, dependencies: { vite: '5', react: '18' } }))
+    put('shop/node_modules/.keep', '')
+    put('shop/build.js', "const fs=require('fs');fs.mkdirSync('dist/assets',{recursive:true});fs.writeFileSync('dist/index.html','<h1>built</h1>');fs.writeFileSync('dist/assets/a.js','1');fs.mkdirSync('release',{recursive:true});fs.writeFileSync('release/Shop Setup 1.0.exe','MZ-fake');console.log('build done')\n")
+    put('shop/release/old.exe', 'old')
+    const old = new Date(Date.now() - 3600_000)
+    fs.utimesSync(join(base, 'shop/release/old.exe'), old, old)
+    await call('auth:logout')
+    await call('auth:login', { mode: 'user', login: 'expiring', password: 'Us3r-Passw0rd!' })
+    expect(!(await call('build:start', { appId: 'x' })).ok && !(await call('build:history', { projectId: 'x' })).ok, 'a user could build')
+    await call('auth:logout')
+    await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+    const projectId = (await call('projects:add', { path: join(base, 'shop'), name: 'Build Shop' })).data?.id
+    const app = (await call('projects:detail', { id: projectId })).data.apps[0]
+    const setScript = (buildScript: string): Promise<any> => call('projects:updateApp', { id: app.id, name: app.name, role: app.role, port: null, startOrder: 0, startScript: null, buildScript, ownsMigrations: false, needs: [] })
+    await setScript('build')
+    expect(/not approved/.test((await call('build:start', { appId: app.id })).data?.error ?? ''), 'built without approval')
+    await call('projects:approveCommands', { id: app.id, approve: true })
+    const history = async (): Promise<any[]> => (await call('build:history', { projectId })).data ?? []
+    const waitDone = async (): Promise<any> => {
+      let h: any = null
+      for (let i = 0; i < 120; i++) {
+        await sleep(250)
+        h = (await history())[0]
+        if (h && h.state !== 'running') break
+      }
+      return h
+    }
+    const s1 = (await call('build:start', { appId: app.id })).data
+    expect(s1?.ok, `build start: ${JSON.stringify(s1)}`)
+    const b1 = await waitDone()
+    const names = (b1?.artifacts ?? []).map((a: any) => a.name).sort().join()
+    expect(b1?.state === 'succeeded' && names === 'Shop Setup 1.0.exe,web' && /build done/.test(b1.log ?? ''), `build result: ${JSON.stringify(b1)}`)
+    const root = join(paths.root, 'builds')
+    expect(!!b1?.outputPath && b1.outputPath.startsWith(root) && fs.existsSync(join(b1.outputPath, 'web', 'index.html')) && fs.existsSync(join(b1.outputPath, 'Shop Setup 1.0.exe')) && !fs.existsSync(join(b1.outputPath, 'old.exe')), `outputs not kept separately: ${b1?.outputPath}`)
+    expect(fs.existsSync(join(base, 'shop/release/old.exe')) && fs.existsSync(join(base, 'shop/dist/index.html')), "the project's own files were changed")
+    expect((await call('build:open', { id: b1.id })).data?.ok, 'open folder failed')
+
+    // A failing script keeps nothing; a changed script is refused.
+    await setScript('bad')
+    await call('projects:approveCommands', { id: app.id, approve: true })
+    await call('build:start', { appId: app.id })
+    const b2 = await waitDone()
+    expect(b2?.state === 'failed' && b2.exitCode === 3 && !b2.outputPath, `failed build: ${JSON.stringify(b2)}`)
+    put('shop/package.json', JSON.stringify({ name: 'shop', scripts: { build: 'node build.js', bad: 'node evil.js' }, dependencies: { vite: '5', react: '18' } }))
+    expect(/changed since it was approved/.test((await call('build:start', { appId: app.id })).data?.error ?? ''), 'a changed script was run')
+    const prisma = (await import('./database/client')).getPrisma()
+    expect((await prisma.auditLog.count({ where: { action: 'build.started', targetId: app.id } })) === 2, 'build audit wrong')
+  } finally {
+    await call('auth:logout')
+    fs.rmSync(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
+  }
+  console.log(`SMOKE_BUILDRUN ${failures.length ? 'issues' : 'ok'}`)
+  return failures
+}
+
 /** Phase 4 step 4: loading project data (SQL files, Prisma migrations) with preview and approval. */
 async function smokeTestProjectData(win: BrowserWindow): Promise<string[]> {
   const failures: string[] = []
@@ -9169,6 +9244,7 @@ async function smokeTestDatabase(win: BrowserWindow): Promise<string[]> {
   if (restarted.state === 'running' && want('DeployServer')) failures.push(...(await smokeTestDeployServer(win)).map((f) => `deploy server: ${f}`))
   if (restarted.state === 'running' && want('DeployStatus')) failures.push(...(await smokeTestDeployStatus(win)).map((f) => `deploy status: ${f}`))
   if (restarted.state === 'running' && want('BuildPlan')) failures.push(...(await smokeTestBuildPlan(win)).map((f) => `build plan: ${f}`))
+  if (restarted.state === 'running' && want('BuildRun')) failures.push(...(await smokeTestBuildRun(win)).map((f) => `build run: ${f}`))
   if (restarted.state === 'running' && want('Computer')) failures.push(...(await smokeTestComputer(win)).map((f) => `computer: ${f}`))
   if (restarted.state === 'running' && want('OneClick')) failures.push(...(await smokeTestOneClick(win)).map((f) => `one-click setup: ${f}`))
   if (restarted.state === 'running' && want('Readiness')) failures.push(...(await smokeTestReadiness(win)).map((f) => `readiness: ${f}`))
@@ -9350,6 +9426,9 @@ function registerHandlers(): void {
   handle('deploy:start', (req, { actor }) => startDeploy(actor!, req))
   handle('server:list', (_req, { actor }) => listServers(actor!))
   handle('build:plan', (req, { actor }) => projectBuildPlan(actor!, req))
+  handle('build:start', (req, { actor }) => startBuild(actor!, req))
+  handle('build:history', (req, { actor }) => buildHistory(actor!, req))
+  handle('build:open', (req, { actor }) => openBuild(actor!, req))
   handle('server:probe', (req, { actor }) => probeServer(actor!, req))
   handle('server:add', (req, { actor }) => addServer(actor!, req as unknown as Record<string, unknown>))
   handle('server:test', (req, { actor }) => testServer(actor!, req))

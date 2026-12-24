@@ -4,8 +4,8 @@ export type RunStatus = 'starting' | 'running' | 'stopping' | 'stopped' | 'crash
 
 export interface RunningApp {
   appId: string
-  /** run = the app's start script; install = installing its packages. */
-  task: 'run' | 'install'
+  /** run = the app's start script; install = installing its packages; build = its approved build script (Build centre). */
+  task: 'run' | 'install' | 'build'
   status: RunStatus
   pid: number | null
   command: string | null

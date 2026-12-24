@@ -18,7 +18,7 @@ _Last updated: 2026-12-23_
 | 9 – GitHub and version control | ✅ All 5 steps done (2026-12-23). Deployment integration comes with Phase 13. Not yet tried against real GitHub with a real token |
 | Setup assistant (user request 2026-12-22; extends Phases 2–4) | ✅ All 4 steps done (2026-12-23) |
 | 13 – Public deployment centre | ✅ All 5 steps done (2026-12-24). Deployments not yet tried against real accounts / a real server |
-| 10 – Build centre | 🟡 In progress – step 1 of 3 done (2026-12-24) |
+| 10 – Build centre | 🟡 In progress – steps 1–2 of 3 done (2026-12-24) |
 | 5, 14–15, 17 | ⬜ Not started |
 | 18 – Digital Marketing & Promotion Centre (added by the user 2026-12-20; to be done after the security steps) | ⬜ Planned |
 
@@ -39,7 +39,7 @@ Packaging for Web (production build, PWA), Windows (EXE, MSI, Portable), macOS (
 | # | Step | Status |
 |---|---|---|
 | 1 | Compatibility (Details › Build, administrators, read-only): per app the recognised stack (web framework, Electron with electron-builder/Forge, Tauri, Capacitor, React Native, Expo, Flutter) and for each of the 11 package types: can build here / needs setup first / app needs changes / needs another computer / not for this app, with how and exactly what is missing (approval of scripts, JDK, Android SDK, Rust, WiX, keystore, store accounts, Mac + Xcode + Apple Developer Program for Apple packages). Build tools on this computer are looked up, never run | ✅ Done (2026-12-24) – smoke test "BUILDPLAN" |
-| 2 | Build runner: run the approved build / packaging script, build history with log, collect the outputs (site folder, .exe/.msi/.apk/.aab …) into a separate folder per project | ⬜ |
+| 2 | Build runner (Details › Build › "Build now"): runs the app's APPROVED build script (refused if not approved or if its text changed since; not while the app runs or installs), tracked like running apps (output, Stop, leftovers ended); then COPIES what this build produced – the web output folder and package files (.exe .msi .msix .apk .aab .ipa .dmg .pkg …) from the packagers' usual folders, only files newer than the build's start – into DDCC's data folder builds/<project>/<app>/<time> (each project separate; the project's own files are not moved or deleted); history per app with state, outputs and sizes, log (secrets masked), "Open folder"; audit log. A packaging script (e.g. electron-builder "dist") is chosen as the app's build script in Details › Apps | ✅ Done (2026-12-24) – smoke test "BUILDRUN" |
 | 3 | Builds overview, open/keep/remove outputs (removal only after confirmation) | ⬜ |
 
 ### Phase 13 steps (small pieces) – public deployment centre

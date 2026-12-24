@@ -30,7 +30,7 @@ const READY_TIMEOUT_MS = 90000
 
 interface Run {
   appId: string
-  task: 'run' | 'install'
+  task: 'run' | 'install' | 'build'
   child: ChildProcess
   pid: number
   status: RunStatus
@@ -254,7 +254,7 @@ async function startAppAs(appId: string, actorId: string, restart: boolean): Pro
   const app = await getPrisma().appUnit.findUnique({ where: { id: appId }, include: { project: { select: { name: true } } } })
   if (!app) return { ok: false, error: 'App not found.' }
   const current = runs.get(appId)
-  if (current && (current.status === 'starting' || current.status === 'running' || current.status === 'stopping')) return { ok: false, error: current.task === 'install' ? `${app.name}'s packages are being installed. Wait until that ends.` : `${app.name} is already running.` }
+  if (current && (current.status === 'starting' || current.status === 'running' || current.status === 'stopping')) return { ok: false, error: current.task === 'install' ? `${app.name}'s packages are being installed. Wait until that ends.` : current.task === 'build' ? `${app.name} is being built. Wait until that ends.` : `${app.name} is already running.` }
   if (!app.commandsApproved || !app.approvedCommands) return { ok: false, error: `${app.name}'s scripts are not approved. An administrator approves them in the project's Details first.` }
   const approved = app.approvedCommands as { start?: string | null; startText?: string | null }
   const cmd = parseCommand(app.startCommand)
@@ -291,6 +291,41 @@ async function startAppAs(appId: string, actorId: string, restart: boolean): Pro
   return { ok: true }
 }
 
+/**
+ * Phase 10: runs the app's APPROVED build script (exactly the approved text) as a tracked task – output, Stop and
+ * leftover clean-up work as for running the app. onDone gets the finished run (exit code, start time).
+ */
+export async function startBuildTask(appId: string, actorId: string, onDone: (r: { exitCode: number | null; stopped: boolean; startedAt: Date; lines: string[] }) => void): Promise<ActionResult & { command?: string }> {
+  const app = await getPrisma().appUnit.findUnique({ where: { id: appId }, include: { project: { select: { name: true } } } })
+  if (!app) return { ok: false, error: 'App not found.' }
+  const current = runs.get(appId)
+  if (current && (current.status === 'starting' || current.status === 'running' || current.status === 'stopping'))
+    return { ok: false, error: current.task === 'build' ? `${app.name} is already being built.` : current.task === 'install' ? `${app.name}'s packages are being installed. Wait until that ends.` : `Stop ${app.name} before building it (a build changes the files it runs from).` }
+  if (!app.commandsApproved || !app.approvedCommands) return { ok: false, error: `${app.name}'s scripts are not approved. An administrator approves them in Details › Apps first.` }
+  const approved = app.approvedCommands as { build?: string | null; buildText?: string | null }
+  const cmd = parseCommand(app.buildCommand)
+  if (!cmd || approved.build !== app.buildCommand) return { ok: false, error: `${app.name} has no approved build script. Choose it in Details › Apps and approve it.` }
+  if (!existsSync(app.path)) return { ok: false, error: `The folder of ${app.name} cannot be found: ${app.path}` }
+  let pkg: { scripts?: Record<string, unknown>; dependencies?: Record<string, unknown>; devDependencies?: Record<string, unknown> }
+  try {
+    pkg = JSON.parse(readFileSync(join(app.path, 'package.json'), 'utf8'))
+  } catch {
+    return { ok: false, error: `${app.name}'s package.json cannot be read.` }
+  }
+  const scriptNow = typeof pkg.scripts?.[cmd.script] === 'string' ? String(pkg.scripts[cmd.script]) : null
+  if (scriptNow !== approved.buildText) return { ok: false, error: `The "${cmd.script}" script of ${app.name} changed since it was approved (now: ${scriptNow ?? 'missing'}). Read the project again and approve it again.` }
+  const deps = Object.keys({ ...(pkg.dependencies ?? {}), ...(pkg.devDependencies ?? {}) }).length
+  if (deps > 0 && !existsSync(join(app.path, 'node_modules'))) return { ok: false, error: `${app.name}'s packages are not installed yet (no node_modules folder). Install them first.` }
+  const exe = findOnPath(cmd.manager)
+  if (!exe) return { ok: false, error: `${cmd.manager} is not installed (see the System tab).` }
+  const settings = await projectRunEnv(app.projectId).catch(() => ({ env: {}, secrets: [] as string[] }))
+  const run = launch({ appId, name: app.name, project: app.project.name, path: app.path }, 'build', exe, ['run', cmd.script], app.buildCommand!, null, actorId, settings)
+  if (typeof run === 'string') return { ok: false, error: run }
+  pushLine(run, `[DDCC] Building ${app.name}: ${run.command}`)
+  run.child.once('exit', (code) => onDone({ exitCode: code, stopped: run.stopRequested, startedAt: run.startedAt, lines: run.lines.slice(-60) }))
+  return { ok: true, command: run.command }
+}
+
 /** The environment for a project's program: DDCC's own settings are not passed on; the app is told to stay on this computer. */
 function appEnv(port: number | null, extra: Record<string, string> = {}): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {}
@@ -323,7 +358,7 @@ function launch(app: AppRef, task: Run['task'], exe: string, args: string[], com
     return `${app.name} could not be started: ${(err as Error).message}`
   }
   if (!child.pid) return `${app.name} could not be started.`
-  const run: Run = { appId: app.appId, task, child, pid: child.pid, status: task === 'install' ? 'running' : 'starting', command, port: task === 'install' ? null : port, startedAt: new Date(), endedAt: null, exitCode: null, stopRequested: false, lines: [], lineCount: 0, exposure: 'unknown', actorId, ready: false, health: 'unknown', healthNote: null, healthFails: 0, secrets: settings.secrets, seen: new Map() }
+  const run: Run = { appId: app.appId, task, child, pid: child.pid, status: task === 'run' ? 'starting' : 'running', command, port: task === 'run' ? port : null, startedAt: new Date(), endedAt: null, exitCode: null, stopRequested: false, lines: [], lineCount: 0, exposure: 'unknown', actorId, ready: false, health: 'unknown', healthNote: null, healthFails: 0, secrets: settings.secrets, seen: new Map() }
   runs.set(app.appId, run)
   startTracking()
   const out = { text: '' }
@@ -343,7 +378,10 @@ function launch(app: AppRef, task: Run['task'], exe: string, args: string[], com
     const failed = !run.stopRequested && (task === 'run' || code !== 0)
     run.status = failed ? 'crashed' : 'stopped'
     let action: string
-    if (task === 'install') {
+    if (task === 'build') {
+      action = run.stopRequested ? 'app.buildStopped' : code === 0 ? 'app.built' : 'app.buildFailed'
+      pushLine(run, run.stopRequested ? '[DDCC] Build stopped.' : code === 0 ? `[DDCC] ${app.name} built.` : `[DDCC] Build failed (exit code ${code ?? 'none'}). See the lines above.`)
+    } else if (task === 'install') {
       action = run.stopRequested ? 'app.installStopped' : code === 0 ? 'app.installed' : 'app.installFailed'
       pushLine(run, run.stopRequested ? '[DDCC] Install stopped.' : code === 0 ? `[DDCC] Packages of ${app.name} installed.` : `[DDCC] Install failed (exit code ${code ?? 'none'}). See the lines above.`)
     } else {

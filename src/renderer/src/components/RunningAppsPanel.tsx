@@ -14,6 +14,7 @@ function uptime(s: number | null): string {
 }
 
 function statusText(r: RunningOverviewRow): { text: string; cls: string } {
+  if (r.task === 'build') return r.status === 'crashed' ? { text: 'Build failed', cls: 'text-red-300' } : r.status === 'stopped' ? { text: 'Built', cls: 'text-slate-400' } : { text: 'Building…', cls: 'text-sky-300' }
   if (r.task === 'install') return r.status === 'crashed' ? { text: 'Install failed', cls: 'text-red-300' } : { text: 'Installing packages…', cls: 'text-sky-300' }
   switch (r.status) {
     case 'starting':

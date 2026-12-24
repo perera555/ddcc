@@ -45,3 +45,29 @@ export interface ProjectBuildPlan {
   tools: Record<'node' | 'java' | 'androidSdk' | 'rust' | 'flutter' | 'wix', string | null>
   apps: AppBuildPlan[]
 }
+
+// ---- Phase 10 step 2: builds ----
+
+export interface BuildArtifact {
+  name: string
+  kind: string
+  bytes: number
+  /** where it was in the app folder */
+  from: string
+}
+
+export interface BuildRow {
+  id: string
+  appId: string
+  command: string
+  state: 'running' | 'succeeded' | 'failed' | 'stopped' | 'unknown'
+  exitCode: number | null
+  log: string | null
+  /** DDCC's copy: builds/<project>/<app>/<time> */
+  outputPath: string | null
+  artifacts: BuildArtifact[]
+  bytes: number
+  message: string | null
+  startedAt: string
+  finishedAt: string | null
+}

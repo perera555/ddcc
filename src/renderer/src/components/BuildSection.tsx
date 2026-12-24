@@ -1,5 +1,5 @@
-import { useEffect, useState } from 'react'
-import { BUILD_TARGETS, type BuildFit, type ProjectBuildPlan } from '../../../shared/build'
+import { useCallback, useEffect, useState } from 'react'
+import { BUILD_TARGETS, type BuildFit, type BuildRow, type ProjectBuildPlan } from '../../../shared/build'
 import { callBackend } from '../lib/backend'
 
 const FIT: Record<BuildFit, { text: string; cls: string }> = {
@@ -15,9 +15,34 @@ const TOOL_LABEL: Record<keyof ProjectBuildPlan['tools'], string> = { node: 'Nod
 export function BuildSection(props: { projectId: string }) {
   const [plan, setPlan] = useState<ProjectBuildPlan | null>(null)
   const [open, setOpen] = useState<string | null>(null)
+  const [history, setHistory] = useState<BuildRow[]>([])
+  const [msg, setMsg] = useState<{ appId: string; text: string; error: boolean } | null>(null)
+  const [showLog, setShowLog] = useState<string | null>(null)
+  const loadHistory = useCallback(async () => {
+    const r = await callBackend('build:history', { projectId: props.projectId })
+    if (r.ok && r.data) setHistory(r.data)
+  }, [props.projectId])
   useEffect(() => {
     void callBackend('build:plan', { projectId: props.projectId }).then((r) => r.ok && setPlan(r.data))
-  }, [props.projectId])
+    void loadHistory()
+  }, [props.projectId, loadHistory])
+  const building = history.some((b) => b.state === 'running')
+  useEffect(() => {
+    if (!building) return
+    const t = setInterval(() => void loadHistory(), 1500)
+    return () => clearInterval(t)
+  }, [building, loadHistory])
+  const build = async (appId: string): Promise<void> => {
+    setMsg(null)
+    const r = await callBackend('build:start', { appId })
+    const ok = r.ok && r.data.ok
+    setMsg({ appId, text: ok ? 'Building… (output also in Running apps)' : r.ok ? (r.data as { error: string }).error : r.error, error: !ok })
+    void loadHistory()
+  }
+  const openFolder = async (id: string): Promise<void> => {
+    const r = await callBackend('build:open', { id })
+    if (!r.ok || !r.data.ok) setMsg({ appId: '', text: r.ok ? (r.data as { error: string }).error : r.error, error: true })
+  }
   if (!plan) return null
   return (
     <section className="rounded-lg border border-slate-700 bg-slate-900/40 p-4 text-xs" data-testid="build-section">
@@ -43,7 +68,17 @@ export function BuildSection(props: { projectId: string }) {
               <span className="font-semibold text-slate-100">{a.name}</span>
               <span className="text-slate-400">{a.stack.join(' · ') || 'not recognised'}</span>
               {!a.scriptsApproved && <span className="text-amber-300">scripts not approved yet</span>}
+              {a.buildScript && (
+                <button className="btn-primary ml-auto text-xs" disabled={history.some((b) => b.appId === a.appId && b.state === 'running')} onClick={() => void build(a.appId)} data-testid="build-start">
+                  {history.some((b) => b.appId === a.appId && b.state === 'running') ? 'Building…' : `Build now (npm run ${a.buildScript})`}
+                </button>
+              )}
             </div>
+            {msg?.appId === a.appId && (
+              <p className={`mt-1 ${msg.error ? 'text-red-300' : 'text-emerald-300'}`} data-testid="build-message">
+                {msg.text}
+              </p>
+            )}
             {(['Web', 'Windows', 'macOS', 'Android', 'iOS'] as const).map((g) => (
               <div key={g} className="mt-2 flex flex-wrap items-center gap-2">
                 <span className="w-16 text-slate-400">{g}</span>
@@ -76,6 +111,40 @@ export function BuildSection(props: { projectId: string }) {
                   )}
                 </div>
               ))}
+            {history.some((b) => b.appId === a.appId) && (
+              <ul className="mt-3 space-y-1" data-testid="build-history">
+                {history
+                  .filter((b) => b.appId === a.appId)
+                  .map((b) => (
+                    <li key={b.id} className="rounded border border-slate-700/70 px-2 py-1" data-testid="build-row" data-state={b.state}>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className={b.state === 'succeeded' ? 'font-semibold text-emerald-300' : b.state === 'running' ? 'font-semibold text-sky-300' : 'font-semibold text-red-300'}>
+                          {{ running: 'Building…', succeeded: 'Built', failed: 'Failed', stopped: 'Stopped', unknown: 'Unknown' }[b.state]}
+                        </span>
+                        <span className="font-mono text-slate-400">{b.command}</span>
+                        {b.artifacts.map((x) => (
+                          <span key={x.name} className="rounded border border-slate-600 px-1.5 text-slate-300" title={x.from}>
+                            {x.kind}: {x.name} ({(x.bytes / 1024 / 1024).toFixed(1)} MB)
+                          </span>
+                        ))}
+                        <span className="ml-auto text-slate-500">{new Date(b.startedAt).toLocaleString()}</span>
+                        {b.outputPath && (
+                          <button className="btn-secondary text-xs" onClick={() => void openFolder(b.id)} data-testid="build-open">
+                            Open folder
+                          </button>
+                        )}
+                        {b.log && (
+                          <button className="btn-secondary text-xs" onClick={() => setShowLog(showLog === b.id ? null : b.id)}>
+                            Log
+                          </button>
+                        )}
+                      </div>
+                      {b.message && <div className="text-slate-400">{b.message}</div>}
+                      {showLog === b.id && b.log && <pre className="mt-1 max-h-48 overflow-auto rounded bg-black/40 p-2 text-[11px] whitespace-pre-wrap text-slate-300">{b.log}</pre>}
+                    </li>
+                  ))}
+              </ul>
+            )}
           </div>
         ))}
       </div>

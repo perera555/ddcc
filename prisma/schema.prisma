@@ -450,6 +450,7 @@ model AppUnit {
   deployLink  DeployLink?
   deployments Deployment[]
   serverLink  ServerDeployLink?
+  builds      Build[]
 
   @@unique([projectId, name])
 }
@@ -729,4 +730,28 @@ model ServerDeployLink {
   createdById  String?
   createdAt    DateTime     @default(now())
   updatedAt    DateTime     @updatedAt
+}
+
+/// Phase 10: one build of an app (its approved build script) and what it produced, kept as history.
+model Build {
+  id          String    @id @default(cuid())
+  appId       String
+  app         AppUnit   @relation(fields: [appId], references: [id], onDelete: Cascade)
+  command     String
+  /// running, succeeded, failed, stopped, unknown
+  state       String
+  exitCode    Int?
+  /// last lines of the output (secrets masked)
+  log         String?
+  /// the folder under DDCC's data folder the outputs were copied to (builds/<project>/<app>/<time>)
+  outputPath  String?
+  /// [{ name, kind, bytes }]
+  artifacts   Json?
+  bytes       BigInt    @default(0)
+  message     String?
+  createdById String?
+  startedAt   DateTime  @default(now())
+  finishedAt  DateTime?
+
+  @@index([appId, startedAt])
 }

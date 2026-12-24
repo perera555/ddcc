@@ -289,6 +289,9 @@ export interface IpcContract {
   'deploy:uploadStart': { request: { token: string; acceptTerms: boolean }; response: DeployStartResult }
   'server:list': { request: void; response: DeployServerRow[] | null }
   'build:plan': { request: { projectId: string }; response: import('./build').ProjectBuildPlan | null }
+  'build:start': { request: { appId: string }; response: ActionResult }
+  'build:history': { request: { projectId: string }; response: import('./build').BuildRow[] | null }
+  'build:open': { request: { id: string }; response: ActionResult }
   'server:probe': { request: { host: string; port?: number }; response: ServerProbeResult }
   'server:add': { request: ServerAddRequest; response: ServerAddResult }
   'server:test': { request: { id: string }; response: ServerTestResult }
@@ -486,6 +489,9 @@ export const IPC_ACCESS: Readonly<Record<IpcChannel, Access>> = {
   'deploy:uploadStart': 'admin',
   'server:list': 'admin',
   'build:plan': 'admin',
+  'build:start': 'admin',
+  'build:history': 'admin',
+  'build:open': 'admin',
   'server:probe': 'admin',
   'server:add': 'admin',
   'server:test': 'admin',
