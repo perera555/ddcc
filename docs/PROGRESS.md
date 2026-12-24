@@ -18,7 +18,8 @@ _Last updated: 2026-12-23_
 | 9 – GitHub and version control | ✅ All 5 steps done (2026-12-23). Deployment integration comes with Phase 13. Not yet tried against real GitHub with a real token |
 | Setup assistant (user request 2026-12-22; extends Phases 2–4) | ✅ All 4 steps done (2026-12-23) |
 | 13 – Public deployment centre | ✅ All 5 steps done (2026-12-24). Deployments not yet tried against real accounts / a real server |
-| 5, 10, 14–15, 17 | ⬜ Not started |
+| 10 – Build centre | 🟡 In progress – step 1 of 3 done (2026-12-24) |
+| 5, 14–15, 17 | ⬜ Not started |
 | 18 – Digital Marketing & Promotion Centre (added by the user 2026-12-20; to be done after the security steps) | ⬜ Planned |
 
 ### Setup assistant steps (small pieces) – customers should not have to install anything by hand
@@ -32,6 +33,14 @@ _Last updated: 2026-12-23_
 
 ### Layout (user request 2026-12-23: "use these parts separately, 3 tabs")
 The owner's three parts are the main tabs, each showing only its own pages: **Web manager** (Overview, Projects, Running apps, Databases, Websites, Security), **Setup** (Computers: System, Computers, Resources, Backups · Users & payments: Users, Plans, Payments) and **Marketing** (Phase 18 – the page says plainly that it is not built yet and lists what it will contain and its rules; no working controls). Switching parts returns to the page last open there. Project Details is in tabs (Overview & ready to run, Apps, Data & code, Version control, Publish online); apps are grouped under Admin panel / User app / Backend (and the other kinds) in Apps and Publish online. Smoke test "LAYOUT".
+
+### Phase 10 steps (small pieces) – build centre
+Packaging for Web (production build, PWA), Windows (EXE, MSI, Portable), macOS (APP, DMG, PKG), Android (APK, AAB), iOS (IPA where supported). Compatibility is analysed before building; each project's outputs are kept separate; it says when certificates, signing, Xcode/a Mac or other infrastructure are needed, and never claims Windows can produce signed Apple apps.
+| # | Step | Status |
+|---|---|---|
+| 1 | Compatibility (Details › Build, administrators, read-only): per app the recognised stack (web framework, Electron with electron-builder/Forge, Tauri, Capacitor, React Native, Expo, Flutter) and for each of the 11 package types: can build here / needs setup first / app needs changes / needs another computer / not for this app, with how and exactly what is missing (approval of scripts, JDK, Android SDK, Rust, WiX, keystore, store accounts, Mac + Xcode + Apple Developer Program for Apple packages). Build tools on this computer are looked up, never run | ✅ Done (2026-12-24) – smoke test "BUILDPLAN" |
+| 2 | Build runner: run the approved build / packaging script, build history with log, collect the outputs (site folder, .exe/.msi/.apk/.aab …) into a separate folder per project | ⬜ |
+| 3 | Builds overview, open/keep/remove outputs (removal only after confirmation) | ⬜ |
 
 ### Phase 13 steps (small pieces) – public deployment centre
 Optional. Before any deployment DDCC shows the provider, method, costs (no prices stored – link to the provider's page), free-tier limits, storage/bandwidth limits, commercial-use rules and the credentials needed. Never subscribes to paid plans, never promises unlimited free hosting, never opens this computer to the internet.

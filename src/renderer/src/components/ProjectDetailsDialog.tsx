@@ -9,17 +9,19 @@ import { DEPLOY_FINAL, DEPLOY_TARGETS, type AppDeployPlan, type AppDeployView, t
 import type { HostingConnectionRow } from '../../../shared/hosting'
 import { callBackend } from '../lib/backend'
 import { ServerDeployBox } from './ServerDeployBox'
+import { BuildSection } from './BuildSection'
 import { FixDialog } from './SystemPanel'
 
 const input = 'w-full rounded-md border border-slate-600 bg-slate-900 px-2 py-1.5 text-sm outline-none focus:border-sky-500'
 const inputCompact = 'rounded-md border border-slate-600 bg-slate-900 px-2 py-1 text-xs outline-none focus:border-sky-500'
 
-type DetailTab = 'overview' | 'apps' | 'data' | 'git' | 'publish'
+type DetailTab = 'overview' | 'apps' | 'data' | 'git' | 'build' | 'publish'
 const DETAIL_TABS: Array<{ key: DetailTab; label: string; adminOnly: boolean }> = [
   { key: 'overview', label: 'Overview & ready to run', adminOnly: false },
   { key: 'apps', label: 'Apps', adminOnly: false },
   { key: 'data', label: 'Data & code', adminOnly: false },
   { key: 'git', label: 'Version control', adminOnly: true },
+  { key: 'build', label: 'Build', adminOnly: true },
   { key: 'publish', label: 'Publish online', adminOnly: true }
 ]
 
@@ -202,6 +204,11 @@ export default function ProjectDetailsDialog(props: { id: string; onClose: () =>
             {d.canApprove && (
               <div className={detailTab === 'git' ? 'space-y-5' : 'hidden'} onClickCapture={() => setDetailTab('git')} data-testid="detail-panel-git">
                 <GitSection projectId={props.id} />
+              </div>
+            )}
+            {d.canApprove && (
+              <div className={detailTab === 'build' ? 'space-y-5' : 'hidden'} onClickCapture={() => setDetailTab('build')} data-testid="detail-panel-build">
+                <BuildSection projectId={props.id} />
               </div>
             )}
             {d.canApprove && (

@@ -41,6 +41,7 @@ import { branchAction, commitFiles, projectGit, remoteAction, tagAction } from '
 import { projectDeployPlan } from './deploy/planner'
 import { deployResources, deployView, linkDeploy, prepareDeploy, startDeploy } from './deploy/git-deploy'
 import { prepareUpload, startUpload } from './deploy/upload-deploy'
+import { projectBuildPlan } from './build/compat'
 import { addServer, linkServer, listServers, prepareServerDeploy, probeServer, removeServer, startServerDeploy, testServer } from './deploy/server-deploy'
 import { checkComputer } from './system/computer-check'
 import { mariaInstallPlan, mariaStartStop, mariaStatus, startMaria, startMariaInstall, stopMaria } from './database/mariadb-manager'
@@ -6903,6 +6904,65 @@ async function smokeTestDeployStatus(win: BrowserWindow): Promise<string[]> {
   return failures
 }
 
+/** Phase 10 step 1: build compatibility per app – honest about Apple, signing and missing tools. */
+async function smokeTestBuildPlan(win: BrowserWindow): Promise<string[]> {
+  const failures: string[] = []
+  const call = (channel: string, req?: unknown): Promise<any> =>
+    win.webContents.executeJavaScript(`window.ddcc.invoke(${JSON.stringify(channel)}, ${JSON.stringify(req ?? null)})`)
+  const expect = (cond: boolean, msg: string): void => {
+    if (!cond) failures.push(msg)
+  }
+  const fs = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { appBuildPlan } = await import('./build/compat')
+  const base = join(tmpdir(), `ddcc-buildplan-${process.pid}`)
+  fs.rmSync(base, { recursive: true, force: true })
+  const put = (rel: string, data: string): void => {
+    fs.mkdirSync(dirname(join(base, rel)), { recursive: true })
+    fs.writeFileSync(join(base, rel), data)
+  }
+  const pkg = (deps: Record<string, string>, scripts: Record<string, string>, extra: Record<string, unknown> = {}): string => JSON.stringify({ name: 'x', scripts, dependencies: deps, ...extra })
+  try {
+    put('desk/package.json', pkg({ electron: '30', 'electron-builder': '24' }, { dist: 'electron-builder --win' }, { build: { win: { target: ['nsis', 'portable'] } } }))
+    put('mobile/package.json', pkg({ '@capacitor/android': '6', '@capacitor/ios': '6', vite: '5', react: '18' }, { build: 'vite build' }))
+    put('mobile/android/gradlew.bat', '')
+    put('pwa/package.json', pkg({ vite: '5', react: '18', 'vite-plugin-pwa': '0.20' }, { build: 'vite build' }))
+    put('api/package.json', pkg({ express: '4' }, { start: 'node s.js' }))
+    const none = { node: 'x', java: null, androidSdk: null, rust: null, flutter: null, wix: null }
+    const all = { node: 'x', java: 'java', androidSdk: 'sdk', rust: null, flutter: null, wix: null }
+    const plan = (dir: string, build: string | null, approved: boolean, tools: any): any => appBuildPlan({ id: dir, name: dir, path: join(base, dir), framework: dir === 'api' ? 'Express' : dir === 'desk' ? null : 'React (Vite)', buildScript: build, commandsApproved: approved }, tools)
+    const fit = (p: any, k: string): any => p.targets.find((t: any) => t.key === k)
+    const d = plan('desk', null, true, none)
+    expect(fit(d, 'win-exe').fit === 'ready' && fit(d, 'win-portable').fit === 'ready' && fit(d, 'win-msi').fit === 'changes', `electron windows: ${JSON.stringify(d.targets.slice(2, 5))}`)
+    expect(['mac-app', 'mac-dmg', 'mac-pkg'].every((k) => fit(d, k).fit === 'elsewhere' && fit(d, k).needs.some((n: string) => /Mac/.test(n))), 'mac not marked as needing a Mac')
+    expect(fit(plan('desk', null, false, none), 'win-exe').fit === 'setup', 'unapproved scripts shown as ready')
+    const m0 = plan('mobile', 'build', true, none)
+    expect(fit(m0, 'android-apk').fit === 'setup' && fit(m0, 'android-apk').needs.some((n: string) => /JDK/.test(n)) && fit(m0, 'android-apk').needs.some((n: string) => /Android SDK/.test(n)), `android without tools: ${JSON.stringify(fit(m0, 'android-apk'))}`)
+    const m1 = plan('mobile', 'build', true, all)
+    expect(fit(m1, 'android-apk').fit === 'ready' && fit(m1, 'android-aab').needs.some((n: string) => /keystore/.test(n)), 'android with tools wrong')
+    expect(fit(m1, 'ios-ipa').fit === 'elsewhere' && fit(m1, 'ios-ipa').needs.some((n: string) => /Windows alone cannot/.test(n)), 'iOS not honest')
+    const p = plan('pwa', 'build', true, none)
+    expect(fit(p, 'web').fit === 'ready' && fit(p, 'pwa').fit === 'ready' && fit(m1, 'pwa').fit === 'changes', 'pwa detection wrong')
+    const a = plan('api', null, true, none)
+    expect(['win-exe', 'android-apk', 'ios-ipa'].every((k) => fit(a, k).fit === 'no') && !a.targets.some((t: any) => t.fit === 'ready' && t.key !== 'web'), `api plan: ${JSON.stringify(a.targets.map((t: any) => t.fit))}`)
+    expect(!JSON.stringify([d, m0, m1, p, a]).match(/[$€£]\s?\d/), 'a price appeared')
+    // Only administrators; real project through IPC.
+    await call('auth:logout')
+    await call('auth:login', { mode: 'user', login: 'expiring', password: 'Us3r-Passw0rd!' })
+    expect(!(await call('build:plan', { projectId: 'x' })).ok, 'a user read the build plan')
+    await call('auth:logout')
+    await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+    const projectId = (await call('projects:add', { path: join(base, 'desk'), name: 'Build Desk' })).data?.id
+    const bp = (await call('build:plan', { projectId })).data
+    expect(bp?.apps?.length === 1 && bp.apps[0].stack.includes('Electron') && typeof bp.tools === 'object', `build:plan: ${JSON.stringify(bp)?.slice(0, 300)}`)
+  } finally {
+    await call('auth:logout')
+    fs.rmSync(base, { recursive: true, force: true })
+  }
+  console.log(`SMOKE_BUILDPLAN ${failures.length ? 'issues' : 'ok'}`)
+  return failures
+}
+
 /** Phase 4 step 4: loading project data (SQL files, Prisma migrations) with preview and approval. */
 async function smokeTestProjectData(win: BrowserWindow): Promise<string[]> {
   const failures: string[] = []
@@ -9108,6 +9168,7 @@ async function smokeTestDatabase(win: BrowserWindow): Promise<string[]> {
   if (restarted.state === 'running' && want('DeployUpload')) failures.push(...(await smokeTestDeployUpload(win)).map((f) => `deploy upload: ${f}`))
   if (restarted.state === 'running' && want('DeployServer')) failures.push(...(await smokeTestDeployServer(win)).map((f) => `deploy server: ${f}`))
   if (restarted.state === 'running' && want('DeployStatus')) failures.push(...(await smokeTestDeployStatus(win)).map((f) => `deploy status: ${f}`))
+  if (restarted.state === 'running' && want('BuildPlan')) failures.push(...(await smokeTestBuildPlan(win)).map((f) => `build plan: ${f}`))
   if (restarted.state === 'running' && want('Computer')) failures.push(...(await smokeTestComputer(win)).map((f) => `computer: ${f}`))
   if (restarted.state === 'running' && want('OneClick')) failures.push(...(await smokeTestOneClick(win)).map((f) => `one-click setup: ${f}`))
   if (restarted.state === 'running' && want('Readiness')) failures.push(...(await smokeTestReadiness(win)).map((f) => `readiness: ${f}`))
@@ -9288,6 +9349,7 @@ function registerHandlers(): void {
   handle('deploy:prepare', (req, { actor }) => prepareDeploy(actor!, req))
   handle('deploy:start', (req, { actor }) => startDeploy(actor!, req))
   handle('server:list', (_req, { actor }) => listServers(actor!))
+  handle('build:plan', (req, { actor }) => projectBuildPlan(actor!, req))
   handle('server:probe', (req, { actor }) => probeServer(actor!, req))
   handle('server:add', (req, { actor }) => addServer(actor!, req as unknown as Record<string, unknown>))
   handle('server:test', (req, { actor }) => testServer(actor!, req))
