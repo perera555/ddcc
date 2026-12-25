@@ -777,6 +777,7 @@ model Product {
   createdAt   DateTime  @default(now())
   updatedAt   DateTime  @updatedAt
   customers   ProductCustomer[]
+  licences    ProductLicence[]
 
   @@index([projectId])
 }
@@ -795,6 +796,45 @@ model ProductCustomer {
   notes     String?
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
+  licences  ProductLicence[]
 
   @@unique([productId, name])
+}
+
+/// Phase 15 step 1: a licence DDCC issued for one of your products (customer licensing – separate from DDCC's own users and plans).
+model ProductLicence {
+  id           String              @id @default(cuid())
+  productId    String
+  product      Product             @relation(fields: [productId], references: [id], onDelete: Restrict)
+  customerId   String?
+  customer     ProductCustomer?    @relation(fields: [customerId], references: [id], onDelete: SetNull)
+  /// personal, professional, business, trial, lifetime, subscription, customer
+  type         String
+  holder       String
+  maxDevices   Int
+  issuedAt     DateTime            @default(now())
+  expiresAt    DateTime?
+  revokedAt    DateTime?
+  revokeReason String?
+  /// the signed key the customer receives (not a secret: it only proves what was sold)
+  key          String
+  notes        String?
+  createdById  String?
+  activations  LicenceActivation[]
+
+  @@index([productId])
+}
+
+/// Phase 15 step 1: a device a licence was activated on (history kept; deactivation frees the seat).
+model LicenceActivation {
+  id            String         @id @default(cuid())
+  licenceId     String
+  licence       ProductLicence @relation(fields: [licenceId], references: [id], onDelete: Restrict)
+  deviceId      String
+  deviceName    String?
+  token         String
+  createdAt     DateTime       @default(now())
+  deactivatedAt DateTime?
+
+  @@index([licenceId])
 }

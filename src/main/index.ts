@@ -45,6 +45,7 @@ import { prepareUpload, startUpload } from './deploy/upload-deploy'
 import { projectBuildPlan } from './build/compat'
 import { projectRelations } from './projects/relations'
 import { configPreview, logoData, pickLogo, productDetail, removeCustomer, saveBranding, saveCustomer, setLogo } from './products/branding'
+import { activateLicence, checkLicence, deactivateDevice, issueLicence, licencePublicKey, listLicences, revocationList, revokeLicence } from './products/licences'
 import { listPackages, preparePackage, showPackage, startPackage } from './products/packaging'
 import { listProducts, productReview, removeProduct, reviewProduct, saveProduct } from './products/products'
 import { buildAll, buildHistory, openBuild, removeBuild, removeOlderBuilds, startBuild } from './build/builds'
@@ -7593,6 +7594,94 @@ async function smokeTestProductPackage(win: BrowserWindow): Promise<string[]> {
   return failures
 }
 
+/** Phase 15 step 1: product licences – signed keys checked offline, device limits, revocation. */
+async function smokeTestLicences(win: BrowserWindow): Promise<string[]> {
+  const failures: string[] = []
+  const call = (channel: string, req?: unknown): Promise<any> =>
+    win.webContents.executeJavaScript(`window.ddcc.invoke(${JSON.stringify(channel)}, ${JSON.stringify(req ?? null)})`)
+  const expect = (cond: boolean, msg: string): void => {
+    if (!cond) failures.push(msg)
+  }
+  const fs = await import('node:fs')
+  const { createRequire } = await import('node:module')
+  const { tmpdir } = await import('node:os')
+  const prisma = (await import('./database/client')).getPrisma()
+  const { VERIFY_LICENCE_JS } = await import('../shared/licences')
+  const base = join(tmpdir(), `ddcc-licences-${process.pid}`)
+  fs.rmSync(base, { recursive: true, force: true })
+  fs.mkdirSync(join(base, 'app'), { recursive: true })
+  fs.writeFileSync(join(base, 'app', 'package.json'), JSON.stringify({ name: 'licapp', scripts: { start: 'node s.js' } }))
+  const future = new Date(Date.now() + 40 * 86400000).toISOString().slice(0, 10)
+  let id = ''
+  try {
+    await call('auth:logout')
+    await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+    const projectId = (await call('projects:add', { path: join(base, 'app'), name: 'Lic App' })).data?.id
+    const appId = (await call('projects:detail', { id: projectId })).data?.apps?.[0]?.id
+    id = (await call('products:save', { projectId, name: 'Lic Pro', version: '2.4.1', appIds: [appId] })).data?.id
+    const cust = (await call('products:saveCustomer', { productId: id, name: 'Omega Ltd', branding: {}, values: {} })).data?.id
+    const issue = async (req: any): Promise<any> => (await call('licences:issue', { productId: id, maxDevices: 1, ...req })).data
+    expect(/needs an expiry/.test((await issue({ type: 'trial', holder: 'Tri Al' }))?.error ?? ''), 'trial without expiry accepted')
+    expect(/no expiry/.test((await issue({ type: 'lifetime', holder: 'Li Fe', expiresOn: future }))?.error ?? ''), 'lifetime with expiry accepted')
+    expect(/past/.test((await issue({ type: 'personal', holder: 'Pa St', expiresOn: '2020-01-01' }))?.error ?? ''), 'past expiry accepted')
+    expect(/needs a customer/.test((await issue({ type: 'customer', holder: 'No Cust' }))?.error ?? ''), 'customer licence without customer accepted')
+    expect((await issue({ type: 'personal', holder: 'X', maxDevices: 0 }))?.ok === false, 'zero devices accepted')
+    const l1 = await issue({ type: 'professional', customerId: cust, maxDevices: 2, expiresOn: future })
+    expect(l1?.ok && /^DDCC-LIC1\./.test(l1.key), `issue: ${JSON.stringify(l1)}`)
+    const ck = (await call('licences:check', { key: l1?.key })).data
+    expect(ck?.valid && ck.known && !ck.revoked && ck.payload?.holder === 'Omega Ltd' && ck.payload.ver === '2' && ck.payload.devices === 2, `check: ${JSON.stringify(ck)}`)
+    const parts = String(l1?.key).split('.')
+    const forged = `${parts[0]}.${Buffer.from(JSON.stringify({ ...ck?.payload, devices: 999 })).toString('base64url')}.${parts[2]}`
+    expect((await call('licences:check', { key: forged })).data?.valid === false, 'forged key accepted')
+    // The checker shipped with packages works offline with the public key.
+    const pem = (await call('licences:publicKey')).data?.pem
+    fs.mkdirSync(join(base, 'verifier'), { recursive: true })
+    fs.writeFileSync(join(base, 'verifier', 'public-key.pem'), pem ?? '')
+    fs.writeFileSync(join(base, 'verifier', 'verify-licence.js'), VERIFY_LICENCE_JS)
+    const { verifyLicence } = createRequire(join(base, 'verifier', 'x.js'))('./verify-licence.js')
+    expect(verifyLicence(l1?.key).ok === true && verifyLicence(forged).ok === false, 'offline checker wrong')
+    // Devices: two seats.
+    const act = async (deviceId: string): Promise<any> => (await call('licences:activate', { licenceId: l1?.id, deviceId, deviceName: deviceId })).data
+    const a1 = await act('PC-AAAA-1111')
+    const a2 = await act('PC-BBBB-2222')
+    expect(a1?.ok && a2?.ok && /^DDCC-ACT1\./.test(a1.token), `activations: ${JSON.stringify([a1, a2])}`)
+    expect((await act('PC-AAAA-1111'))?.token === a1?.token, 'same device took a second seat')
+    expect(/in use/.test((await act('PC-CCCC-3333'))?.error ?? ''), 'device limit not enforced')
+    expect((await act('bad id!'))?.ok === false, 'bad device id accepted')
+    expect(verifyLicence(l1?.key, { activation: a1?.token, deviceId: 'PC-AAAA-1111' }).ok && !verifyLicence(l1?.key, { activation: a1?.token, deviceId: 'PC-OTHER-9999' }).ok, 'activation check wrong')
+    let rows = (await call('licences:list', { productId: id })).data ?? []
+    const actRow = rows[0]?.activations?.find((a: any) => a.deviceId === 'PC-BBBB-2222')
+    expect((await call('licences:deactivate', { id: actRow?.id, confirm: false })).data?.ok === false, 'deactivated without confirmation')
+    expect((await call('licences:deactivate', { id: actRow?.id, confirm: true })).data?.ok && (await act('PC-CCCC-3333'))?.ok, 'freed seat not usable')
+    rows = (await call('licences:list', { productId: id })).data ?? []
+    expect(rows[0]?.activeDevices === 2 && rows[0].activations.length === 3, `history: ${JSON.stringify(rows[0]?.activations)}`)
+    // Revocation.
+    expect(/reason/.test((await call('licences:revoke', { id: l1?.id, reason: '', confirm: true })).data?.error ?? ''), 'revoked without reason')
+    expect((await call('licences:revoke', { id: l1?.id, reason: 'Refunded', confirm: true })).data?.ok, 'revoke failed')
+    expect((await call('licences:check', { key: l1?.key })).data?.revoked === true, 'revocation not shown')
+    expect(/revoked/.test((await act('PC-DDDD-4444'))?.error ?? ''), 'revoked licence activated')
+    const rl = (await call('licences:revocationList', { productId: id })).data
+    expect(rl?.ok && rl.count === 1 && verifyLicence(l1?.key, { revocationList: rl.list }).ok === false && /revoked/.test(verifyLicence(l1?.key, { revocationList: rl.list }).reason), 'revocation list not honoured offline')
+    // Expiry.
+    const l2 = await issue({ type: 'lifetime', holder: 'Life Time' })
+    expect(l2?.ok && (await call('licences:check', { key: l2.key })).data?.payload?.exp === null, 'lifetime licence wrong')
+    await prisma.productLicence.update({ where: { id: l2.id }, data: { expiresAt: new Date(Date.now() - 1000) } })
+    rows = (await call('licences:list', { productId: id })).data ?? []
+    expect(rows.find((r: any) => r.id === l2?.id)?.state === 'expired' && /expired/.test((await call('licences:activate', { licenceId: l2?.id, deviceId: 'PC-EEEE-5555' })).data?.error ?? ''), 'expired licence not handled')
+    expect(/licence\(s\) issued/.test((await call('products:remove', { id, confirm: true })).data?.error ?? ''), 'product with licences removed')
+    const audits = await prisma.auditLog.count({ where: { targetId: id, action: { startsWith: 'licence.' } } })
+    expect(audits >= 7, `audit entries: ${audits}`)
+    await call('auth:logout')
+    await call('auth:login', { mode: 'user', login: 'expiring', password: 'Us3r-Passw0rd!' })
+    expect(!(await call('licences:list', {})).ok && !(await call('licences:issue', { productId: id, type: 'personal', holder: 'Hack', maxDevices: 1 })).ok && !(await call('licences:publicKey')).ok, 'a user reached licences')
+  } finally {
+    await call('auth:logout')
+    fs.rmSync(base, { recursive: true, force: true })
+  }
+  console.log(`SMOKE_LICENCES ${failures.length ? 'issues' : 'ok'}`)
+  return failures
+}
+
 /** Phase 4 step 4: loading project data (SQL files, Prisma migrations) with preview and approval. */
 async function smokeTestProjectData(win: BrowserWindow): Promise<string[]> {
   const failures: string[] = []
@@ -9806,6 +9895,7 @@ async function smokeTestDatabase(win: BrowserWindow): Promise<string[]> {
   if (restarted.state === 'running' && want('ProductReview')) failures.push(...(await smokeTestProductReview(win)).map((f) => `product review: ${f}`))
   if (restarted.state === 'running' && want('ProductBrand')) failures.push(...(await smokeTestProductBrand(win)).map((f) => `product brand: ${f}`))
   if (restarted.state === 'running' && want('ProductPackage')) failures.push(...(await smokeTestProductPackage(win)).map((f) => `product package: ${f}`))
+  if (restarted.state === 'running' && want('Licences')) failures.push(...(await smokeTestLicences(win)).map((f) => `licences: ${f}`))
   if (restarted.state === 'running' && want('Computer')) failures.push(...(await smokeTestComputer(win)).map((f) => `computer: ${f}`))
   if (restarted.state === 'running' && want('OneClick')) failures.push(...(await smokeTestOneClick(win)).map((f) => `one-click setup: ${f}`))
   if (restarted.state === 'running' && want('Readiness')) failures.push(...(await smokeTestReadiness(win)).map((f) => `readiness: ${f}`))
@@ -9947,6 +10037,14 @@ function registerHandlers(): void {
   handle('products:startPackage', (req, { actor }) => startPackage(actor!, req))
   handle('products:packages', (req, { actor }) => listPackages(actor!, req))
   handle('products:showPackage', (req, { actor }) => showPackage(actor!, req))
+  handle('licences:list', (req, { actor }) => listLicences(actor!, req))
+  handle('licences:issue', (req, { actor }) => issueLicence(actor!, req))
+  handle('licences:activate', (req, { actor }) => activateLicence(actor!, req))
+  handle('licences:deactivate', (req, { actor }) => deactivateDevice(actor!, req))
+  handle('licences:revoke', (req, { actor }) => revokeLicence(actor!, req))
+  handle('licences:revocationList', (req, { actor }) => revocationList(actor!, req))
+  handle('licences:check', (req, { actor }) => checkLicence(actor!, req))
+  handle('licences:publicKey', (_req, { actor }) => licencePublicKey(actor!))
   handle('projects:scan', (req) => scanProject(req))
   handle('projects:add', (req, { actor }) => addProject(actor!, req))
   handle('projects:addParts', (req, { actor }) => addProjectFromParts(actor!, req))

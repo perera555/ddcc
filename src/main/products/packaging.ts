@@ -10,6 +10,8 @@ import { getPrisma } from '../database/client'
 import { scanFolder } from '../security/secret-scan'
 import { configPreview, productsRoot } from './branding'
 import { EXAMPLE, PRIVATE } from './review'
+import { existingPublicKeyPem } from './licences'
+import { VERIFY_LICENCE_JS } from '../../shared/licences'
 
 /**
  * Phase 14 step 3: the final customer package, only after approval. It is built from DDCC's copies of the
@@ -284,6 +286,8 @@ export async function startPackage(actor: Actor, req: { token?: unknown; confirm
       { name: 'config/branding.json', data: Buffer.from(JSON.stringify({ ...cfg.branding, logo: cfg.branding.logo ? `config/${cfg.branding.logo.replace(/-\d+(\.\w+)$/, '$1')}` : null }, null, 2)) },
       { name: 'config/settings.json', data: Buffer.from(JSON.stringify(cfg.settings, null, 2)) }
     ]
+    const pem = await existingPublicKeyPem()
+    if (pem) docs.push({ name: 'licence/public-key.pem', data: Buffer.from(pem) }, { name: 'licence/verify-licence.js', data: Buffer.from(VERIFY_LICENCE_JS) })
     if (cfg.branding.logo) {
       const src = join(productsRoot(), p.id, cfg.branding.logo)
       if (existsSync(src)) docs.push({ name: `config/${cfg.branding.logo.replace(/-\d+(\.\w+)$/, '$1')}`, data: readFileSync(src) })

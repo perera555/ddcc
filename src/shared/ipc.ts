@@ -247,6 +247,14 @@ export interface IpcContract {
   'products:startPackage': { request: { token: string; confirm: boolean; releaseNotes?: string; licenceText?: string }; response: { ok: true; file: string; bytes: number; sha256: string } | { ok: false; error: string } }
   'products:packages': { request: { id: string }; response: import('./products').PackageRow[] | null }
   'products:showPackage': { request: { id: string; file: string }; response: ActionResult }
+  'licences:list': { request: { productId?: string }; response: import('./licences').LicenceRow[] | null }
+  'licences:issue': { request: import('./licences').IssueLicenceInput; response: { ok: true; id: string; key: string } | { ok: false; error: string } }
+  'licences:activate': { request: { licenceId: string; deviceId: string; deviceName?: string }; response: { ok: true; token: string } | { ok: false; error: string } }
+  'licences:deactivate': { request: { id: string; confirm: boolean }; response: ActionResult }
+  'licences:revoke': { request: { id: string; reason: string; confirm: boolean }; response: ActionResult }
+  'licences:revocationList': { request: { productId: string }; response: { ok: true; list: string; count: number } | { ok: false; error: string } }
+  'licences:check': { request: { key: string }; response: import('./licences').LicenceCheck | null }
+  'licences:publicKey': { request: void; response: { ok: true; pem: string } | { ok: false; error: string } }
   'products:preview': { request: { id: string; customerId?: string }; response: import('./products').ProductConfigPreview | null }
   'projects:relations': { request: { projectId: string }; response: import('./relations').ProjectRelations | null }
   'projects:addApps': { request: { projectId: string; path: string; role?: string }; response: { ok: true; apps: string[] } | { ok: false; error: string } }
@@ -471,6 +479,14 @@ export const IPC_ACCESS: Readonly<Record<IpcChannel, Access>> = {
   'products:startPackage': 'admin',
   'products:packages': 'admin',
   'products:showPackage': 'admin',
+  'licences:list': 'admin',
+  'licences:issue': 'admin',
+  'licences:activate': 'admin',
+  'licences:deactivate': 'admin',
+  'licences:revoke': 'admin',
+  'licences:revocationList': 'admin',
+  'licences:check': 'admin',
+  'licences:publicKey': 'admin',
   'products:preview': 'admin',
   'projects:scan': { module: 'projects' },
   'projects:add': { module: 'projects' },

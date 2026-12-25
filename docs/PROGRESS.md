@@ -21,7 +21,8 @@ _Last updated: 2026-12-23_
 | 10 – Build centre | ✅ All 3 steps done (2026-12-24). Not yet tried with real Electron / Android / Flutter projects |
 | 5 – Multiple applications in one project | ✅ All 3 steps done (2026-12-24). Not yet tried with a real multi-repository project |
 | 14 – Commercial Product Studio | ✅ All 3 steps done (2026-12-24). Not yet tried with a real project's builds |
-| 15, 17 | ⬜ Not started |
+| 15 – Licences and marketplace | 🟡 Step 1 of 2 done (2026-12-25) |
+| 17 | ⬜ Not started |
 | 18 – Digital Marketing & Promotion Centre (added by the user 2026-12-20; to be done after the security steps) | ⬜ Planned |
 
 ### Setup assistant steps (small pieces) – customers should not have to install anything by hand
@@ -35,6 +36,13 @@ _Last updated: 2026-12-23_
 
 ### Layout (user request 2026-12-23: "use these parts separately, 3 tabs")
 The owner's three parts are the main tabs, each showing only its own pages: **Web manager** (Overview, Projects, Running apps, Databases, Websites, Security), **Setup** (Computers: System, Computers, Resources, Backups · Users & payments: Users, Plans, Payments) and **Marketing** (Phase 18 – the page says plainly that it is not built yet and lists what it will contain and its rules; no working controls). Switching parts returns to the page last open there. Project Details is in tabs (Overview & ready to run, Apps, Data & code, Version control, Publish online); apps are grouped under Admin panel / User app / Backend (and the other kinds) in Apps and Publish online. Smoke test "LAYOUT".
+
+### Phase 15 steps (small pieces) – product licences and marketplace
+Customer licensing for your own products, kept apart from DDCC's own users, plans and your administrator access.
+| # | Step | Status |
+|---|---|---|
+| 1 | Products › "Licences": personal, professional, business, trial (needs expiry, 30 days suggested), lifetime (no expiry), subscription (needs expiry) and customer-specific licences; holder, device limit, expiry, notes. Keys are signed with an Ed25519 key made once and kept encrypted (DPAPI; usable only on this computer/account – said if not) and checked offline by the product with the public key; every package now carries licence/public-key.pem and licence/verify-licence.js (works with Node.js 16+, checks key, device activation and revocation list). Device activation by the id the product shows: signed activation code, limit enforced, same device keeps its seat, deactivation frees it, history kept. Revocation needs a reason; a signed revocation list is offered – offline installations only learn of it when they receive the list (said plainly). "Check a key" tells genuine / changed / expired / revoked. Products with licences cannot be removed. Everything audit-logged. Migration `20270111000000_licences` | ✅ Done (2026-12-25) – smoke test "LICENCES" |
+| 2 | Marketplace administration: product versions, orders, manual bank-transfer payment approval (gateways optional), refunds, delivery of packages, customer support, documentation | ⬜ |
 
 ### Phase 14 steps (small pieces) – Commercial Product Studio
 Prepare selected projects for sale: product selection, analysis, credential detection, private configuration review, branding, customer configuration, production builds, installation packages, documentation, licence generation, third-party notices, release notes, packaging. Source files are never removed; final packaging needs approval.

@@ -96,6 +96,8 @@ export async function removeProduct(actor: Actor, req: { id?: unknown; confirm?:
   const prisma = getPrisma()
   const p = await prisma.product.findUnique({ where: { id: String(req?.id ?? '') } })
   if (!p) return { ok: false, error: 'Product not found.' }
+  const licences = await prisma.productLicence.count({ where: { productId: p.id } })
+  if (licences) return { ok: false, error: `This product has ${licences} licence(s) issued. They are business records and stay; the product cannot be removed.` }
   await prisma.product.delete({ where: { id: p.id } })
   await prisma.auditLog.create({ data: { actorId: actor.id, action: 'product.removed', targetType: 'Product', targetId: p.id, details: { name: p.name } } })
   return { ok: true }
