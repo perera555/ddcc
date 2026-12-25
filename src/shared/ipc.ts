@@ -257,6 +257,12 @@ export interface IpcContract {
   'licences:revocationList': { request: { productId: string }; response: { ok: true; list: string; count: number } | { ok: false; error: string } }
   'licences:check': { request: { key: string }; response: import('./licences').LicenceCheck | null }
   'licences:publicKey': { request: void; response: { ok: true; pem: string } | { ok: false; error: string } }
+  'traffic:sources': { request: void; response: import('./marketing').TrafficSourceRow[] }
+  'traffic:pickLog': { request: void; response: string | null }
+  'traffic:add': { request: import('./marketing').AddTrafficSourceInput; response: import('./marketing').TrafficSourceResult }
+  'traffic:test': { request: { id: string }; response: import('./marketing').TrafficSourceResult }
+  'traffic:remove': { request: { id: string; confirm: boolean }; response: ActionResult }
+  'traffic:report': { request: { id: string; days: number }; response: import('./marketing').TrafficResult }
   'market:summary': { request: void; response: import('./marketplace').MarketSummary | null }
   'market:orders': { request: { productId?: string; status?: string }; response: import('./marketplace').OrderRow[] | null }
   'market:createOrder': { request: import('./marketplace').OrderInput; response: { ok: true; id: string; number: string } | { ok: false; error: string } }
@@ -505,6 +511,12 @@ export const IPC_ACCESS: Readonly<Record<IpcChannel, Access>> = {
   'licences:revocationList': 'admin',
   'licences:check': 'admin',
   'licences:publicKey': 'admin',
+  'traffic:sources': 'admin',
+  'traffic:pickLog': 'admin',
+  'traffic:add': 'admin',
+  'traffic:test': 'admin',
+  'traffic:remove': 'admin',
+  'traffic:report': 'admin',
   'market:summary': 'admin',
   'market:orders': 'admin',
   'market:createOrder': 'admin',

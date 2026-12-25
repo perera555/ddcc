@@ -48,6 +48,7 @@ import { projectBuildPlan } from './build/compat'
 import { projectRelations } from './projects/relations'
 import { configPreview, logoData, pickLogo, productDetail, removeCustomer, saveBranding, saveCustomer, setLogo } from './products/branding'
 import { activateLicence, checkLicence, deactivateDevice, issueLicence, licencePublicKey, listLicences, revocationList, revokeLicence } from './products/licences'
+import { addTrafficSource, listTrafficSources, pickTrafficLog, removeTrafficSource, testTrafficSource, trafficReport } from './marketing/traffic'
 import { addRelease, addTicketMessage, approvePayment, cancelOrder, createOrder, createTicket, deliverOrder, listOrders, listReleases, listTickets, marketSummary, pickEvidence, refundOrder, saveDocs } from './products/marketplace'
 import { listPackages, preparePackage, showPackage, startPackage } from './products/packaging'
 import { listProducts, productReview, removeProduct, reviewProduct, saveProduct } from './products/products'
@@ -5894,7 +5895,7 @@ async function smokeTestLayout(win: BrowserWindow): Promise<string[]> {
     await js(`document.querySelector('[data-testid=part-tab-marketing]').click()`)
     await sleep(500)
     const mk: string = await js(`document.querySelector('[data-testid=marketing-status]')?.textContent ?? ''`)
-    expect(/Not built yet/.test(mk) && (await js(`document.querySelectorAll('[data-testid=marketing-panel] button, [data-testid=marketing-panel] input').length`)) === 0, `marketing page wrong: ${mk}`)
+    expect(/Step 1 is ready/.test(mk) && /not built yet/.test(mk) && (await js(`!!document.querySelector('[data-testid=traffic-panel]')`)), `marketing page wrong: ${mk}`)
     await screenshot(win, 'parts-marketing')
     // Going back to Setup returns to the page last open there; a hidden page button still opens its part.
     await js(`[...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'Payments').click()`)
@@ -7870,6 +7871,172 @@ async function smokeTestAdminRoles(win: BrowserWindow): Promise<string[]> {
     await call('auth:logout').catch(() => undefined)
   }
   console.log(`SMOKE_ADMINROLES ${failures.length ? 'issues' : 'ok'}`)
+  return failures
+}
+
+/** Phase 18 step 1: visitor numbers from an access log, Plausible and Matomo (local stand-in servers). */
+async function smokeTestTraffic(win: BrowserWindow): Promise<string[]> {
+  const failures: string[] = []
+  const call = (channel: string, req?: unknown): Promise<any> =>
+    win.webContents.executeJavaScript(`window.ddcc.invoke(${JSON.stringify(channel)}, ${JSON.stringify(req ?? null)})`)
+  const expect = (cond: boolean, msg: string): void => {
+    if (!cond) failures.push(msg)
+  }
+  const fs = await import('node:fs')
+  const http = await import('node:http')
+  const { tmpdir } = await import('node:os')
+  const { getPrisma } = await import('./database/client')
+  const prisma = getPrisma()
+  const base = join(tmpdir(), `ddcc-traffic-${process.pid}`)
+  fs.rmSync(base, { recursive: true, force: true })
+  fs.mkdirSync(base, { recursive: true })
+  const MON = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
+  const stamp = (d: Date): string => `${String(d.getUTCDate()).padStart(2, '0')}/${MON[d.getUTCMonth()]}/${d.getUTCFullYear()}:${String(d.getUTCHours()).padStart(2, '0')}:00:00 +0000`
+  const today = new Date()
+  today.setUTCHours(1, 0, 0, 0)
+  const yday = new Date(today.getTime() - 86400000)
+  const old = new Date(today.getTime() - 60 * 86400000)
+  const UA = 'Mozilla/5.0 (Windows NT 10.0) Chrome/130'
+  const line = (ip: string, d: Date, m: string, path: string, code: number, ref = '-', ua = UA): string => `${ip} - - [${stamp(d)}] "${m} ${path} HTTP/1.1" ${code} 512 "${ref}" "${ua}"`
+  fs.writeFileSync(
+    join(base, 'access.log'),
+    [
+      line('1.1.1.1', yday, 'GET', '/', 200, 'https://www.facebook.com/'),
+      line('1.1.1.1', yday, 'GET', '/pricing?x=1', 200),
+      line('2.2.2.2', yday, 'GET', '/', 200, 'https://www.google.com/search'),
+      line('1.1.1.1', today, 'GET', '/', 200, 'https://www.facebook.com/'),
+      line('3.3.3.3', today, 'GET', '/', 304),
+      line('3.3.3.3', today, 'GET', '/style.css', 200),
+      line('4.4.4.4', today, 'GET', '/', 200, '-', 'Googlebot/2.1'),
+      line('5.5.5.5', today, 'GET', '/missing', 404),
+      line('6.6.6.6', today, 'POST', '/contact', 200),
+      line('7.7.7.7', old, 'GET', '/', 200),
+      'garbage line'
+    ].join('\n') + '\n'
+  )
+  fs.writeFileSync(join(base, 'notes.txt'), 'hello\nthis is not a log\n')
+  const PKEY = 'plausible-key-ABCDEFGHIJ1234'
+  const MKEY = 'matomo0123456789abcdef0123456789'
+  let matomoUrlHadToken = false
+  const days30: string[] = []
+  for (let i = 29; i >= 0; i--) days30.push(new Date(Date.now() - i * 86400000).toISOString().slice(0, 10))
+  const server = http.createServer((req, res) => {
+    const u = new URL(req.url ?? '/', 'http://x')
+    const send = (code: number, body: unknown): void => {
+      res.writeHead(code, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify(body))
+    }
+    if (u.pathname.startsWith('/api/v1/stats/')) {
+      if (req.headers.authorization !== `Bearer ${PKEY}` || u.searchParams.get('site_id') !== 'shop.example.com') return send(401, { error: 'Invalid API key' })
+      const what = u.pathname.split('/').pop()
+      if (what === 'aggregate') return send(200, { results: { visitors: { value: 120 }, pageviews: { value: 300 } } })
+      if (what === 'timeseries') return send(200, { results: days30.map((d, i) => ({ date: d, visitors: i, pageviews: i * 2 })) })
+      if (what === 'breakdown') return send(200, { results: u.searchParams.get('property') === 'event:page' ? [{ page: '/', visitors: 90 }] : [{ source: 'Facebook', visitors: 40 }] })
+      return send(404, {})
+    }
+    if (u.pathname === '/matomo/index.php' && req.method === 'POST') {
+      if (u.search.includes(MKEY)) matomoUrlHadToken = true
+      let body = ''
+      req.on('data', (c) => (body += c))
+      req.on('end', () => {
+        const q = new URLSearchParams(body)
+        if (q.get('token_auth') !== MKEY) return send(200, { result: 'error', message: 'You must be logged in to access this functionality.' })
+        const m = q.get('method')
+        if (m === 'SitesManager.getSiteFromId') return q.get('idSite') === '3' ? send(200, [{ idsite: '3', name: 'Shop' }]) : send(200, { result: 'error', message: 'An unexpected website was found.' })
+        if (m === 'VisitsSummary.get') return send(200, Object.fromEntries(days30.map((d) => [d, d === days30[29] ? { nb_visits: 7 } : []])))
+        if (m === 'Actions.get') return send(200, Object.fromEntries(days30.map((d) => [d, d === days30[29] ? { nb_pageviews: 11 } : []])))
+        if (m === 'Actions.getPageUrls') return send(200, [{ label: '/index', nb_hits: 11, nb_visits: 7 }])
+        if (m === 'Referrers.getAll') return send(200, [{ label: 'linkedin.com', nb_visits: 4 }])
+        return send(200, { result: 'error', message: 'unknown method' })
+      })
+      return
+    }
+    send(404, {})
+  })
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()))
+  const port = (server.address() as { port: number }).port
+  const origin = `http://127.0.0.1:${port}`
+  try {
+    await call('auth:logout')
+    expect(!(await call('traffic:sources')).ok, 'traffic sources open while signed out')
+    await call('auth:login', { mode: 'user', login: 'expiring', password: 'Us3r-Passw0rd!' })
+    expect(!(await call('traffic:sources')).ok && !(await call('traffic:add', { kind: 'ACCESS_LOG', logPath: join(base, 'access.log') })).ok, 'normal user reached visitor tracking')
+    await call('auth:logout')
+    await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+
+    // Access log
+    const notLog = (await call('traffic:add', { kind: 'ACCESS_LOG', logPath: join(base, 'notes.txt') })).data
+    expect(notLog?.ok === false && /does not look like/.test(notLog.error), `non-log accepted: ${JSON.stringify(notLog)}`)
+    expect((await call('traffic:add', { kind: 'ACCESS_LOG', logPath: 'access.log' })).data?.ok === false, 'relative log path accepted')
+    const logSrc = (await call('traffic:add', { kind: 'ACCESS_LOG', logPath: join(base, 'access.log'), label: 'Shop log' })).data
+    expect(logSrc?.ok === true, `log source refused: ${JSON.stringify(logSrc)}`)
+    const lr = (await call('traffic:report', { id: logSrc?.source?.id, days: 7 })).data
+    const rep = lr?.report
+    expect(lr?.ok === true && rep.totals.pageviews === 5 && rep.totals.visitors === 3, `log totals wrong: ${JSON.stringify(rep?.totals)}`)
+    expect(rep?.series?.length === 7 && rep.series[6].pageviews === 2 && rep.series[5].pageviews === 3 && rep.series[5].visitors === 2, `log series wrong: ${JSON.stringify(rep?.series?.slice(-2))}`)
+    expect(rep?.topPages?.[0]?.name === '/' && rep.topPages[0].count === 4 && rep.topPages.some((p: any) => p.name === '/pricing'), `top pages wrong: ${JSON.stringify(rep?.topPages)}`)
+    expect(rep?.referrers?.[0]?.name === 'www.facebook.com' && rep.referrers[0].count === 2, `referrers wrong: ${JSON.stringify(rep?.referrers)}`)
+    expect((await call('traffic:report', { id: logSrc?.source?.id, days: 5 })).data?.ok === false, 'odd day count accepted')
+
+    // Plausible
+    expect((await call('traffic:add', { kind: 'PLAUSIBLE', baseUrl: 'http://example.com', siteRef: 'shop.example.com', token: PKEY })).data?.ok === false, 'plain http to another computer accepted')
+    expect((await call('traffic:add', { kind: 'PLAUSIBLE', baseUrl: `http://user:pw@127.0.0.1:${port}`, siteRef: 'shop.example.com', token: PKEY })).data?.ok === false, 'address with password accepted')
+    const before = await prisma.trafficSource.count()
+    const wrongKey = (await call('traffic:add', { kind: 'PLAUSIBLE', baseUrl: origin, siteRef: 'shop.example.com', token: 'wrong-key-1234567890' })).data
+    expect(wrongKey?.ok === false && /refused/.test(wrongKey.error) && (await prisma.trafficSource.count()) === before, `wrong key saved or unclear: ${JSON.stringify(wrongKey)}`)
+    const pl = (await call('traffic:add', { kind: 'PLAUSIBLE', baseUrl: origin + '/', siteRef: 'shop.example.com', token: `  ${PKEY}  ` })).data
+    expect(pl?.ok === true && pl.source.tokenHint === '…1234' && pl.source.baseUrl === origin, `plausible refused: ${JSON.stringify(pl)}`)
+    const pr = (await call('traffic:report', { id: pl?.source?.id, days: 30 })).data?.report
+    expect(pr?.totals?.visitors === 120 && pr.totals.pageviews === 300 && pr.series.length === 30 && pr.series[29].visitors === 29, `plausible report wrong: ${JSON.stringify(pr?.totals)}`)
+    expect(pr?.topPages?.[0]?.name === '/' && pr.referrers?.[0]?.name === 'Facebook', 'plausible breakdowns wrong')
+
+    // Matomo: token only in the POST body
+    const badSite = (await call('traffic:add', { kind: 'MATOMO', baseUrl: `${origin}/matomo`, siteRef: '9', token: MKEY })).data
+    expect(badSite?.ok === false && /unexpected website/.test(badSite.error), `wrong Matomo site accepted: ${JSON.stringify(badSite)}`)
+    const mt = (await call('traffic:add', { kind: 'MATOMO', baseUrl: `${origin}/matomo`, siteRef: '3', token: MKEY })).data
+    expect(mt?.ok === true, `matomo refused: ${JSON.stringify(mt)}`)
+    const mr = (await call('traffic:report', { id: mt?.source?.id, days: 30 })).data?.report
+    expect(mr?.totals?.visitors === 7 && mr.totals.pageviews === 11 && mr.series[29].visitors === 7 && mr.series[0].visitors === 0, `matomo report wrong: ${JSON.stringify(mr?.totals)}`)
+    expect(mr?.topPages?.[0]?.name === '/index' && mr.referrers?.[0]?.name === 'linkedin.com', 'matomo breakdowns wrong')
+    expect(!matomoUrlHadToken, 'Matomo token was put in the address')
+
+    // Keys never leave the backend and are stored encrypted.
+    const list = await call('traffic:sources')
+    const listText = JSON.stringify(list)
+    expect(list.ok && list.data.length === 3 && !listText.includes(PKEY) && !listText.includes(MKEY), 'source list leaks a key')
+    const secrets = await prisma.secret.findMany({ where: { scope: 'marketing' } })
+    expect(secrets.length === 2 && secrets.every((x) => !Buffer.from(x.encryptedValue).toString('latin1').includes(PKEY.slice(0, 12)) && !Buffer.from(x.encryptedValue).toString('latin1').includes(MKEY.slice(0, 12))), 'keys stored in plain text')
+
+    // Check and remove
+    expect((await call('traffic:test', { id: pl?.source?.id })).data?.ok === true, 'check failed')
+    expect((await call('traffic:remove', { id: pl?.source?.id })).data?.ok === false, 'removed without confirmation')
+    expect((await call('traffic:remove', { id: pl?.source?.id, confirm: true })).data?.ok === true, 'remove failed')
+    expect((await prisma.secret.count({ where: { scope: 'marketing' } })) === 1, 'removed source left its key behind')
+    expect(fs.existsSync(join(base, 'access.log')), 'log file touched')
+    const acts = (await prisma.auditLog.findMany({ where: { action: { startsWith: 'marketing.' } } })).map((a) => a.action)
+    for (const a of ['marketing.sourceAdded', 'marketing.sourceTested', 'marketing.sourceRemoved']) expect(acts.includes(a), `audit missing ${a}`)
+
+    // UI
+    await win.webContents.reload()
+    let shown = false
+    for (let i = 0; i < 240 && !shown; i++) {
+      await new Promise((r) => setTimeout(r, 250))
+      shown = await win.webContents.executeJavaScript(`(() => {
+        const t = document.querySelector('[data-testid=part-tabs]:not(.hidden) [data-testid=part-tab-marketing]');
+        if (t && !document.querySelector('[data-testid=traffic-panel]')) t.click();
+        return !!document.querySelector('[data-testid=traffic-report] [data-testid=traffic-total-visitors]');
+      })()`)
+    }
+    expect(shown, 'marketing page did not show a visitor report')
+    await screenshot(win, 'marketing-traffic')
+  } catch (e) {
+    failures.push(`threw: ${(e as Error).message}`)
+  } finally {
+    server.close()
+    await call('auth:logout').catch(() => undefined)
+    fs.rmSync(base, { recursive: true, force: true })
+  }
+  console.log(`SMOKE_TRAFFIC ${failures.length ? 'issues' : 'ok'}`)
   return failures
 }
 
@@ -10089,6 +10256,7 @@ async function smokeTestDatabase(win: BrowserWindow): Promise<string[]> {
   if (restarted.state === 'running' && want('Licences')) failures.push(...(await smokeTestLicences(win)).map((f) => `licences: ${f}`))
   if (restarted.state === 'running' && want('Marketplace')) failures.push(...(await smokeTestMarketplace(win)).map((f) => `marketplace: ${f}`))
   if (restarted.state === 'running' && want('AdminRoles')) failures.push(...(await smokeTestAdminRoles(win)).map((f) => `admin roles: ${f}`))
+  if (restarted.state === 'running' && want('Traffic')) failures.push(...(await smokeTestTraffic(win)).map((f) => `traffic: ${f}`))
   if (restarted.state === 'running' && want('Computer')) failures.push(...(await smokeTestComputer(win)).map((f) => `computer: ${f}`))
   if (restarted.state === 'running' && want('OneClick')) failures.push(...(await smokeTestOneClick(win)).map((f) => `one-click setup: ${f}`))
   if (restarted.state === 'running' && want('Readiness')) failures.push(...(await smokeTestReadiness(win)).map((f) => `readiness: ${f}`))
@@ -10240,6 +10408,12 @@ function registerHandlers(): void {
   handle('licences:revocationList', (req, { actor }) => revocationList(actor!, req))
   handle('licences:check', (req, { actor }) => checkLicence(actor!, req))
   handle('licences:publicKey', (_req, { actor }) => licencePublicKey(actor!))
+  handle('traffic:sources', () => listTrafficSources())
+  handle('traffic:pickLog', (_req, { event }) => pickTrafficLog(event.sender))
+  handle('traffic:add', (req, { actor }) => addTrafficSource(actor!, req))
+  handle('traffic:test', (req, { actor }) => testTrafficSource(actor!, req))
+  handle('traffic:remove', (req, { actor }) => removeTrafficSource(actor!, req))
+  handle('traffic:report', (req) => trafficReport(req))
   handle('market:summary', (_req, { actor }) => marketSummary(actor!))
   handle('market:orders', (req, { actor }) => listOrders(actor!, req))
   handle('market:createOrder', (req, { actor }) => createOrder(actor!, req))

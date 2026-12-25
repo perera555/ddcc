@@ -480,6 +480,7 @@ model Secret {
   database          ProjectDatabase?
   hostingConnection HostingConnection?
   deployServer      DeployServer?
+  trafficSource     TrafficSource?
 
   @@unique([scope, name])
 }
@@ -921,4 +922,23 @@ model SupportTicket {
   updatedAt  DateTime         @updatedAt
 
   @@index([productId, status])
+}
+
+/// Phase 18 step 1: where real visitor numbers come from. Keys are stored encrypted in Secret; a log file is only read.
+model TrafficSource {
+  id            String    @id @default(cuid())
+  /// ACCESS_LOG, PLAUSIBLE, MATOMO
+  kind          String
+  label         String
+  baseUrl       String?
+  siteRef       String?
+  logPath       String?
+  tokenHint     String?
+  secretId      String?   @unique
+  secret        Secret?   @relation(fields: [secretId], references: [id])
+  lastCheckedAt DateTime?
+  lastError     String?
+  createdById   String?
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
 }

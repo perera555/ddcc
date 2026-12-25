@@ -206,7 +206,21 @@ Online payment gateways are not built in (optional).
 
 ## Part 3 – Marketing
 
-Planned (Phase 18), not built yet. When it comes, it will show only real data from connected platforms, never spend money or publish without your approval, and never store social media passwords in plain text.
+### 3.1 Website visitors (ready)
+**Marketing › Website visitors**. Shows real visitor numbers for your websites, so you can see whether promotion works.
+
+1. Click **Add visitor source** and choose one:
+   - **Web server access log (file):** click **Browse…** and pick the access log your Apache or nginx server writes. DDCC only reads it. Free, nothing leaves this computer.
+   - **Plausible Analytics:** your Plausible address (https://plausible.io or your own), the site domain, and a **Stats API key** (Plausible › Account settings › API keys).
+   - **Matomo:** your Matomo address, the site ID number, and an **auth token** (Matomo › Personal › Security › Auth tokens; read access is enough).
+2. Click **Check and save**. DDCC asks the source for real data first; if it does not answer correctly, nothing is saved and the reason is shown.
+3. Pick a source and **Last 7 / 30 / 90 days**: visitors, page views, visitors per day (hover a bar, or **Show as table**), top pages and where visitors came from.
+4. **Check** tests a source again; **Remove** deletes it and its stored key from DDCC (the log file and your analytics account are not touched).
+
+Good to know: "visitors" means slightly different things per tool, and the page says which. From a log file it is approximate (one IP address with one browser). Keys are stored encrypted on this computer and never shown again; a key saved on another computer must be entered again here. Plain http:// is allowed only for an analytics server on this computer.
+
+### 3.2 Coming next (not built yet)
+Social accounts on all major platforms (up to 10 accounts each, official sign-in only), posts with approval, campaigns with free promotion for customers you choose, and paid adverts only after your approval with the cost shown first. DDCC never spends money or publishes without your approval and never stores social media passwords.
 
 ---
 

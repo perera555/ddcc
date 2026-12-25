@@ -148,16 +148,12 @@ Every result must come from a real check; external tools are reported as working
 Rules from the user's plan: official platform APIs only, following each platform's policies; nothing is published, no bulk message sent, no advert launched and no money spent without administrator approval, with the cost shown first; no promise of free boosting; social logins via official OAuth with tokens encrypted (never passwords); only real data from connected platforms or configured tracking; paid or external services (AI, advert platforms, API subscriptions) clearly marked; free/local tools preferred.
 | # | Step | Status |
 |---|---|---|
-| 1 | Products to promote: pick DDCC projects/websites; collect name, description, features, logo, screenshots automatically | ⬜ |
-| 2 | Campaigns: name, product, audience, platform, content, schedule, budget, status; campaign calendar | ⬜ |
-| 3 | Content studio: posts, captions, hashtags, descriptions, emails, video scripts, launch and offer texts, several languages; edit and approve (AI provider optional and marked as paid/external) | ⬜ |
-| 4 | Graphics: posters, banners, social images and screenshots from templates with local tools; brand templates | ⬜ |
-| 5 | Website marketing checks: SEO (titles, descriptions), sitemap, robots.txt, indexing hints, social sharing previews | ⬜ |
-| 6 | Social accounts via official APIs (Facebook, Instagram, LinkedIn, YouTube, X, TikTok, Pinterest, WhatsApp Business), each verified; limits and paid tiers shown | ⬜ |
-| 7 | Scheduling and publishing after approval | ⬜ |
-| 8 | Analytics: Google Analytics, Search Console, platform insights; central marketing dashboard with real data only | ⬜ |
-| 9 | Paid adverts (Meta, Google, TikTok, LinkedIn): prepare campaigns, audiences, budgets; launch or raise budgets only after approval with costs shown; results (impressions, reach, clicks, conversions, spend, cost per result) | ⬜ |
-| 10 | Product launch workflow (select project → selling points → content → graphics → campaigns → landing page → schedule → approve → monitor → recommendations) | ⬜ |
+| 1 | Website visitors: real numbers from a web server access log (read only), Plausible or Matomo; each source checked before saving; keys encrypted; visitors, page views, per-day chart and table, top pages, where visitors came from | ✅ 2026-12-25 – smoke "TRAFFIC" (local stand-in servers for Plausible/Matomo; real accounts checked when the user connects them) |
+| 2 | Social accounts via official sign-in (Facebook, Instagram, LinkedIn, YouTube, X, TikTok, Pinterest, WhatsApp Business, Threads), up to 10 accounts per platform, each verified; paid or limited APIs marked; step-by-step developer-app instructions | ⬜ |
+| 3 | Content and posts: posts, captions, hashtags, emails, scripts, several languages; schedule; publish only after approval (copy-and-post-yourself where a platform is not approved) | ⬜ |
+| 4 | Campaigns: product, audience, platforms, content, schedule, calendar; free promotion for customers the administrator chooses (per-customer allowance, maximum number of customers, backend-enforced, never charged); paid adverts/boosts prepared with cost shown, launched only after approval | ⬜ |
+| 5 | Marketing reports: real numbers from connected platforms and visitor sources; Google Analytics / Search Console | ⬜ |
+| 6 | Products to promote, graphics from templates, website marketing checks (SEO, sitemap, robots.txt, sharing previews), product launch workflow | ⬜ |
 
 ### Phase 4 steps (small pieces)
 | # | Step | Status |
