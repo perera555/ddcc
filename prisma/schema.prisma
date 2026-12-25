@@ -778,6 +778,11 @@ model Product {
   updatedAt   DateTime  @updatedAt
   customers   ProductCustomer[]
   licences    ProductLicence[]
+  /// Phase 15 step 2: user guide (Markdown) shipped as USER-GUIDE.md
+  docs        String?
+  releases    ProductRelease[]
+  orders      ProductOrder[]
+  tickets     SupportTicket[]
 
   @@index([projectId])
 }
@@ -797,6 +802,8 @@ model ProductCustomer {
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
   licences  ProductLicence[]
+  orders    ProductOrder[]
+  tickets   SupportTicket[]
 
   @@unique([productId, name])
 }
@@ -837,4 +844,81 @@ model LicenceActivation {
   deactivatedAt DateTime?
 
   @@index([licenceId])
+}
+
+/// Phase 15 step 2: a released version of a product (recorded when packaged, or by hand).
+model ProductRelease {
+  id        String   @id @default(cuid())
+  productId String
+  product   Product  @relation(fields: [productId], references: [id], onDelete: Restrict)
+  version   String
+  notes     String?
+  createdAt DateTime @default(now())
+
+  @@unique([productId, version])
+}
+
+/// Phase 15 step 2: an order for a product. DDCC records payments and refunds; it never moves money.
+model ProductOrder {
+  id            String           @id @default(cuid())
+  number        String           @unique
+  productId     String
+  product       Product          @relation(fields: [productId], references: [id], onDelete: Restrict)
+  customerId    String
+  customer      ProductCustomer  @relation(fields: [customerId], references: [id], onDelete: Restrict)
+  licenceType   String
+  devices       Int
+  expiresOn     String?
+  amount        Decimal          @db.Decimal(12, 2)
+  currency      String
+  /// pending, paid, refunded, cancelled
+  status        String           @default("pending")
+  /// bank-transfer, cash, other, free
+  method        String           @default("bank-transfer")
+  reference     String?
+  evidenceFile  String?
+  approvedById  String?
+  approvedAt    DateTime?
+  licenceId     String?
+  refundAmount  Decimal?         @db.Decimal(12, 2)
+  refundReason  String?
+  refundedAt    DateTime?
+  notes         String?
+  createdById   String?
+  createdAt     DateTime         @default(now())
+  deliveries    OrderDelivery[]
+
+  @@index([productId])
+  @@index([status])
+}
+
+/// Phase 15 step 2: a package handed to the customer of an order (copied out by DDCC, with its checksum).
+model OrderDelivery {
+  id          String       @id @default(cuid())
+  orderId     String
+  order       ProductOrder @relation(fields: [orderId], references: [id], onDelete: Restrict)
+  packageFile String
+  sha256      String?
+  destination String
+  createdById String?
+  createdAt   DateTime     @default(now())
+}
+
+/// Phase 15 step 2: customer support request with its messages.
+model SupportTicket {
+  id         String           @id @default(cuid())
+  productId  String
+  product    Product          @relation(fields: [productId], references: [id], onDelete: Restrict)
+  customerId String?
+  customer   ProductCustomer? @relation(fields: [customerId], references: [id], onDelete: SetNull)
+  orderId    String?
+  subject    String
+  /// open, answered, closed
+  status     String           @default("open")
+  /// [{ at, from: "customer" | "you", text }]
+  messages   Json
+  createdAt  DateTime         @default(now())
+  updatedAt  DateTime         @updatedAt
+
+  @@index([productId, status])
 }

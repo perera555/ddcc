@@ -46,6 +46,7 @@ import { projectBuildPlan } from './build/compat'
 import { projectRelations } from './projects/relations'
 import { configPreview, logoData, pickLogo, productDetail, removeCustomer, saveBranding, saveCustomer, setLogo } from './products/branding'
 import { activateLicence, checkLicence, deactivateDevice, issueLicence, licencePublicKey, listLicences, revocationList, revokeLicence } from './products/licences'
+import { addRelease, addTicketMessage, approvePayment, cancelOrder, createOrder, createTicket, deliverOrder, listOrders, listReleases, listTickets, marketSummary, pickEvidence, refundOrder, saveDocs } from './products/marketplace'
 import { listPackages, preparePackage, showPackage, startPackage } from './products/packaging'
 import { listProducts, productReview, removeProduct, reviewProduct, saveProduct } from './products/products'
 import { buildAll, buildHistory, openBuild, removeBuild, removeOlderBuilds, startBuild } from './build/builds'
@@ -7682,6 +7683,113 @@ async function smokeTestLicences(win: BrowserWindow): Promise<string[]> {
   return failures
 }
 
+/** Phase 15 step 2: marketplace – orders, manual payment approval, refunds, deliveries, support, releases. */
+async function smokeTestMarketplace(win: BrowserWindow): Promise<string[]> {
+  const failures: string[] = []
+  const call = (channel: string, req?: unknown): Promise<any> =>
+    win.webContents.executeJavaScript(`window.ddcc.invoke(${JSON.stringify(channel)}, ${JSON.stringify(req ?? null)})`)
+  const expect = (cond: boolean, msg: string): void => {
+    if (!cond) failures.push(msg)
+  }
+  const fs = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { paths } = await import('./core/paths')
+  const { productsRoot } = await import('./products/branding')
+  const base = join(tmpdir(), `ddcc-market-${process.pid}`)
+  fs.rmSync(base, { recursive: true, force: true })
+  fs.mkdirSync(join(base, 'app'), { recursive: true })
+  fs.mkdirSync(join(base, 'out'), { recursive: true })
+  fs.writeFileSync(join(base, 'app', 'package.json'), JSON.stringify({ name: 'mktapp', scripts: { start: 'node s.js' } }))
+  fs.writeFileSync(join(base, 'slip.pdf'), '%PDF-1.4\n% test slip\n')
+  fs.writeFileSync(join(base, 'slip.txt'), 'not a slip')
+  let id = ''
+  try {
+    await call('auth:logout')
+    await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+    const projectId = (await call('projects:add', { path: join(base, 'app'), name: 'Mkt App' })).data?.id
+    const appId = (await call('projects:detail', { id: projectId })).data?.apps?.[0]?.id
+    id = (await call('products:save', { projectId, name: 'Mkt Pro', version: '1.5.0', appIds: [appId] })).data?.id
+    const other = (await call('products:save', { projectId, name: 'Other Prod', version: '1.0.0', appIds: [appId] })).data?.id
+    const sigma = (await call('products:saveCustomer', { productId: id, name: 'Sigma Co', branding: {}, values: {} })).data?.id
+    await call('products:saveCustomer', { productId: id, name: 'Tau Co', branding: {}, values: {} })
+    const foreign = (await call('products:saveCustomer', { productId: other, name: 'Foreign Co', branding: {}, values: {} })).data?.id
+    const order = async (req: any): Promise<any> => (await call('market:createOrder', { productId: id, customerId: sigma, licenceType: 'business', devices: 5, amount: '149.50', currency: 'LKR', method: 'bank-transfer', ...req })).data
+    expect((await order({ amount: 'abc' }))?.ok === false, 'bad amount accepted')
+    expect((await order({ currency: 'rupees' }))?.ok === false, 'bad currency accepted')
+    expect((await order({ method: 'free', amount: '10' }))?.ok === false, 'paid free order accepted')
+    expect((await order({ amount: '0' }))?.ok === false, 'zero bank order accepted')
+    expect((await order({ customerId: foreign }))?.ok === false, "another product's customer accepted")
+    const o1 = await order({})
+    expect(o1?.ok && /^ORD-\d{8}-[0-9A-F]{6}$/.test(o1.number), `order: ${JSON.stringify(o1)}`)
+    const o2 = await order({ amount: '20' })
+    const ap = async (req: any): Promise<any> => (await call('market:approvePayment', { id: o1?.id, confirm: true, ...req })).data
+    expect((await ap({ confirm: false, reference: 'BOC-123' }))?.ok === false, 'approved without confirmation')
+    expect(/bank reference/.test((await ap({}))?.error ?? ''), 'approved without reference')
+    expect(/PDF, PNG or JPG/.test((await ap({ reference: 'BOC-123', evidencePath: join(base, 'slip.txt') }))?.error ?? ''), 'bad slip accepted')
+    const okPay = await ap({ reference: 'BOC-123', evidencePath: join(base, 'slip.pdf'), issueLicence: true })
+    expect(okPay?.ok && /^DDCC-LIC1\./.test(okPay.licenceKey ?? ''), `approve: ${JSON.stringify(okPay)}`)
+    expect((await ap({ reference: 'BOC-123' }))?.ok === false, 'approved twice')
+    let rows = (await call('market:orders', {})).data ?? []
+    const r1 = rows.find((r: any) => r.id === o1?.id)
+    expect(r1?.status === 'paid' && r1.hasEvidence && !!r1.licenceId && r1.amount === '149.50', `paid row: ${JSON.stringify(r1)}`)
+    expect(fs.readdirSync(join(paths.paymentEvidence, 'marketplace')).some((f) => f.startsWith(o1?.number)), 'slip not kept')
+    const lic = ((await call('licences:list', { productId: id })).data ?? []).find((l: any) => l.id === r1?.licenceId)
+    expect(lic?.holder === 'Sigma Co' && lic.maxDevices === 5 && lic.type === 'business', `licence: ${JSON.stringify(lic)}`)
+    // Delivery.
+    const pk = join(productsRoot(), id, 'packages')
+    fs.mkdirSync(pk, { recursive: true })
+    fs.writeFileSync(join(pk, 'Mkt-Pro-1.5.0-Sigma-Co-20261225-101010.zip'), 'zipdata')
+    fs.writeFileSync(join(pk, 'Mkt-Pro-1.5.0-Sigma-Co-20261225-101010.zip.sha256'), 'abc123  Mkt-Pro-1.5.0-Sigma-Co-20261225-101010.zip\n')
+    fs.writeFileSync(join(pk, 'Mkt-Pro-1.5.0-Tau-Co-20261225-101010.zip'), 'zipdata')
+    const dl = async (req: any): Promise<any> => (await call('market:deliver', { id: o1?.id, packageFile: 'Mkt-Pro-1.5.0-Sigma-Co-20261225-101010.zip', destFolder: join(base, 'out'), ...req })).data
+    expect(/after the payment/.test((await dl({ id: o2?.id }))?.error ?? ''), 'unpaid order delivered')
+    expect(/another customer/.test((await dl({ packageFile: 'Mkt-Pro-1.5.0-Tau-Co-20261225-101010.zip' }))?.error ?? ''), "another customer's package delivered")
+    expect(/outside DDCC/.test((await dl({ destFolder: paths.root }))?.error ?? ''), 'delivered into DDCC data')
+    const d1 = await dl({})
+    expect(d1?.ok && fs.readFileSync(join(base, 'out', 'Mkt-Pro-1.5.0-Sigma-Co-20261225-101010.zip'), 'utf8') === 'zipdata' && fs.existsSync(join(base, 'out', 'Mkt-Pro-1.5.0-Sigma-Co-20261225-101010.zip.sha256')), `deliver: ${JSON.stringify(d1)}`)
+    expect(/already exists/.test((await dl({}))?.error ?? ''), 'delivery overwrote a file')
+    // Refund.
+    const rf = async (req: any): Promise<any> => (await call('market:refund', { id: o1?.id, confirm: true, amount: '50', reason: 'Partly unused', revokeLicence: true, ...req })).data
+    expect((await rf({ amount: '200' }))?.ok === false, 'refund above payment accepted')
+    expect((await rf({ reason: '' }))?.ok === false, 'refund without reason accepted')
+    expect((await rf({}))?.ok, 'refund failed')
+    expect(((await call('licences:list', { productId: id })).data ?? []).find((l: any) => l.id === r1?.licenceId)?.state === 'revoked', 'licence not revoked on refund')
+    expect((await call('market:cancelOrder', { id: o1?.id, confirm: true })).data?.ok === false, 'refunded order cancelled')
+    expect((await call('market:cancelOrder', { id: o2?.id, confirm: true })).data?.ok, 'pending order not cancelled')
+    const free = await order({ method: 'free', amount: '0', licenceType: 'trial', expiresOn: new Date(Date.now() + 30 * 86400000).toISOString().slice(0, 10) })
+    expect((await call('market:approvePayment', { id: free?.id, confirm: true, issueLicence: true })).data?.ok, 'free order not approved without reference')
+    const sum = (await call('market:summary')).data
+    const lkr = sum?.revenue?.find((r: any) => r.currency === 'LKR')
+    expect(sum?.orders?.refunded >= 1 && sum.orders.cancelled >= 1 && lkr?.paid === '149.50' && lkr.refunded === '50.00', `summary: ${JSON.stringify(sum)}`)
+    // Support.
+    const tk = (await call('market:createTicket', { productId: id, customerId: sigma, subject: 'Cannot log in', text: 'Login page shows an error.' })).data
+    expect(tk?.ok, 'ticket not created')
+    expect((await call('market:ticketMessage', { id: tk?.id, from: 'you', text: 'Please clear the cache.' })).data?.ok, 'reply failed')
+    let t = ((await call('market:tickets', {})).data ?? []).find((x: any) => x.id === tk?.id)
+    expect(t?.status === 'answered' && t.messages.length === 2 && t.customerName === 'Sigma Co', `ticket: ${JSON.stringify(t)}`)
+    await call('market:ticketMessage', { id: tk?.id, status: 'closed' })
+    t = ((await call('market:tickets', {})).data ?? []).find((x: any) => x.id === tk?.id)
+    expect(t?.status === 'closed', 'ticket not closed')
+    // Releases and guide.
+    expect((await call('market:addRelease', { productId: id, version: '1.5.0', notes: 'Launch' })).data?.ok, 'release not recorded')
+    expect(/already recorded/.test((await call('market:addRelease', { productId: id, version: '1.5.0' })).data?.error ?? ''), 'duplicate release')
+    expect((await call('market:addRelease', { productId: id, version: 'v2' })).data?.ok === false, 'bad version accepted')
+    expect((await call('market:saveDocs', { productId: id, docs: '# Guide\n\nStart here.' })).data?.ok && (await call('market:releases', { productId: id })).data?.docs.startsWith('# Guide'), 'guide not saved')
+    // Records stay.
+    expect(/has orders/.test((await call('products:removeCustomer', { id: sigma, confirm: true })).data?.error ?? ''), 'customer with orders removed')
+    expect((await call('products:remove', { id, confirm: true })).data?.ok === false, 'product with records removed')
+    await call('auth:logout')
+    await call('auth:login', { mode: 'user', login: 'expiring', password: 'Us3r-Passw0rd!' })
+    expect(!(await call('market:orders', {})).ok && !(await call('market:approvePayment', { id: o2?.id, confirm: true, reference: 'x' })).ok && !(await call('market:summary')).ok, 'a user reached the marketplace')
+  } finally {
+    if (id) fs.rmSync(join(productsRoot(), id), { recursive: true, force: true })
+    await call('auth:logout')
+    fs.rmSync(base, { recursive: true, force: true })
+  }
+  console.log(`SMOKE_MARKETPLACE ${failures.length ? 'issues' : 'ok'}`)
+  return failures
+}
+
 /** Phase 4 step 4: loading project data (SQL files, Prisma migrations) with preview and approval. */
 async function smokeTestProjectData(win: BrowserWindow): Promise<string[]> {
   const failures: string[] = []
@@ -9896,6 +10004,7 @@ async function smokeTestDatabase(win: BrowserWindow): Promise<string[]> {
   if (restarted.state === 'running' && want('ProductBrand')) failures.push(...(await smokeTestProductBrand(win)).map((f) => `product brand: ${f}`))
   if (restarted.state === 'running' && want('ProductPackage')) failures.push(...(await smokeTestProductPackage(win)).map((f) => `product package: ${f}`))
   if (restarted.state === 'running' && want('Licences')) failures.push(...(await smokeTestLicences(win)).map((f) => `licences: ${f}`))
+  if (restarted.state === 'running' && want('Marketplace')) failures.push(...(await smokeTestMarketplace(win)).map((f) => `marketplace: ${f}`))
   if (restarted.state === 'running' && want('Computer')) failures.push(...(await smokeTestComputer(win)).map((f) => `computer: ${f}`))
   if (restarted.state === 'running' && want('OneClick')) failures.push(...(await smokeTestOneClick(win)).map((f) => `one-click setup: ${f}`))
   if (restarted.state === 'running' && want('Readiness')) failures.push(...(await smokeTestReadiness(win)).map((f) => `readiness: ${f}`))
@@ -10045,6 +10154,20 @@ function registerHandlers(): void {
   handle('licences:revocationList', (req, { actor }) => revocationList(actor!, req))
   handle('licences:check', (req, { actor }) => checkLicence(actor!, req))
   handle('licences:publicKey', (_req, { actor }) => licencePublicKey(actor!))
+  handle('market:summary', (_req, { actor }) => marketSummary(actor!))
+  handle('market:orders', (req, { actor }) => listOrders(actor!, req))
+  handle('market:createOrder', (req, { actor }) => createOrder(actor!, req))
+  handle('market:pickEvidence', (_req, { event }) => pickEvidence(event.sender))
+  handle('market:approvePayment', (req, { actor }) => approvePayment(actor!, req))
+  handle('market:cancelOrder', (req, { actor }) => cancelOrder(actor!, req))
+  handle('market:refund', (req, { actor }) => refundOrder(actor!, req))
+  handle('market:deliver', (req, { actor }) => deliverOrder(actor!, req))
+  handle('market:tickets', (req, { actor }) => listTickets(actor!, req))
+  handle('market:createTicket', (req, { actor }) => createTicket(actor!, req))
+  handle('market:ticketMessage', (req, { actor }) => addTicketMessage(actor!, req))
+  handle('market:releases', (req, { actor }) => listReleases(actor!, req))
+  handle('market:addRelease', (req, { actor }) => addRelease(actor!, req))
+  handle('market:saveDocs', (req, { actor }) => saveDocs(actor!, req))
   handle('projects:scan', (req) => scanProject(req))
   handle('projects:add', (req, { actor }) => addProject(actor!, req))
   handle('projects:addParts', (req, { actor }) => addProjectFromParts(actor!, req))

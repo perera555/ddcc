@@ -255,6 +255,20 @@ export interface IpcContract {
   'licences:revocationList': { request: { productId: string }; response: { ok: true; list: string; count: number } | { ok: false; error: string } }
   'licences:check': { request: { key: string }; response: import('./licences').LicenceCheck | null }
   'licences:publicKey': { request: void; response: { ok: true; pem: string } | { ok: false; error: string } }
+  'market:summary': { request: void; response: import('./marketplace').MarketSummary | null }
+  'market:orders': { request: { productId?: string; status?: string }; response: import('./marketplace').OrderRow[] | null }
+  'market:createOrder': { request: import('./marketplace').OrderInput; response: { ok: true; id: string; number: string } | { ok: false; error: string } }
+  'market:pickEvidence': { request: void; response: string | null }
+  'market:approvePayment': { request: { id: string; reference?: string; evidencePath?: string; issueLicence?: boolean; confirm: boolean }; response: { ok: true; licenceKey: string | null } | { ok: false; error: string } }
+  'market:cancelOrder': { request: { id: string; confirm: boolean }; response: ActionResult }
+  'market:refund': { request: { id: string; amount: string; reason: string; revokeLicence?: boolean; confirm: boolean }; response: ActionResult }
+  'market:deliver': { request: { id: string; packageFile: string; destFolder: string }; response: { ok: true; path: string } | { ok: false; error: string } }
+  'market:tickets': { request: { status?: string }; response: import('./marketplace').TicketRow[] | null }
+  'market:createTicket': { request: { productId: string; customerId?: string; orderId?: string; subject: string; text: string }; response: { ok: true; id: string } | { ok: false; error: string } }
+  'market:ticketMessage': { request: { id: string; from?: 'customer' | 'you'; text?: string; status?: 'open' | 'answered' | 'closed' }; response: ActionResult }
+  'market:releases': { request: { productId: string }; response: { releases: import('./marketplace').ReleaseRow[]; docs: string } | null }
+  'market:addRelease': { request: { productId: string; version: string; notes?: string }; response: ActionResult }
+  'market:saveDocs': { request: { productId: string; docs: string }; response: ActionResult }
   'products:preview': { request: { id: string; customerId?: string }; response: import('./products').ProductConfigPreview | null }
   'projects:relations': { request: { projectId: string }; response: import('./relations').ProjectRelations | null }
   'projects:addApps': { request: { projectId: string; path: string; role?: string }; response: { ok: true; apps: string[] } | { ok: false; error: string } }
@@ -487,6 +501,20 @@ export const IPC_ACCESS: Readonly<Record<IpcChannel, Access>> = {
   'licences:revocationList': 'admin',
   'licences:check': 'admin',
   'licences:publicKey': 'admin',
+  'market:summary': 'admin',
+  'market:orders': 'admin',
+  'market:createOrder': 'admin',
+  'market:pickEvidence': 'admin',
+  'market:approvePayment': 'admin',
+  'market:cancelOrder': 'admin',
+  'market:refund': 'admin',
+  'market:deliver': 'admin',
+  'market:tickets': 'admin',
+  'market:createTicket': 'admin',
+  'market:ticketMessage': 'admin',
+  'market:releases': 'admin',
+  'market:addRelease': 'admin',
+  'market:saveDocs': 'admin',
   'products:preview': 'admin',
   'projects:scan': { module: 'projects' },
   'projects:add': { module: 'projects' },

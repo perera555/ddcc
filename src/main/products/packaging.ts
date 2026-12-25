@@ -11,6 +11,7 @@ import { scanFolder } from '../security/secret-scan'
 import { configPreview, productsRoot } from './branding'
 import { EXAMPLE, PRIVATE } from './review'
 import { existingPublicKeyPem } from './licences'
+import { recordRelease } from './marketplace'
 import { VERIFY_LICENCE_JS } from '../../shared/licences'
 
 /**
@@ -286,6 +287,7 @@ export async function startPackage(actor: Actor, req: { token?: unknown; confirm
       { name: 'config/branding.json', data: Buffer.from(JSON.stringify({ ...cfg.branding, logo: cfg.branding.logo ? `config/${cfg.branding.logo.replace(/-\d+(\.\w+)$/, '$1')}` : null }, null, 2)) },
       { name: 'config/settings.json', data: Buffer.from(JSON.stringify(cfg.settings, null, 2)) }
     ]
+    if (p.docs?.trim()) docs.push({ name: 'USER-GUIDE.md', data: Buffer.from(p.docs) })
     const pem = await existingPublicKeyPem()
     if (pem) docs.push({ name: 'licence/public-key.pem', data: Buffer.from(pem) }, { name: 'licence/verify-licence.js', data: Buffer.from(VERIFY_LICENCE_JS) })
     if (cfg.branding.logo) {
@@ -298,6 +300,7 @@ export async function startPackage(actor: Actor, req: { token?: unknown; confirm
     if (!resolve(path).startsWith(resolve(dir) + sep)) return { ok: false, error: 'Bad package name.' }
     const result = writeZip(path, [...docs, ...t.files.map((f) => ({ name: f.rel, src: f.src }))])
     writeFileSync(`${path}.sha256`, `${result.sha256}  ${t.fileName}\n`, { flag: 'wx' })
+    await recordRelease(p.id, p.version, notes || null)
     await prisma.auditLog.create({ data: { actorId: actor.id, action: 'product.packaged', targetType: 'Product', targetId: p.id, details: { file: t.fileName, customer: cfg.customer, bytes: result.bytes, sha256: result.sha256, files: t.files.length } } })
     return { ok: true, file: t.fileName, bytes: result.bytes, sha256: result.sha256 }
   } catch (e) {

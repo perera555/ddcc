@@ -207,6 +207,7 @@ export async function removeCustomer(actor: Actor, req: { id?: unknown; confirm?
   const prisma = getPrisma()
   const c = await prisma.productCustomer.findUnique({ where: { id: String(req?.id ?? '') } })
   if (!c) return { ok: false, error: 'Customer not found.' }
+  if (await prisma.productOrder.count({ where: { customerId: c.id } })) return { ok: false, error: `${c.name} has orders; their records stay, so the customer cannot be removed.` }
   await prisma.productCustomer.delete({ where: { id: c.id } })
   await prisma.auditLog.create({ data: { actorId: actor.id, action: 'product.customerRemoved', targetType: 'Product', targetId: c.productId, details: { customer: c.name } } })
   return { ok: true }
