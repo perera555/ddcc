@@ -245,8 +245,23 @@ In both cases DDCC first asks the platform which account the token belongs to an
 - Tokens are encrypted on this computer. On another computer, connect the accounts again.
 - Nothing is posted from here yet. Posting comes in the next step, and only after your approval.
 
-### 3.3 Coming next (not built yet)
-Posts written and scheduled in DDCC and published only after your approval; campaigns with free promotion for customers you choose (with limits); paid adverts only after your approval with the cost shown first; marketing reports.
+### 3.3 Posts (ready)
+**Marketing › Posts**. Nothing is published without your approval.
+
+1. Click **New post**. Write the text; add a **link** and a **picture address** if you like (both must start with https://; Instagram and Pinterest need a picture).
+2. Under **Post to**, tick the accounts. For a Facebook account choose the **Page**; for Pinterest choose the **board**. The character limit of each chosen platform is shown (for example X: 280).
+3. Optional: **Publish at** a date and time. Leave it empty to publish when you click **Publish now**.
+4. **Save draft**. DDCC lists anything that must be fixed first (too long, missing picture, no board).
+5. Click **Approve**. DDCC shows the exact text, the accounts and the time; confirm. If you edit an approved post, it goes back to draft and needs approval again.
+6. **Publish now** (confirm), or wait for the planned time: DDCC checks every minute **while it is running**. If DDCC was closed and the post is more than 6 hours late, it is not published by itself; it shows **Missed its time** and waits for you to approve a new time.
+7. The result is shown per account (published with its link, or the reason it failed). **Retry failed** tries only the accounts that failed; an account that already has the post never gets it twice.
+
+**TikTok, YouTube and WhatsApp:** DDCC cannot publish this kind of post there (TikTok and YouTube take videos; WhatsApp is for messages to customers). For them the post shows **Copy text**; paste it on the platform yourself, then click **Mark as posted**.
+
+Published posts stay in the list as a record and cannot be edited or deleted in DDCC. To remove a published post, delete it on the platform.
+
+### 3.4 Coming next (not built yet)
+Campaigns with free promotion for customers you choose (with limits); paid adverts only after your approval with the cost shown first; marketing reports.
 
 ---
 

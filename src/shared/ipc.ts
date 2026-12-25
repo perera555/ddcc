@@ -272,6 +272,16 @@ export interface IpcContract {
   'social:signInStatus': { request: { jobId: string }; response: import('./social').SignInStatus | null }
   'social:test': { request: { id: string }; response: import('./social').SocialAccountResult }
   'social:remove': { request: { id: string; confirm: boolean }; response: ActionResult }
+  'posts:list': { request: void; response: import('./posts').PostRow[] }
+  'posts:save': { request: import('./posts').SavePostInput; response: import('./posts').PostResult }
+  'posts:approve': { request: { id: string; confirm: boolean }; response: import('./posts').PostResult }
+  'posts:publish': { request: { id: string; confirm: boolean }; response: import('./posts').PostResult }
+  'posts:retry': { request: { id: string; confirm: boolean }; response: import('./posts').PostResult }
+  'posts:cancel': { request: { id: string }; response: import('./posts').PostResult }
+  'posts:delete': { request: { id: string; confirm: boolean }; response: ActionResult }
+  'posts:markPosted': { request: { targetId: string }; response: import('./posts').PostResult }
+  'posts:fbPages': { request: { accountId: string }; response: Array<{ id: string; name: string }> | { error: string } }
+  'posts:pinBoards': { request: { accountId: string }; response: Array<{ id: string; name: string }> | { error: string } }
   'market:summary': { request: void; response: import('./marketplace').MarketSummary | null }
   'market:orders': { request: { productId?: string; status?: string }; response: import('./marketplace').OrderRow[] | null }
   'market:createOrder': { request: import('./marketplace').OrderInput; response: { ok: true; id: string; number: string } | { ok: false; error: string } }
@@ -535,6 +545,16 @@ export const IPC_ACCESS: Readonly<Record<IpcChannel, Access>> = {
   'social:signInStatus': 'admin',
   'social:test': 'admin',
   'social:remove': 'admin',
+  'posts:list': 'admin',
+  'posts:save': 'admin',
+  'posts:approve': 'admin',
+  'posts:publish': 'admin',
+  'posts:retry': 'admin',
+  'posts:cancel': 'admin',
+  'posts:delete': 'admin',
+  'posts:markPosted': 'admin',
+  'posts:fbPages': 'admin',
+  'posts:pinBoards': 'admin',
   'market:summary': 'admin',
   'market:orders': 'admin',
   'market:createOrder': 'admin',

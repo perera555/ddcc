@@ -975,6 +975,47 @@ model SocialAccount {
   createdById   String?
   createdAt     DateTime  @default(now())
   updatedAt     DateTime  @updatedAt
+  postTargets   SocialPostTarget[]
 
   @@unique([platform, accountId])
+}
+
+/// Phase 18 step 3: a post. Published only after an administrator approved this exact content.
+model SocialPost {
+  id           String             @id @default(cuid())
+  text         String
+  link         String?
+  imageUrl     String?
+  /// draft, approved, publishing, done, partly, failed, missed, cancelled
+  status       String             @default("draft")
+  scheduledAt  DateTime?
+  approvedById String?
+  approvedAt   DateTime?
+  createdById  String?
+  createdAt    DateTime           @default(now())
+  updatedAt    DateTime           @updatedAt
+  targets      SocialPostTarget[]
+
+  @@index([status, scheduledAt])
+}
+
+/// Phase 18 step 3: one account a post goes to, with the result.
+model SocialPostTarget {
+  id          String         @id @default(cuid())
+  postId      String
+  post        SocialPost     @relation(fields: [postId], references: [id], onDelete: Cascade)
+  accountId   String?
+  account     SocialAccount? @relation(fields: [accountId], references: [id], onDelete: SetNull)
+  platform    String
+  accountName String
+  targetRef   String?
+  targetName  String?
+  /// pending, published, failed, copy, posted-by-you
+  status      String         @default("pending")
+  remoteId    String?
+  remoteUrl   String?
+  error       String?
+  publishedAt DateTime?
+
+  @@index([postId])
 }

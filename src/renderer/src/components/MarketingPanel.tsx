@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { TRAFFIC_DAYS, TRAFFIC_KINDS, type TrafficKind, type TrafficReport, type TrafficSourceRow } from '../../../shared/marketing'
 import { callBackend } from '../lib/backend'
+import { PostsPanel } from './PostsPanel'
 import { SocialAccounts } from './SocialAccounts'
 
 /**
@@ -8,8 +9,7 @@ import { SocialAccounts } from './SocialAccounts'
  * Everything else is listed as planned and has no buttons, so nothing pretends to work.
  */
 const PLANNED: string[] = [
-  'Content studio: posts, captions, hashtags, emails, video scripts, launch and offer texts, several languages; edit and approve',
-  'Scheduling and publishing \u2013 only after an administrator approves',
+  'Content help: captions, hashtags, emails, video scripts, launch and offer texts, several languages; video posting for TikTok and YouTube',
   'Campaigns: audience, platform, content, schedule, budget, calendar; free promotion for customers you choose, with limits you set',
   'Paid adverts and boosts: prepared here; launched or raised only after approval, with the cost shown first',
   'Products to promote: name, description, features, logo and screenshots from your projects and websites',
@@ -317,11 +317,12 @@ export default function MarketingPanel() {
       <div className="rounded-lg border border-sky-800/60 bg-sky-950/30 p-4">
         <h2 className="text-lg font-semibold">Marketing &amp; promotion centre</h2>
         <p className="mt-1 text-sm text-sky-200" data-testid="marketing-status">
-          Steps 1 and 2 are ready: real visitor numbers for your websites, and your social media accounts. Posts, campaigns and adverts are not built yet.
+          Steps 1 to 3 are ready: real visitor numbers for your websites, your social media accounts, and posts published only after your approval. Campaigns and adverts are not built yet.
         </p>
       </div>
       <Traffic />
       <SocialAccounts />
+      <PostsPanel />
       <div className="grid gap-4 md:grid-cols-2">
         <div className="rounded-lg border border-slate-700 bg-slate-800/50 p-4">
           <h3 className="mb-2 text-sm font-semibold">Coming next (not built yet)</h3>

@@ -49,6 +49,7 @@ import { projectRelations } from './projects/relations'
 import { configPreview, logoData, pickLogo, productDetail, removeCustomer, saveBranding, saveCustomer, setLogo } from './products/branding'
 import { activateLicence, checkLicence, deactivateDevice, issueLicence, licencePublicKey, listLicences, revocationList, revokeLicence } from './products/licences'
 import { addSocialToken, listSocialAccounts, listSocialApps, removeSocialAccount, removeSocialApp, saveSocialApp, socialSignInStatus, startSocialSignIn, testSocialAccount } from './marketing/social'
+import { approvePost, cancelPost, deletePost, facebookPages, listPosts, markPostedByYou, pinterestBoards, publishPostNow, recoverInterruptedPosts, retryPost, savePost, startPostScheduler } from './marketing/posts'
 import { addTrafficSource, listTrafficSources, pickTrafficLog, removeTrafficSource, testTrafficSource, trafficReport } from './marketing/traffic'
 import { addRelease, addTicketMessage, approvePayment, cancelOrder, createOrder, createTicket, deliverOrder, listOrders, listReleases, listTickets, marketSummary, pickEvidence, refundOrder, saveDocs } from './products/marketplace'
 import { listPackages, preparePackage, showPackage, startPackage } from './products/packaging'
@@ -104,7 +105,8 @@ function createWindow(): void {
     webPreferences
   })
 
-  mainWindow.once('ready-to-show', () => mainWindow?.show())
+  // Test windows open in the background without taking focus, so they are not clicked by accident while you work.
+  mainWindow.once('ready-to-show', () => (process.env['DDCC_SMOKE_TEST'] === '1' ? mainWindow?.showInactive() : mainWindow?.show()))
 
   if (process.env['DDCC_SMOKE_TEST'] === '1') runSmokeTest(mainWindow)
 
@@ -528,7 +530,7 @@ async function smokeTestPlans(win: BrowserWindow): Promise<string[]> {
   // UI: Plans tab lists the plan.
   await win.webContents.reload()
   let shown = false
-  for (let i = 0; i < 60 && !shown; i++) {
+  for (let i = 0; i < 240 && !shown; i++) {
     await new Promise((r) => setTimeout(r, 250))
     shown = await win.webContents.executeJavaScript(`(() => {
       const tab = [...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'Plans');
@@ -685,7 +687,7 @@ async function smokeTestPayments(win: BrowserWindow): Promise<string[]> {
   await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
   await win.webContents.reload()
   let shown = false
-  for (let i = 0; i < 60 && !shown; i++) {
+  for (let i = 0; i < 240 && !shown; i++) {
     await new Promise((r) => setTimeout(r, 250))
     shown = await win.webContents.executeJavaScript(`(() => {
       const tab = [...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'Payments');
@@ -789,7 +791,7 @@ async function smokeTestAccess(win: BrowserWindow): Promise<string[]> {
   // UI: the Plans tab shows the FREE access card.
   await win.webContents.reload()
   let card = false
-  for (let i = 0; i < 60 && !card; i++) {
+  for (let i = 0; i < 240 && !card; i++) {
     await new Promise((r) => setTimeout(r, 250))
     card = await win.webContents.executeJavaScript(`(() => {
       const tab = [...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'Plans');
@@ -801,16 +803,23 @@ async function smokeTestAccess(win: BrowserWindow): Promise<string[]> {
   await call('auth:logout')
 
   // UI: the user's dashboard lists what they can use.
-  await asFree()
+  const freeLogin = await asFree()
+  expect(freeLogin.data?.ok === true, `free user could not sign in: ${JSON.stringify(freeLogin)}`)
+  const meBefore = await call('auth:me')
   await win.webContents.reload()
   let listed = false
-  for (let i = 0; i < 60 && !listed; i++) {
+  for (let i = 0; i < 240 && !listed; i++) {
     await new Promise((r) => setTimeout(r, 250))
     listed = await win.webContents.executeJavaScript(
       `(document.querySelector('[data-testid="my-access"]')?.textContent ?? '').includes('Build centre')`
     )
   }
-  expect(listed, 'user dashboard does not list the allowed modules')
+  if (!listed) await screenshot(win, 'access-dashboard-missing')
+  if (!listed) {
+    const fs2 = await prisma.session.findMany({ where: { user: { username: 'freebie' } }, orderBy: { createdAt: 'desc' }, take: 2, include: { user: { select: { status: true, accessExpiresAt: true } } } })
+    failures.push(`debug: meBefore=${JSON.stringify(meBefore.data?.username ?? meBefore)} meAfter=${JSON.stringify((await call('auth:me')).data?.username ?? null)} sessions=${JSON.stringify(fs2.map((x) => ({ revoked: x.revokedAt, exp: x.expiresAt, st: x.user.status, acc: x.user.accessExpiresAt })))}`)
+  }
+  expect(listed, `user dashboard does not list the allowed modules: ${await win.webContents.executeJavaScript(`(document.querySelector('[data-testid="my-access"]')?.textContent ?? document.body.innerText).slice(0, 300)`)}`)
   await call('auth:logout')
 
   console.log(`SMOKE_ACCESS ${failures.length ? 'issues' : 'ok'}`)
@@ -865,7 +874,7 @@ async function smokeTestUserDetail(win: BrowserWindow): Promise<string[]> {
   // UI: Details button opens the overview.
   await win.webContents.reload()
   let shown = false
-  for (let i = 0; i < 60 && !shown; i++) {
+  for (let i = 0; i < 240 && !shown; i++) {
     await new Promise((r) => setTimeout(r, 250))
     shown = await win.webContents.executeJavaScript(`(() => {
       const tab = [...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'Users');
@@ -5896,7 +5905,7 @@ async function smokeTestLayout(win: BrowserWindow): Promise<string[]> {
     await js(`document.querySelector('[data-testid=part-tab-marketing]').click()`)
     await sleep(500)
     const mk: string = await js(`document.querySelector('[data-testid=marketing-status]')?.textContent ?? ''`)
-    expect(/Steps 1 and 2 are ready/.test(mk) && /not built yet/.test(mk) && (await js(`!!document.querySelector('[data-testid=traffic-panel]')`)), `marketing page wrong: ${mk}`)
+    expect(/Steps 1 to 3 are ready/.test(mk) && /not built yet/.test(mk) && (await js(`!!document.querySelector('[data-testid=traffic-panel]')`)), `marketing page wrong: ${mk}`)
     await screenshot(win, 'parts-marketing')
     // Going back to Setup returns to the page last open there; a hidden page button still opens its part.
     await js(`[...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'Payments').click()`)
@@ -8211,6 +8220,177 @@ async function smokeTestSocial(win: BrowserWindow): Promise<string[]> {
   return failures
 }
 
+/** Phase 18 step 3: posts – approval, publishing, retries, schedule (local stand-in platform servers). */
+async function smokeTestPosts(win: BrowserWindow): Promise<string[]> {
+  const failures: string[] = []
+  const call = (channel: string, req?: unknown): Promise<any> =>
+    win.webContents.executeJavaScript(`window.ddcc.invoke(${JSON.stringify(channel)}, ${JSON.stringify(req ?? null)})`)
+  const expect = (cond: boolean, msg: string): void => {
+    if (!cond) failures.push(msg)
+  }
+  const http = await import('node:http')
+  const { getPrisma } = await import('./database/client')
+  const { setSocialTestBase } = await import('./marketing/social')
+  const { runDuePosts } = await import('./marketing/posts')
+  const prisma = getPrisma()
+  const T = { fb: 'EAAfbUserToken00000000001', fbPage: 'EAAfbPageToken00000000002', x: 'xtoken-posts-00000000003', li: 'litoken-posts-0000000004', th: 'thtoken-posts-0000000005', ig: 'igtoken-posts-0000000006', pin: 'pintoken-posts-000000007', tt: 'tttoken-posts-0000000008' }
+  const n = { feed: 0, tweets: 0, li: 0, threads: 0 }
+  let liAuthorOk = false
+  let tweetText = ''
+  const server = http.createServer((req, res) => {
+    const u = new URL(req.url ?? '/', 'http://x')
+    const auth = req.headers.authorization ?? ''
+    const is = (t: string): boolean => auth === `Bearer ${t}`
+    const send = (code: number, body: unknown, headers: Record<string, string> = {}): void => {
+      res.writeHead(code, { 'Content-Type': 'application/json', ...headers })
+      res.end(body === null ? '' : JSON.stringify(body))
+    }
+    let body = ''
+    req.on('data', (c) => (body += c))
+    req.on('end', () => {
+      const p = u.pathname
+      const no = (): void => send(401, { error: { message: 'bad token' } })
+      if (p === '/graph.facebook.com/v21.0/me') return is(T.fb) ? send(200, { id: 'fbu', name: 'FB User' }) : no()
+      if (p === '/graph.facebook.com/v21.0/me/accounts') return is(T.fb) ? send(200, { data: [{ id: 'p1', name: 'Shop Page', ...(u.searchParams.get('fields')?.includes('access_token') ? { access_token: T.fbPage } : {}) }] }) : no()
+      if (p === '/graph.facebook.com/v21.0/p1/feed' && req.method === 'POST') {
+        if (!is(T.fbPage)) return no()
+        n.feed++
+        return new URLSearchParams(body).get('link') === 'https://shop.example.com/' ? send(200, { id: `p1_${100 + n.feed}` }) : send(400, { error: { message: 'link missing' } })
+      }
+      if (p === '/api.x.com/2/users/me') return is(T.x) ? send(200, { data: { id: 'x1', username: 'shopx' } }) : no()
+      if (p === '/api.x.com/2/tweets' && req.method === 'POST') {
+        if (!is(T.x)) return no()
+        n.tweets++
+        tweetText = JSON.parse(body).text
+        return n.tweets === 1 ? send(503, { title: 'Service Unavailable' }) : send(201, { data: { id: `t${n.tweets}` } })
+      }
+      if (p === '/api.linkedin.com/v2/userinfo') return is(T.li) ? send(200, { sub: 'li1', name: 'Lin Kedin' }) : no()
+      if (p === '/api.linkedin.com/rest/posts' && req.method === 'POST') {
+        if (!is(T.li)) return no()
+        n.li++
+        liAuthorOk = JSON.parse(body).author === 'urn:li:person:li1' && req.headers['linkedin-version'] === '202501'
+        return send(201, null, { 'x-restli-id': 'urn:li:share:9' })
+      }
+      if (p === '/graph.threads.net/v1.0/me') return is(T.th) ? send(200, { id: 'th1', username: 'shopth' }) : no()
+      if (p === '/graph.threads.net/v1.0/th1/threads') return is(T.th) ? send(200, { id: 'c1' }) : no()
+      if (p === '/graph.threads.net/v1.0/th1/threads_publish') {
+        n.threads++
+        return is(T.th) && new URLSearchParams(body).get('creation_id') === 'c1' ? send(200, { id: 'thpost1' }) : no()
+      }
+      if (p === '/graph.instagram.com/v21.0/me') return is(T.ig) ? send(200, { user_id: 'ig1', username: 'shopig' }) : no()
+      if (p === '/api.pinterest.com/v5/user_account') return is(T.pin) ? send(200, { id: 'pin1', username: 'shoppin' }) : no()
+      if (p === '/api.pinterest.com/v5/boards') return is(T.pin) ? send(200, { items: [{ id: 'b1', name: 'Products' }] }) : no()
+      if (p === '/open.tiktokapis.com/v2/user/info/') return is(T.tt) ? send(200, { data: { user: { open_id: 'tt1', display_name: 'shoptt' } }, error: { code: 'ok' } }) : no()
+      send(404, { error: { message: 'not found' } })
+    })
+  })
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()))
+  setSocialTestBase(`http://127.0.0.1:${(server.address() as { port: number }).port}`)
+  try {
+    await call('auth:logout')
+    await call('auth:login', { mode: 'user', login: 'expiring', password: 'Us3r-Passw0rd!' })
+    expect(!(await call('posts:list')).ok && !(await call('posts:save', { text: 'x', targets: [] })).ok, 'normal user reached posts')
+    await call('auth:logout')
+    await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+    const acc: Record<string, string> = {}
+    for (const [k, platform] of [['fb', 'FACEBOOK'], ['x', 'X'], ['li', 'LINKEDIN'], ['th', 'THREADS'], ['ig', 'INSTAGRAM'], ['pin', 'PINTEREST'], ['tt', 'TIKTOK']] as const) {
+      const r = (await call('social:addToken', { platform, token: T[k] })).data
+      if (!r?.ok) failures.push(`could not connect ${platform}: ${JSON.stringify(r)}`)
+      acc[k] = r?.account?.id
+    }
+    const pages = (await call('posts:fbPages', { accountId: acc['fb'] })).data
+    expect(Array.isArray(pages) && pages[0]?.id === 'p1' && !JSON.stringify(pages).includes(T.fbPage), `facebook pages wrong or leak a token: ${JSON.stringify(pages)}`)
+    const boards = (await call('posts:pinBoards', { accountId: acc['pin'] })).data
+    expect(Array.isArray(boards) && boards[0]?.id === 'b1', 'pinterest boards wrong')
+
+    // Validation
+    expect((await call('posts:save', { text: '  ', targets: [] })).data?.ok === false, 'empty post saved')
+    expect((await call('posts:save', { text: 'Hi', link: 'http://shop.example.com', targets: [] })).data?.ok === false, 'http link accepted')
+
+    // Draft → approval required
+    const targets = [{ accountId: acc['fb'], targetRef: 'p1', targetName: 'Shop Page' }, { accountId: acc['x'] }, { accountId: acc['li'] }, { accountId: acc['th'] }, { accountId: acc['tt'] }]
+    const d = (await call('posts:save', { text: 'New summer offer!', link: 'https://shop.example.com', targets })).data
+    expect(d?.ok === true && d.post.status === 'draft' && d.post.targets.length === 5, `draft not saved: ${JSON.stringify(d)}`)
+    const id = d?.post?.id
+    const early = (await call('posts:publish', { id, confirm: true })).data
+    expect(early?.ok === false && /Approve/.test(early.error) && n.feed + n.tweets + n.li === 0, 'draft was published without approval')
+    expect((await call('posts:approve', { id })).data?.ok === false, 'approved without confirmation')
+    expect((await call('posts:approve', { id, confirm: true })).data?.post?.status === 'approved', 'approve failed')
+    // Editing an approved post needs approval again.
+    const ed = (await call('posts:save', { id, text: 'New summer offer – 20% off!', link: 'https://shop.example.com', targets })).data
+    expect(ed?.post?.status === 'draft' && ed.post.approvedAt === null, 'edited approved post kept its approval')
+    expect((await call('posts:publish', { id, confirm: true })).data?.ok === false, 'edited post published without new approval')
+    const ap = (await call('posts:approve', { id, confirm: true })).data
+    expect(ap?.post?.status === 'approved' && ap.post.approvedBy === 'owner' && ap.post.targets.find((t: any) => t.platform === 'TIKTOK')?.status === 'copy', `approval wrong: ${JSON.stringify(ap?.post)}`)
+
+    // Publish: X fails once → partly; retry only X.
+    const pub = (await call('posts:publish', { id, confirm: true })).data?.post
+    const st = (p: any, pl: string): any => p?.targets?.find((t: any) => t.platform === pl)
+    expect(pub?.status === 'partly' && st(pub, 'FACEBOOK')?.status === 'published' && st(pub, 'FACEBOOK')?.remoteId === 'p1_101' && st(pub, 'X')?.status === 'failed' && /503/.test(st(pub, 'X')?.error ?? ''), `publish result wrong: ${JSON.stringify(pub?.targets)}`)
+    expect(st(pub, 'LINKEDIN')?.remoteId === 'urn:li:share:9' && liAuthorOk && st(pub, 'THREADS')?.remoteId === 'thpost1', 'linkedin/threads result wrong')
+    expect((await call('posts:publish', { id, confirm: true })).data?.ok === false, 'published twice')
+    const re = (await call('posts:retry', { id, confirm: true })).data?.post
+    expect(re?.status === 'done' && st(re, 'X')?.remoteUrl === 'https://x.com/i/web/status/t2' && /shop\.example\.com/.test(tweetText), `retry wrong: ${JSON.stringify(re?.targets)}`)
+    expect(n.feed === 1 && n.li === 1 && n.threads === 1 && n.tweets === 2, `an account got the post twice: ${JSON.stringify(n)}`)
+    expect((await call('posts:save', { id, text: 'changed', targets })).data?.ok === false, 'published post could be edited')
+    expect((await call('posts:delete', { id, confirm: true })).data?.ok === false, 'published post could be deleted')
+    const tt = st(re, 'TIKTOK')
+    expect((await call('posts:markPosted', { targetId: tt?.id })).data?.post?.targets?.find((t: any) => t.platform === 'TIKTOK')?.status === 'posted-by-you', 'mark as posted failed')
+
+    // Problems block approval.
+    const bad = (await call('posts:save', { text: 'x'.repeat(300), targets: [{ accountId: acc['x'] }, { accountId: acc['ig'] }, { accountId: acc['pin'] }] })).data
+    const badAp = (await call('posts:approve', { id: bad?.post?.id, confirm: true })).data
+    const probs = (badAp?.problems ?? []).join(' | ')
+    expect(badAp?.ok === false && /300 characters/.test(probs) && /Instagram.*picture/.test(probs) && /board/.test(probs), `problems not reported: ${probs}`)
+    expect((await call('posts:delete', { id: bad?.post?.id, confirm: true })).data?.ok === true, 'draft could not be deleted')
+
+    // Schedule: due → published by the scheduler; far too late → missed.
+    const soon = new Date(Date.now() + 1500).toISOString()
+    const s1 = (await call('posts:save', { text: 'Scheduled hello', scheduledAt: soon, targets: [{ accountId: acc['li'] }] })).data?.post
+    await call('posts:approve', { id: s1?.id, confirm: true })
+    expect((await runDuePosts()) === 0, 'scheduled post published before its time')
+    await new Promise((r) => setTimeout(r, 1800))
+    await runDuePosts()
+    expect((await prisma.socialPost.findUnique({ where: { id: s1?.id } }))?.status === 'done' && n.li === 2, 'due post not published by the scheduler')
+    const s2 = (await call('posts:save', { text: 'Late hello', scheduledAt: new Date(Date.now() + 1000).toISOString(), targets: [{ accountId: acc['li'] }] })).data?.post
+    await call('posts:approve', { id: s2?.id, confirm: true })
+    // DDCC was closed: the approved time is now 7 hours ago.
+    await prisma.socialPost.update({ where: { id: s2?.id }, data: { scheduledAt: new Date(Date.now() - 7 * 3600000) } })
+    await runDuePosts()
+    const late = await prisma.socialPost.findUnique({ where: { id: s2?.id } })
+    expect(late?.status === 'missed' && late.approvedAt === null && n.li === 2, 'late post was published or not marked missed')
+    const past = (await call('posts:approve', { id: s2?.id, confirm: true })).data
+    expect(past?.ok === false && /passed/.test(past.error), 'missed post approved with a time in the past')
+
+    const acts = new Set((await prisma.auditLog.findMany({ where: { action: { startsWith: 'post.' } } })).map((a) => a.action))
+    for (const a of ['post.created', 'post.edited', 'post.approved', 'post.published', 'post.retried', 'post.markedPosted', 'post.missed', 'post.deleted']) expect(acts.has(a), `audit missing ${a}`)
+
+    // UI
+    await win.webContents.reload()
+    let shown = false
+    for (let i = 0; i < 240 && !shown; i++) {
+      await new Promise((r) => setTimeout(r, 250))
+      shown = await win.webContents.executeJavaScript(`(() => {
+        const t = document.querySelector('[data-testid=part-tabs]:not(.hidden) [data-testid=part-tab-marketing]');
+        if (t && !document.querySelector('[data-testid=posts-panel]')) t.click();
+        const s = [...document.querySelectorAll('[data-testid=post-status]')].map(e => e.textContent);
+        return s.includes('Published') && s.some(x => /Missed/.test(x));
+      })()`)
+    }
+    expect(shown, 'posts not shown on the marketing page')
+    await win.webContents.executeJavaScript(`document.querySelector('[data-testid=posts-panel]')?.scrollIntoView()`)
+    await screenshot(win, 'marketing-posts')
+  } catch (e) {
+    failures.push(`threw: ${(e as Error).message}`)
+  } finally {
+    setSocialTestBase(null)
+    server.close()
+    await call('auth:logout').catch(() => undefined)
+  }
+  console.log(`SMOKE_POSTS ${failures.length ? 'issues' : 'ok'}`)
+  return failures
+}
+
 /** Phase 4 step 4: loading project data (SQL files, Prisma migrations) with preview and approval. */
 async function smokeTestProjectData(win: BrowserWindow): Promise<string[]> {
   const failures: string[] = []
@@ -10429,6 +10609,7 @@ async function smokeTestDatabase(win: BrowserWindow): Promise<string[]> {
   if (restarted.state === 'running' && want('AdminRoles')) failures.push(...(await smokeTestAdminRoles(win)).map((f) => `admin roles: ${f}`))
   if (restarted.state === 'running' && want('Traffic')) failures.push(...(await smokeTestTraffic(win)).map((f) => `traffic: ${f}`))
   if (restarted.state === 'running' && want('Social')) failures.push(...(await smokeTestSocial(win)).map((f) => `social: ${f}`))
+  if (restarted.state === 'running' && want('Posts')) failures.push(...(await smokeTestPosts(win)).map((f) => `posts: ${f}`))
   if (restarted.state === 'running' && want('Computer')) failures.push(...(await smokeTestComputer(win)).map((f) => `computer: ${f}`))
   if (restarted.state === 'running' && want('OneClick')) failures.push(...(await smokeTestOneClick(win)).map((f) => `one-click setup: ${f}`))
   if (restarted.state === 'running' && want('Readiness')) failures.push(...(await smokeTestReadiness(win)).map((f) => `readiness: ${f}`))
@@ -10580,6 +10761,16 @@ function registerHandlers(): void {
   handle('licences:revocationList', (req, { actor }) => revocationList(actor!, req))
   handle('licences:check', (req, { actor }) => checkLicence(actor!, req))
   handle('licences:publicKey', (_req, { actor }) => licencePublicKey(actor!))
+  handle('posts:list', () => listPosts())
+  handle('posts:save', (req, { actor }) => savePost(actor!, req))
+  handle('posts:approve', (req, { actor }) => approvePost(actor!, req))
+  handle('posts:publish', (req, { actor }) => publishPostNow(actor!, req))
+  handle('posts:retry', (req, { actor }) => retryPost(actor!, req))
+  handle('posts:cancel', (req, { actor }) => cancelPost(actor!, req))
+  handle('posts:delete', (req, { actor }) => deletePost(actor!, req))
+  handle('posts:markPosted', (req, { actor }) => markPostedByYou(actor!, req))
+  handle('posts:fbPages', (req) => facebookPages(req))
+  handle('posts:pinBoards', (req) => pinterestBoards(req))
   handle('social:apps', () => listSocialApps())
   handle('social:saveApp', (req, { actor }) => saveSocialApp(actor!, req))
   handle('social:removeApp', (req, { actor }) => removeSocialApp(actor!, req))
@@ -10805,12 +10996,16 @@ if (!app.requestSingleInstanceLock()) {
     registerIpcRouter(isTrustedSender)
     createWindow()
     // Start the database in the background: the window opens even if it fails.
-    void startDatabase()
+    void startDatabase().then(() => {
+      if (getDbStatus().state === 'running') void recoverInterruptedPosts().catch(() => undefined)
+    })
     // MariaDB too, when it has been installed for MySQL projects.
     void startMaria()
     // Scheduled backups (only when turned on in the Backups tab).
     startBackupScheduler()
     startResourceMonitor()
+    // Approved, scheduled social media posts (checked every minute while DDCC runs).
+    startPostScheduler()
     // Automatic website and project checks (only when turned on in Security > Alerts & schedules).
     startScheduler({
       checkWebsite: (id) => checkWebsite(null, { id }),

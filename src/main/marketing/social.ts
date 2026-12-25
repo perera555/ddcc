@@ -100,7 +100,7 @@ const at = (real: string): string => {
   return `${testBase}/${u.hostname}${u.pathname}${u.search}`
 }
 
-async function request(url: string, init: RequestInit = {}): Promise<any> {
+async function request(url: string, init: RequestInit = {}, onHeaders?: (h: Headers) => void): Promise<any> {
   let res: Response
   try {
     res = await fetch(at(url), { ...init, redirect: 'error', signal: AbortSignal.timeout(20000), headers: { Accept: 'application/json', 'User-Agent': 'DDCC-Social/0.1', ...(init.headers ?? {}) } })
@@ -108,6 +108,7 @@ async function request(url: string, init: RequestInit = {}): Promise<any> {
     const msg = e instanceof Error ? (e.name === 'TimeoutError' ? 'no answer within 20 seconds' : e.message) : String(e)
     throw new Error(`Could not reach ${new URL(url).host} (${msg}).`)
   }
+  onHeaders?.(res.headers)
   let body: any = null
   try {
     body = await res.json()
@@ -410,6 +411,35 @@ export async function startSocialSignIn(actor: Actor, req: { platform?: unknown;
 
 export function socialSignInStatus(req: { jobId?: unknown } | undefined): SignInStatus | null {
   return jobs.get(String(req?.jobId ?? ''))?.status ?? null
+}
+
+// ---------- for publishing (main process only) ----------
+
+/** Same request rules as everything else here (fixed official hosts, 20 s limit, no redirects). */
+export const socialRequest = request
+
+/** A usable access token for an account, renewed first when it has expired and the platform allows it. */
+export async function accountToken(id: string): Promise<{ token: string; platform: SocialPlatform; remoteId: string; extraRef: string | null } | { error: string }> {
+  const prisma = getPrisma()
+  const r = await prisma.socialAccount.findUnique({ where: { id }, include })
+  if (!r) return { error: 'The account was removed from DDCC.' }
+  const p = r.platform as SocialPlatform
+  let t = tokensOf(r.secret.encryptedValue)
+  if (!t) return { error: 'The token was saved on another computer; connect the account again here.' }
+  if (r.expiresAt && r.expiresAt.getTime() < Date.now() + 60000) {
+    if (!t.r) return { error: `The ${label(p)} sign-in expired; sign in again.` }
+    try {
+      const n = await refresh(p, t.r)
+      t = n.tokens
+      await prisma.$transaction([
+        prisma.secret.update({ where: { id: r.secretId }, data: { encryptedValue: enc(JSON.stringify(t)) } }),
+        prisma.socialAccount.update({ where: { id: r.id }, data: { tokenHint: `…${t.a.slice(-4)}`, expiresAt: n.expiresIn ? new Date(Date.now() + n.expiresIn * 1000) : null } })
+      ])
+    } catch (e) {
+      return { error: `Could not renew the ${label(p)} sign-in: ${e instanceof Error ? e.message : String(e)}` }
+    }
+  }
+  return { token: t.a, platform: p, remoteId: r.accountId, extraRef: r.extraRef }
 }
 
 // ---------- check, refresh, remove ----------
