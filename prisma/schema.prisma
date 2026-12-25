@@ -481,6 +481,8 @@ model Secret {
   hostingConnection HostingConnection?
   deployServer      DeployServer?
   trafficSource     TrafficSource?
+  socialApp         SocialApp?
+  socialAccount     SocialAccount?
 
   @@unique([scope, name])
 }
@@ -941,4 +943,38 @@ model TrafficSource {
   createdById   String?
   createdAt     DateTime  @default(now())
   updatedAt     DateTime  @updatedAt
+}
+
+/// Phase 18 step 2: your developer app on a social platform (client ID; client secret encrypted in Secret).
+model SocialApp {
+  id        String   @id @default(cuid())
+  platform  String   @unique
+  clientId  String
+  secretId  String?  @unique
+  secret    Secret?  @relation(fields: [secretId], references: [id])
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+/// Phase 18 step 2: a connected social media account. Tokens (JSON: access, refresh) are encrypted in Secret; never passwords.
+model SocialAccount {
+  id            String    @id @default(cuid())
+  platform      String
+  label         String
+  accountId     String
+  accountName   String
+  /// signin or token
+  method        String
+  extraRef      String?
+  tokenHint     String
+  secretId      String    @unique
+  secret        Secret    @relation(fields: [secretId], references: [id])
+  expiresAt     DateTime?
+  lastCheckedAt DateTime?
+  lastError     String?
+  createdById   String?
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  @@unique([platform, accountId])
 }

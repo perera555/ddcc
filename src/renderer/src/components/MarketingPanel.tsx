@@ -1,13 +1,13 @@
 import { useCallback, useEffect, useState } from 'react'
 import { TRAFFIC_DAYS, TRAFFIC_KINDS, type TrafficKind, type TrafficReport, type TrafficSourceRow } from '../../../shared/marketing'
 import { callBackend } from '../lib/backend'
+import { SocialAccounts } from './SocialAccounts'
 
 /**
- * The Marketing part (Phase 18). Step 1 works: visitor numbers from your own access log, Plausible or Matomo.
+ * The Marketing part (Phase 18). Step 1: visitor numbers (access log, Plausible, Matomo). Step 2: social media accounts.
  * Everything else is listed as planned and has no buttons, so nothing pretends to work.
  */
 const PLANNED: string[] = [
-  'Social accounts through each platform\u2019s official sign-in, up to 10 accounts per platform (Facebook, Instagram, LinkedIn, YouTube, X, TikTok, Pinterest, WhatsApp Business, Threads)',
   'Content studio: posts, captions, hashtags, emails, video scripts, launch and offer texts, several languages; edit and approve',
   'Scheduling and publishing \u2013 only after an administrator approves',
   'Campaigns: audience, platform, content, schedule, budget, calendar; free promotion for customers you choose, with limits you set',
@@ -317,10 +317,11 @@ export default function MarketingPanel() {
       <div className="rounded-lg border border-sky-800/60 bg-sky-950/30 p-4">
         <h2 className="text-lg font-semibold">Marketing &amp; promotion centre</h2>
         <p className="mt-1 text-sm text-sky-200" data-testid="marketing-status">
-          Step 1 is ready: real visitor numbers for your websites. Social accounts, posts, campaigns and adverts are not built yet.
+          Steps 1 and 2 are ready: real visitor numbers for your websites, and your social media accounts. Posts, campaigns and adverts are not built yet.
         </p>
       </div>
       <Traffic />
+      <SocialAccounts />
       <div className="grid gap-4 md:grid-cols-2">
         <div className="rounded-lg border border-slate-700 bg-slate-800/50 p-4">
           <h3 className="mb-2 text-sm font-semibold">Coming next (not built yet)</h3>

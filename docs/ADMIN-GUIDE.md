@@ -219,8 +219,34 @@ Online payment gateways are not built in (optional).
 
 Good to know: "visitors" means slightly different things per tool, and the page says which. From a log file it is approximate (one IP address with one browser). Keys are stored encrypted on this computer and never shown again; a key saved on another computer must be entered again here. Plain http:// is allowed only for an analytics server on this computer.
 
-### 3.2 Coming next (not built yet)
-Social accounts on all major platforms (up to 10 accounts each, official sign-in only), posts with approval, campaigns with free promotion for customers you choose, and paid adverts only after your approval with the cost shown first. DDCC never spends money or publishes without your approval and never stores social media passwords.
+### 3.2 Social media accounts (ready)
+**Marketing › Social media accounts**. Connect up to **10 accounts per platform**: Facebook (Pages), Instagram, Threads, WhatsApp Business, LinkedIn, YouTube, X, TikTok and Pinterest. DDCC **never asks for your social media passwords**.
+
+There are two official ways to connect an account:
+
+**A. Sign in (Facebook, LinkedIn, YouTube, X, Pinterest)**
+1. Create a free developer app on the platform (the card shows the address, for example developers.facebook.com/apps).
+2. In that app, add this redirect / callback address exactly: `http://127.0.0.1:47811/callback`
+3. In DDCC click **Developer app** on the platform's card, paste the **Client ID** (App ID) and, if the app has one, the **Client secret**, then **Save app**.
+4. Click **Sign in**. Your normal browser opens the platform's own sign-in page. Sign in there and allow access.
+5. Back in DDCC the account appears on the card. If the platform renews sign-ins (LinkedIn, YouTube, X, Pinterest), **Check** renews an expired one automatically; otherwise sign in again when the date shown passes.
+
+**B. Paste token (all platforms; the only way for Instagram, Threads, TikTok and WhatsApp)**
+Those platforms only allow sign-in to an https website, which DDCC on your computer does not have.
+1. Create an access token with the platform's official developer tools (Meta: Graph API Explorer or a system user in Business settings; TikTok: your app in the developer portal).
+2. Click **Paste token**, paste it (WhatsApp also needs the **Phone number ID**), then **Check and save**.
+
+In both cases DDCC first asks the platform which account the token belongs to and saves nothing if it does not answer. Connecting the same account again only replaces its token.
+
+**Good to know**
+- Cards marked **Paid or limited API** (X, WhatsApp) may cost money or allow very little on the free level. DDCC never subscribes to anything.
+- Meta, TikTok, YouTube and Pinterest review new apps; until then posting may be limited or private. Each card says so.
+- **Check** tests an account again; **Remove** deletes it and its token from DDCC. Also remove DDCC's access in the platform's settings if you no longer want it.
+- Tokens are encrypted on this computer. On another computer, connect the accounts again.
+- Nothing is posted from here yet. Posting comes in the next step, and only after your approval.
+
+### 3.3 Coming next (not built yet)
+Posts written and scheduled in DDCC and published only after your approval; campaigns with free promotion for customers you choose (with limits); paid adverts only after your approval with the cost shown first; marketing reports.
 
 ---
 

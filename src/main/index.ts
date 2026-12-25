@@ -48,6 +48,7 @@ import { projectBuildPlan } from './build/compat'
 import { projectRelations } from './projects/relations'
 import { configPreview, logoData, pickLogo, productDetail, removeCustomer, saveBranding, saveCustomer, setLogo } from './products/branding'
 import { activateLicence, checkLicence, deactivateDevice, issueLicence, licencePublicKey, listLicences, revocationList, revokeLicence } from './products/licences'
+import { addSocialToken, listSocialAccounts, listSocialApps, removeSocialAccount, removeSocialApp, saveSocialApp, socialSignInStatus, startSocialSignIn, testSocialAccount } from './marketing/social'
 import { addTrafficSource, listTrafficSources, pickTrafficLog, removeTrafficSource, testTrafficSource, trafficReport } from './marketing/traffic'
 import { addRelease, addTicketMessage, approvePayment, cancelOrder, createOrder, createTicket, deliverOrder, listOrders, listReleases, listTickets, marketSummary, pickEvidence, refundOrder, saveDocs } from './products/marketplace'
 import { listPackages, preparePackage, showPackage, startPackage } from './products/packaging'
@@ -5895,7 +5896,7 @@ async function smokeTestLayout(win: BrowserWindow): Promise<string[]> {
     await js(`document.querySelector('[data-testid=part-tab-marketing]').click()`)
     await sleep(500)
     const mk: string = await js(`document.querySelector('[data-testid=marketing-status]')?.textContent ?? ''`)
-    expect(/Step 1 is ready/.test(mk) && /not built yet/.test(mk) && (await js(`!!document.querySelector('[data-testid=traffic-panel]')`)), `marketing page wrong: ${mk}`)
+    expect(/Steps 1 and 2 are ready/.test(mk) && /not built yet/.test(mk) && (await js(`!!document.querySelector('[data-testid=traffic-panel]')`)), `marketing page wrong: ${mk}`)
     await screenshot(win, 'parts-marketing')
     // Going back to Setup returns to the page last open there; a hidden page button still opens its part.
     await js(`[...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'Payments').click()`)
@@ -8037,6 +8038,176 @@ async function smokeTestTraffic(win: BrowserWindow): Promise<string[]> {
     fs.rmSync(base, { recursive: true, force: true })
   }
   console.log(`SMOKE_TRAFFIC ${failures.length ? 'issues' : 'ok'}`)
+  return failures
+}
+
+/** Phase 18 step 2: social media accounts (token and browser sign-in) against local stand-in platform servers. */
+async function smokeTestSocial(win: BrowserWindow): Promise<string[]> {
+  const failures: string[] = []
+  const call = (channel: string, req?: unknown): Promise<any> =>
+    win.webContents.executeJavaScript(`window.ddcc.invoke(${JSON.stringify(channel)}, ${JSON.stringify(req ?? null)})`)
+  const expect = (cond: boolean, msg: string): void => {
+    if (!cond) failures.push(msg)
+  }
+  const http = await import('node:http')
+  const { getPrisma } = await import('./database/client')
+  const { setSocialTestBase } = await import('./marketing/social')
+  const prisma = getPrisma()
+  const FB_TOKEN = 'EAAfbPastedToken0000000001'
+  const FB_SIGNED = 'EAAfbSignedInToken000000002'
+  const FB_SECRET = 'fb-client-secret-123456'
+  const LI_1 = 'li-access-first-0000000001'
+  const LI_2 = 'li-access-renewed-00000002'
+  const seen = { fbChallenge: false, fbSecretOk: false, liRefreshed: false }
+  const server = http.createServer((req, res) => {
+    const u = new URL(req.url ?? '/', 'http://x')
+    const auth = req.headers.authorization ?? ''
+    const send = (code: number, body: unknown): void => {
+      res.writeHead(code, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify(body))
+    }
+    const redirectBack = (code: string): void => {
+      const back = new URL(u.searchParams.get('redirect_uri') ?? '')
+      back.searchParams.set('code', code)
+      back.searchParams.set('state', u.searchParams.get('state') ?? '')
+      res.writeHead(302, { Location: back.toString() })
+      res.end()
+    }
+    let body = ''
+    req.on('data', (c) => (body += c))
+    req.on('end', () => {
+      const f = new URLSearchParams(body)
+      const p = u.pathname
+      if (p === '/www.facebook.com/v21.0/dialog/oauth') {
+        seen.fbChallenge = u.searchParams.get('code_challenge_method') === 'S256' && !!u.searchParams.get('code_challenge') && u.searchParams.get('client_id') === 'fb-app-1'
+        return redirectBack('FBCODE')
+      }
+      if (p === '/graph.facebook.com/v21.0/oauth/access_token') {
+        seen.fbSecretOk = u.searchParams.get('client_secret') === FB_SECRET && !!u.searchParams.get('code_verifier')
+        return u.searchParams.get('code') === 'FBCODE' ? send(200, { access_token: FB_SIGNED, expires_in: 5184000 }) : send(400, { error: { message: 'bad code' } })
+      }
+      if (p === '/graph.facebook.com/v21.0/me') {
+        if (auth === `Bearer ${FB_TOKEN}`) return send(200, { id: 'fb1', name: 'Shop Page Owner' })
+        if (auth === `Bearer ${FB_SIGNED}`) return send(200, { id: 'fb2', name: 'Signed In User' })
+        return send(401, { error: { message: 'Invalid OAuth access token.' } })
+      }
+      if (p === '/graph.facebook.com/v21.0/123456789') return auth === `Bearer ${FB_TOKEN}` ? send(200, { id: '123456789', verified_name: 'Shop', display_phone_number: '+94 77 000 0000' }) : send(401, {})
+      if (p === '/api.x.com/2/users/me') {
+        const m = /^Bearer xtok-(\d+)-padding-0000$/.exec(auth)
+        return m ? send(200, { data: { id: `x${m[1]}`, username: `x${m[1]}` } }) : send(401, {})
+      }
+      if (p === '/www.googleapis.com/youtube/v3/channels') return send(200, { items: [] })
+      if (p === '/www.linkedin.com/oauth/v2/authorization') return redirectBack('LICODE')
+      if (p === '/www.linkedin.com/oauth/v2/accessToken') {
+        if (f.get('grant_type') === 'authorization_code' && f.get('code') === 'LICODE' && f.get('client_id') === 'li-app') return send(200, { access_token: LI_1, refresh_token: 'li-refresh-token-1', expires_in: 1 })
+        if (f.get('grant_type') === 'refresh_token' && f.get('refresh_token') === 'li-refresh-token-1') {
+          seen.liRefreshed = true
+          return send(200, { access_token: LI_2, expires_in: 3600 })
+        }
+        return send(400, { error: 'invalid_grant' })
+      }
+      if (p === '/api.linkedin.com/v2/userinfo') return auth === `Bearer ${LI_1}` || auth === `Bearer ${LI_2}` ? send(200, { sub: 'li1', name: 'Lin Kedin' }) : send(401, {})
+      send(404, { error: { message: 'not found' } })
+    })
+  })
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()))
+  setSocialTestBase(`http://127.0.0.1:${(server.address() as { port: number }).port}`)
+  const waitJob = async (jobId: string): Promise<any> => {
+    for (let i = 0; i < 80; i++) {
+      await new Promise((r) => setTimeout(r, 250))
+      const s = (await call('social:signInStatus', { jobId })).data
+      if (s && s.state !== 'waiting') return s
+    }
+    return null
+  }
+  try {
+    await call('auth:logout')
+    expect(!(await call('social:accounts')).ok, 'social accounts open while signed out')
+    await call('auth:login', { mode: 'user', login: 'expiring', password: 'Us3r-Passw0rd!' })
+    expect(!(await call('social:accounts')).ok && !(await call('social:addToken', { platform: 'X', token: 'xtok-1-padding-0000' })).ok, 'normal user reached social accounts')
+    await call('auth:logout')
+    await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+
+    // Pasted tokens
+    const fb = (await call('social:addToken', { platform: 'FACEBOOK', token: ` ${FB_TOKEN} ` })).data
+    expect(fb?.ok === true && fb.account.accountName === 'Shop Page Owner' && fb.account.method === 'token' && fb.account.tokenHint === '…0001', `facebook token refused: ${JSON.stringify(fb)}`)
+    const bad = (await call('social:addToken', { platform: 'FACEBOOK', token: 'EAAwrongtoken0000000009' })).data
+    expect(bad?.ok === false && /refused/.test(bad.error), `wrong token accepted: ${JSON.stringify(bad)}`)
+    expect((await call('social:addToken', { platform: 'MYSPACE', token: FB_TOKEN })).data?.ok === false, 'unknown platform accepted')
+    expect((await call('social:addToken', { platform: 'WHATSAPP', token: FB_TOKEN })).data?.ok === false, 'WhatsApp without phone number ID accepted')
+    const wa = (await call('social:addToken', { platform: 'WHATSAPP', token: FB_TOKEN, extraRef: '123456789' })).data
+    expect(wa?.ok === true && /Shop/.test(wa.account.accountName), `whatsapp refused: ${JSON.stringify(wa)}`)
+    const yt = (await call('social:addToken', { platform: 'YOUTUBE', token: 'ya29.notachannel-000000' })).data
+    expect(yt?.ok === false && /no YouTube channel/.test(yt.error), `youtube without channel accepted: ${JSON.stringify(yt)}`)
+
+    // Up to 10 per platform; the same account again only replaces its token.
+    for (let i = 1; i <= 10; i++) await call('social:addToken', { platform: 'X', token: `xtok-${i}-padding-0000` })
+    expect((await prisma.socialAccount.count({ where: { platform: 'X' } })) === 10, 'could not add 10 X accounts')
+    const eleventh = (await call('social:addToken', { platform: 'X', token: 'xtok-11-padding-0000' })).data
+    expect(eleventh?.ok === false && /10/.test(eleventh.error), `11th account accepted: ${JSON.stringify(eleventh)}`)
+    const again = (await call('social:addToken', { platform: 'X', token: 'xtok-3-padding-0000' })).data
+    expect(again?.ok === true && (await prisma.socialAccount.count({ where: { platform: 'X' } })) === 10, 'reconnecting an existing account failed or duplicated it')
+
+    // Browser sign-in
+    const noApp = (await call('social:signIn', { platform: 'FACEBOOK' })).data
+    expect(noApp?.ok === false && /developer app/.test(noApp.error), `sign-in without app: ${JSON.stringify(noApp)}`)
+    const ig = (await call('social:signIn', { platform: 'INSTAGRAM' })).data
+    expect(ig?.ok === false && /https/.test(ig.error), 'Instagram sign-in offered without an https address')
+    expect((await call('social:saveApp', { platform: 'INSTAGRAM', clientId: 'ig-app' })).data?.ok === false, 'app saved for a token-only platform')
+    expect((await call('social:saveApp', { platform: 'FACEBOOK', clientId: 'fb-app-1', clientSecret: FB_SECRET })).data?.ok === true, 'facebook app not saved')
+    const apps = await call('social:apps')
+    expect(apps.ok && apps.data[0]?.hasSecret === true && !JSON.stringify(apps).includes(FB_SECRET), 'app list wrong or leaks the client secret')
+    const job = (await call('social:signIn', { platform: 'FACEBOOK', label: 'Main page' })).data
+    expect(job?.ok === true, `sign-in did not start: ${JSON.stringify(job)}`)
+    const done = job?.ok ? await waitJob(job.jobId) : null
+    expect(done?.state === 'done' && done.account?.accountName === 'Signed In User' && done.account.method === 'signin' && !!done.account.expiresAt, `facebook sign-in failed: ${JSON.stringify(done)}`)
+    expect(seen.fbChallenge && seen.fbSecretOk, `PKCE or secret not used: ${JSON.stringify(seen)}`)
+
+    // Expired sign-in token is renewed on Check.
+    await call('social:saveApp', { platform: 'LINKEDIN', clientId: 'li-app', clientSecret: 'li-secret-abcdefgh' })
+    const lj = (await call('social:signIn', { platform: 'LINKEDIN' })).data
+    const ld = lj?.ok ? await waitJob(lj.jobId) : null
+    expect(ld?.state === 'done' && ld.account?.canRefresh === true, `linkedin sign-in failed: ${JSON.stringify(ld)}`)
+    await new Promise((r) => setTimeout(r, 1200))
+    const lt = (await call('social:test', { id: ld?.account?.id })).data
+    expect(lt?.ok === true && seen.liRefreshed && lt.account.tokenHint === '…0002', `token not renewed: ${JSON.stringify(lt)}`)
+
+    // Secrets stay in the backend, encrypted.
+    const list = await call('social:accounts')
+    const txt = JSON.stringify(list)
+    expect(list.ok && list.data.length === 14 && ![FB_TOKEN, FB_SIGNED, LI_2, 'xtok-1-'].some((t) => txt.includes(t)), `account list wrong or leaks tokens (${list.data?.length})`)
+    const secrets = await prisma.secret.findMany({ where: { scope: { in: ['social', 'social-app'] } } })
+    expect(secrets.length === 16 && secrets.every((x) => ![FB_TOKEN, FB_SIGNED, FB_SECRET, LI_2].some((t) => Buffer.from(x.encryptedValue).toString('latin1').includes(t))), `secrets missing or in plain text (${secrets.length})`)
+
+    // Remove
+    const fbId = fb?.account?.id
+    expect((await call('social:remove', { id: fbId })).data?.ok === false, 'removed without confirmation')
+    expect((await call('social:remove', { id: fbId, confirm: true })).data?.ok === true, 'remove failed')
+    expect((await prisma.secret.count({ where: { scope: 'social' } })) === 13, 'removed account left its token behind')
+    const acts = new Set((await prisma.auditLog.findMany({ where: { action: { startsWith: 'social.' } } })).map((a) => a.action))
+    for (const a of ['social.connected', 'social.reconnected', 'social.appSaved', 'social.signInStarted', 'social.tested', 'social.removed']) expect(acts.has(a), `audit missing ${a}`)
+
+    // UI
+    await win.webContents.reload()
+    let shown = false
+    for (let i = 0; i < 240 && !shown; i++) {
+      await new Promise((r) => setTimeout(r, 250))
+      shown = await win.webContents.executeJavaScript(`(() => {
+        const t = document.querySelector('[data-testid=part-tabs]:not(.hidden) [data-testid=part-tab-marketing]');
+        if (t && !document.querySelector('[data-testid=social-panel]')) t.click();
+        return document.querySelectorAll('[data-testid^=social-platform-]').length === 9 && document.querySelector('[data-testid=social-count-X]')?.textContent === '10/10';
+      })()`)
+    }
+    expect(shown, 'social accounts not shown on the marketing page')
+    await screenshot(win, 'marketing-social')
+  } catch (e) {
+    failures.push(`threw: ${(e as Error).message}`)
+  } finally {
+    setSocialTestBase(null)
+    server.close()
+    await call('auth:logout').catch(() => undefined)
+  }
+  console.log(`SMOKE_SOCIAL ${failures.length ? 'issues' : 'ok'}`)
   return failures
 }
 
@@ -10257,6 +10428,7 @@ async function smokeTestDatabase(win: BrowserWindow): Promise<string[]> {
   if (restarted.state === 'running' && want('Marketplace')) failures.push(...(await smokeTestMarketplace(win)).map((f) => `marketplace: ${f}`))
   if (restarted.state === 'running' && want('AdminRoles')) failures.push(...(await smokeTestAdminRoles(win)).map((f) => `admin roles: ${f}`))
   if (restarted.state === 'running' && want('Traffic')) failures.push(...(await smokeTestTraffic(win)).map((f) => `traffic: ${f}`))
+  if (restarted.state === 'running' && want('Social')) failures.push(...(await smokeTestSocial(win)).map((f) => `social: ${f}`))
   if (restarted.state === 'running' && want('Computer')) failures.push(...(await smokeTestComputer(win)).map((f) => `computer: ${f}`))
   if (restarted.state === 'running' && want('OneClick')) failures.push(...(await smokeTestOneClick(win)).map((f) => `one-click setup: ${f}`))
   if (restarted.state === 'running' && want('Readiness')) failures.push(...(await smokeTestReadiness(win)).map((f) => `readiness: ${f}`))
@@ -10408,6 +10580,15 @@ function registerHandlers(): void {
   handle('licences:revocationList', (req, { actor }) => revocationList(actor!, req))
   handle('licences:check', (req, { actor }) => checkLicence(actor!, req))
   handle('licences:publicKey', (_req, { actor }) => licencePublicKey(actor!))
+  handle('social:apps', () => listSocialApps())
+  handle('social:saveApp', (req, { actor }) => saveSocialApp(actor!, req))
+  handle('social:removeApp', (req, { actor }) => removeSocialApp(actor!, req))
+  handle('social:accounts', () => listSocialAccounts())
+  handle('social:addToken', (req, { actor }) => addSocialToken(actor!, req))
+  handle('social:signIn', (req, { actor }) => startSocialSignIn(actor!, req))
+  handle('social:signInStatus', (req) => socialSignInStatus(req))
+  handle('social:test', (req, { actor }) => testSocialAccount(actor!, req))
+  handle('social:remove', (req, { actor }) => removeSocialAccount(actor!, req))
   handle('traffic:sources', () => listTrafficSources())
   handle('traffic:pickLog', (_req, { event }) => pickTrafficLog(event.sender))
   handle('traffic:add', (req, { actor }) => addTrafficSource(actor!, req))

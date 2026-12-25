@@ -263,6 +263,15 @@ export interface IpcContract {
   'traffic:test': { request: { id: string }; response: import('./marketing').TrafficSourceResult }
   'traffic:remove': { request: { id: string; confirm: boolean }; response: ActionResult }
   'traffic:report': { request: { id: string; days: number }; response: import('./marketing').TrafficResult }
+  'social:apps': { request: void; response: import('./social').SocialAppRow[] }
+  'social:saveApp': { request: { platform: import('./social').SocialPlatform; clientId: string; clientSecret?: string }; response: ActionResult }
+  'social:removeApp': { request: { platform: import('./social').SocialPlatform; confirm: boolean }; response: ActionResult }
+  'social:accounts': { request: void; response: import('./social').SocialAccountRow[] }
+  'social:addToken': { request: { platform: import('./social').SocialPlatform; token: string; label?: string; extraRef?: string }; response: import('./social').SocialAccountResult }
+  'social:signIn': { request: { platform: import('./social').SocialPlatform; label?: string }; response: { ok: true; jobId: string } | { ok: false; error: string } }
+  'social:signInStatus': { request: { jobId: string }; response: import('./social').SignInStatus | null }
+  'social:test': { request: { id: string }; response: import('./social').SocialAccountResult }
+  'social:remove': { request: { id: string; confirm: boolean }; response: ActionResult }
   'market:summary': { request: void; response: import('./marketplace').MarketSummary | null }
   'market:orders': { request: { productId?: string; status?: string }; response: import('./marketplace').OrderRow[] | null }
   'market:createOrder': { request: import('./marketplace').OrderInput; response: { ok: true; id: string; number: string } | { ok: false; error: string } }
@@ -517,6 +526,15 @@ export const IPC_ACCESS: Readonly<Record<IpcChannel, Access>> = {
   'traffic:test': 'admin',
   'traffic:remove': 'admin',
   'traffic:report': 'admin',
+  'social:apps': 'admin',
+  'social:saveApp': 'admin',
+  'social:removeApp': 'admin',
+  'social:accounts': 'admin',
+  'social:addToken': 'admin',
+  'social:signIn': 'admin',
+  'social:signInStatus': 'admin',
+  'social:test': 'admin',
+  'social:remove': 'admin',
   'market:summary': 'admin',
   'market:orders': 'admin',
   'market:createOrder': 'admin',
