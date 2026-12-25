@@ -1021,6 +1021,10 @@ model SocialPostTarget {
   remoteUrl   String?
   error       String?
   publishedAt DateTime?
+  /// Phase 18 step 5: { views, likes, comments, shares, clicks } as the platform reports them (null = not reported)
+  metrics      Json?
+  metricsAt    DateTime?
+  metricsError String?
 
   @@index([postId])
 }

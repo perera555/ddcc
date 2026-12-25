@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react'
 import { TRAFFIC_DAYS, TRAFFIC_KINDS, type TrafficKind, type TrafficReport, type TrafficSourceRow } from '../../../shared/marketing'
 import { callBackend } from '../lib/backend'
 import { CampaignsPanel, PromotionAdmin } from './CampaignsPanel'
+import { MarketingReports } from './MarketingReports'
 import { PostsPanel } from './PostsPanel'
 import { SocialAccounts } from './SocialAccounts'
 
@@ -11,7 +12,7 @@ import { SocialAccounts } from './SocialAccounts'
  */
 const PLANNED: string[] = [
   'Content help: captions, hashtags, emails, video scripts, launch and offer texts, several languages; video posting for TikTok and YouTube',
-  'Marketing reports: real results from connected platforms and your visitor numbers, per campaign',
+  'Google Analytics and Search Console as visitor sources (Google sign-in)',
   'Products to promote: name, description, features, logo and screenshots from your projects and websites',
   'Graphics: posters, banners and social images from templates, made with local tools',
   'Website marketing checks: titles and descriptions (SEO), sitemap, robots.txt, social sharing previews',
@@ -317,7 +318,7 @@ export default function MarketingPanel() {
       <div className="rounded-lg border border-sky-800/60 bg-sky-950/30 p-4">
         <h2 className="text-lg font-semibold">Marketing &amp; promotion centre</h2>
         <p className="mt-1 text-sm text-sky-200" data-testid="marketing-status">
-          Steps 1 to 4 are ready: visitor numbers, social media accounts, posts published only after your approval, campaigns, free promotion for customers you choose, and paid boosts you approve and run yourself. Reports are not built yet.
+          Steps 1 to 5 are ready: visitor numbers, social media accounts, posts published only after your approval, campaigns, free promotion for customers you choose, paid boosts you approve and run yourself, and reports with real numbers. Graphics, website marketing checks and Google Analytics are not built yet.
         </p>
       </div>
       <Traffic />
@@ -325,6 +326,7 @@ export default function MarketingPanel() {
       <PostsPanel />
       <CampaignsPanel />
       <PromotionAdmin />
+      <MarketingReports />
       <div className="grid gap-4 md:grid-cols-2">
         <div className="rounded-lg border border-slate-700 bg-slate-800/50 p-4">
           <h3 className="mb-2 text-sm font-semibold">Coming next (not built yet)</h3>

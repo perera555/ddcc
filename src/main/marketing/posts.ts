@@ -4,6 +4,7 @@ import { platformInfo, type SocialPlatform } from '../../shared/social'
 import type { Actor } from '../auth/auth-service'
 import { getPrisma } from '../database/client'
 import { getDbStatus } from '../database/postgres-manager'
+import { metricsOf } from './insights'
 import { accountToken, socialRequest } from './social'
 
 /**
@@ -19,7 +20,7 @@ const G = 'https://graph.facebook.com/v21.0'
 const MAX_TEXT = 63206
 const MAX_TARGETS = 60
 
-type TargetRec = { id: string; accountId: string | null; platform: string; accountName: string; targetRef: string | null; targetName: string | null; status: string; remoteId: string | null; remoteUrl: string | null; error: string | null; publishedAt: Date | null }
+type TargetRec = { id: string; accountId: string | null; platform: string; accountName: string; targetRef: string | null; targetName: string | null; status: string; remoteId: string | null; remoteUrl: string | null; error: string | null; publishedAt: Date | null; metrics?: unknown; metricsAt?: Date | null; metricsError?: string | null }
 type PostRec = { id: string; campaignId: string | null; text: string; link: string | null; imageUrl: string | null; status: string; scheduledAt: Date | null; approvedById: string | null; approvedAt: Date | null; createdAt: Date; updatedAt: Date; targets: TargetRec[] }
 const include = { targets: { orderBy: { platform: 'asc' as const } } }
 
@@ -74,7 +75,10 @@ function row(p: PostRec, who: Map<string, string>): PostRow {
         remoteId: t.remoteId,
         remoteUrl: t.remoteUrl,
         error: t.error,
-        publishedAt: t.publishedAt?.toISOString() ?? null
+        publishedAt: t.publishedAt?.toISOString() ?? null,
+        metrics: metricsOf(t.metrics),
+        metricsAt: t.metricsAt?.toISOString() ?? null,
+        metricsError: t.metricsError ?? null
       })
     ),
     problems: problemsOf(p)

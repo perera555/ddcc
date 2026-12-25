@@ -299,6 +299,9 @@ export interface IpcContract {
   'boosts:setStatus': { request: { id: string; status: string; spent?: string; results?: string }; response: import('./campaigns').BoostResult }
   'me:promotion': { request: void; response: import('./campaigns').MyPromotion }
   'me:requestPromotion': { request: { url: string; text: string }; response: ActionResult }
+  'mreports:report': { request: { days: number; sourceId?: string }; response: import('./marketing-reports').MarketingReportResult }
+  'mreports:refresh': { request: { days: number }; response: { ok: true; updated: number; failed: number; errors: string[] } | { ok: false; error: string } }
+  'mreports:export': { request: { days: number }; response: { ok: true; path: string; rows: number } | { ok: false; error: string; cancelled?: boolean } }
   'market:summary': { request: void; response: import('./marketplace').MarketSummary | null }
   'market:orders': { request: { productId?: string; status?: string }; response: import('./marketplace').OrderRow[] | null }
   'market:createOrder': { request: import('./marketplace').OrderInput; response: { ok: true; id: string; number: string } | { ok: false; error: string } }
@@ -589,6 +592,9 @@ export const IPC_ACCESS: Readonly<Record<IpcChannel, Access>> = {
   'boosts:setStatus': 'admin',
   'me:promotion': 'signedIn',
   'me:requestPromotion': 'signedIn',
+  'mreports:report': 'admin',
+  'mreports:refresh': 'admin',
+  'mreports:export': 'admin',
   'market:summary': 'admin',
   'market:orders': 'admin',
   'market:createOrder': 'admin',

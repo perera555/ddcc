@@ -109,6 +109,8 @@ export const ACTION_LABELS: Record<string, string> = {
   'product.customerRemoved': 'Removed a product customer',
   'product.packaged': 'Made a customer package (approved)',
   'licence.issued': 'Issued a product licence',
+  'report.refreshed': 'Read post results from the platforms',
+  'report.exported': 'Saved post results as CSV',
   'campaign.created': 'Created a campaign',
   'campaign.edited': 'Edited a campaign',
   'campaign.status': 'Changed a campaign status',

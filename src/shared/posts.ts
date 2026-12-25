@@ -1,3 +1,4 @@
+import type { PostMetrics } from './marketing-reports'
 import type { SocialPlatform } from './social'
 
 /** Phase 18 step 3: posts, approved by an administrator before anything is published. */
@@ -51,6 +52,10 @@ export interface PostTargetRow {
   remoteUrl: string | null
   error: string | null
   publishedAt: string | null
+  /** Results as the platform reported them (Phase 18 step 5). */
+  metrics: PostMetrics | null
+  metricsAt: string | null
+  metricsError: string | null
 }
 
 export interface PostRow {

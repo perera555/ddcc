@@ -279,6 +279,13 @@ export function PostsPanel(): React.JSX.Element {
                   <span className={t.status === 'published' || t.status === 'posted-by-you' ? 'text-emerald-300' : t.status === 'failed' ? 'text-rose-300' : 'text-slate-400'}>{TARGET[t.status] ?? t.status}</span>
                   {t.remoteUrl && <span className="text-sky-300 select-all">{t.remoteUrl}</span>}
                   {t.error && <span className="text-rose-300">{t.error}</span>}
+                  {t.metrics && (
+                    <span className="text-slate-300" data-testid="post-metrics">
+                      {[['views', 'views'], ['likes', 'likes'], ['comments', 'comments'], ['shares', 'shares'], ['clicks', 'clicks']].filter(([k]) => t.metrics![k as 'views'] !== null).map(([k, l]) => `${t.metrics![k as 'views']} ${l}`).join(' · ')}
+                      {t.metricsAt ? ` (read ${new Date(t.metricsAt).toLocaleDateString()})` : ''}
+                    </span>
+                  )}
+                  {t.metricsError && <span className="text-amber-300">results: {t.metricsError}</span>}
                   {t.status === 'copy' && (
                     <>
                       <button className="btn-secondary text-[11px]" onClick={() => void navigator.clipboard.writeText(p.link ? `${p.text}\n${p.link}` : p.text).then(() => setMsg({ ok: true, text: 'Text copied. Paste it on the platform, then click Mark as posted.' }))}>

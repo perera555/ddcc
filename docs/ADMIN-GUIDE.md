@@ -284,8 +284,20 @@ The limits (maximum customers, monthly allowance) are checked by DDCC's backend,
 
 An approved boost cannot be changed; plan a new one instead.
 
-### 3.7 Coming next (not built yet)
-Marketing reports with real results from connected platforms and your visitor numbers, per campaign.
+### 3.7 Reports (ready)
+**Marketing › Reports** shows only real numbers. A dash (–) means nobody reported that number; DDCC never estimates.
+1. Choose **Last 7, 30 or 90 days**.
+2. Click **Refresh results from platforms**. DDCC asks each platform for the likes, comments, shares, views and clicks of every post published in that period (Facebook Pages, X, LinkedIn, Threads, Instagram, Pinterest). If a platform refuses (for example, your app has no permission to read results yet), the reason is listed, and that post's result line in **Posts** says why.
+3. The page shows totals, one line per platform and one line per campaign (planned budget, spend you recorded, results).
+4. **Paid boosts** shows the spend you entered for finished boosts, and the amounts you approved that have not finished yet.
+5. **Free promotion** shows how many customers have it and how many requests are waiting, approved or rejected.
+6. Choose a visitor source (from 3.1) to see your website visitors and how many came from social media.
+7. **Save post results (CSV)** saves one row per published post for a spreadsheet. Text that looks like a formula is made harmless.
+
+Results are read only when you click Refresh, so the page shows when they were read.
+
+### 3.8 Coming next (not built yet)
+Google Analytics and Search Console as visitor sources, graphics from templates, website marketing checks (SEO, sitemap, sharing previews) and a product launch checklist.
 
 ---
 

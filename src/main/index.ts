@@ -49,6 +49,7 @@ import { projectRelations } from './projects/relations'
 import { configPreview, logoData, pickLogo, productDetail, removeCustomer, saveBranding, saveCustomer, setLogo } from './products/branding'
 import { activateLicence, checkLicence, deactivateDevice, issueLicence, licencePublicKey, listLicences, revocationList, revokeLicence } from './products/licences'
 import { addSocialToken, listSocialAccounts, listSocialApps, removeSocialAccount, removeSocialApp, saveSocialApp, socialSignInStatus, startSocialSignIn, testSocialAccount } from './marketing/social'
+import { exportResultsCsv, marketingReport, refreshResults } from './marketing/insights'
 import { approveBoost, decidePromotion, deleteCampaign, endPromotion, grantPromotion, listBoosts, listCampaigns, listGrants, listPromotionRequests, myPromotion, promotionSettings, requestPromotion, saveBoost, saveCampaign, savePromotionSettings, setBoostStatus, setCampaignStatus } from './marketing/campaigns'
 import { approvePost, cancelPost, deletePost, facebookPages, listPosts, markPostedByYou, pinterestBoards, publishPostNow, recoverInterruptedPosts, retryPost, savePost, startPostScheduler } from './marketing/posts'
 import { addTrafficSource, listTrafficSources, pickTrafficLog, removeTrafficSource, testTrafficSource, trafficReport } from './marketing/traffic'
@@ -5906,7 +5907,7 @@ async function smokeTestLayout(win: BrowserWindow): Promise<string[]> {
     await js(`document.querySelector('[data-testid=part-tab-marketing]').click()`)
     await sleep(500)
     const mk: string = await js(`document.querySelector('[data-testid=marketing-status]')?.textContent ?? ''`)
-    expect(/Steps 1 to 4 are ready/.test(mk) && /not built yet/.test(mk) && (await js(`!!document.querySelector('[data-testid=traffic-panel]')`)), `marketing page wrong: ${mk}`)
+    expect(/Steps 1 to 5 are ready/.test(mk) && /not built yet/.test(mk) && (await js(`!!document.querySelector('[data-testid=traffic-panel]')`)), `marketing page wrong: ${mk}`)
     await screenshot(win, 'parts-marketing')
     // Going back to Setup returns to the page last open there; a hidden page button still opens its part.
     await js(`[...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'Payments').click()`)
@@ -8539,6 +8540,152 @@ async function smokeTestCampaigns(win: BrowserWindow): Promise<string[]> {
   return failures
 }
 
+/** Phase 18 step 5: marketing reports – real results read from the platforms, totals, visitors, CSV. */
+async function smokeTestMarketingReports(win: BrowserWindow): Promise<string[]> {
+  const failures: string[] = []
+  const call = (channel: string, req?: unknown): Promise<any> =>
+    win.webContents.executeJavaScript(`window.ddcc.invoke(${JSON.stringify(channel)}, ${JSON.stringify(req ?? null)})`)
+  const expect = (cond: boolean, msg: string): void => {
+    if (!cond) failures.push(msg)
+  }
+  const fs = await import('node:fs')
+  const http = await import('node:http')
+  const { tmpdir } = await import('node:os')
+  const { getPrisma } = await import('./database/client')
+  const { setSocialTestBase } = await import('./marketing/social')
+  const prisma = getPrisma()
+  const base = join(tmpdir(), `ddcc-reports-${process.pid}`)
+  fs.rmSync(base, { recursive: true, force: true })
+  fs.mkdirSync(base, { recursive: true })
+  const MON = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
+  const now = new Date()
+  now.setUTCHours(1, 0, 0, 0)
+  const stamp = `${String(now.getUTCDate()).padStart(2, '0')}/${MON[now.getUTCMonth()]}/${now.getUTCFullYear()}:01:00:00 +0000`
+  const line = (ip: string, ref: string): string => `${ip} - - [${stamp}] "GET / HTTP/1.1" 200 512 "${ref}" "Mozilla/5.0 (Windows NT 10.0) Chrome/130"`
+  fs.writeFileSync(join(base, 'access.log'), [line('1.1.1.1', 'https://l.facebook.com/'), line('2.2.2.2', 'https://t.co/abc'), line('3.3.3.3', 'https://www.google.com/'), line('4.4.4.4', 'https://l.facebook.com/')].join('\n') + '\n')
+  const T = { fb: 'EAAfbUserToken0000000rep1', fbPage: 'EAAfbPageToken0000000rep2', x: 'xtoken-report-0000000003', li: 'litoken-report-000000004' }
+  let liFailed = 0
+  const server = http.createServer((req, res) => {
+    const u = new URL(req.url ?? '/', 'http://x')
+    const auth = req.headers.authorization ?? ''
+    const is = (t: string): boolean => auth === `Bearer ${t}`
+    const send = (code: number, body: unknown, headers: Record<string, string> = {}): void => {
+      res.writeHead(code, { 'Content-Type': 'application/json', ...headers })
+      res.end(body === null ? '' : JSON.stringify(body))
+    }
+    req.resume()
+    req.on('end', () => {
+      const p = decodeURIComponent(u.pathname)
+      const no = (): void => send(401, { error: { message: 'bad token' } })
+      if (p === '/graph.facebook.com/v21.0/me') return is(T.fb) ? send(200, { id: 'fbrep', name: 'FB Rep' }) : no()
+      if (p === '/graph.facebook.com/v21.0/me/accounts') return is(T.fb) ? send(200, { data: [{ id: 'prep', name: 'Report Page', access_token: T.fbPage }] }) : no()
+      if (p === '/graph.facebook.com/v21.0/prep/feed' && req.method === 'POST') return is(T.fbPage) ? send(200, { id: 'prep_1' }) : no()
+      if (p === '/graph.facebook.com/v21.0/prep_1') return is(T.fbPage) ? send(200, { id: 'prep_1', reactions: { summary: { total_count: 5 } }, comments: { summary: { total_count: 2 } }, shares: { count: 1 } }) : no()
+      if (p === '/api.x.com/2/users/me') return is(T.x) ? send(200, { data: { id: 'xrep', username: 'repx' } }) : no()
+      if (p === '/api.x.com/2/tweets' && req.method === 'POST') return is(T.x) ? send(201, { data: { id: 'trep1' } }) : no()
+      if (p === '/api.x.com/2/tweets/trep1') return is(T.x) ? send(200, { data: { id: 'trep1', public_metrics: { impression_count: 100, like_count: 3, reply_count: 1, retweet_count: 2, quote_count: 1 } } }) : no()
+      if (p === '/api.linkedin.com/v2/userinfo') return is(T.li) ? send(200, { sub: 'lirep', name: 'Li Rep' }) : no()
+      if (p === '/api.linkedin.com/rest/posts' && req.method === 'POST') return is(T.li) ? send(201, null, { 'x-restli-id': 'urn:li:share:77' }) : no()
+      if (p === '/api.linkedin.com/rest/socialActions/urn:li:share:77') {
+        liFailed++
+        return send(403, { message: 'Not enough permissions to read social actions' })
+      }
+      send(404, { error: { message: 'not found' } })
+    })
+  })
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()))
+  setSocialTestBase(`http://127.0.0.1:${(server.address() as { port: number }).port}`)
+  const csvPath = join(base, 'results.csv')
+  try {
+    await call('auth:logout')
+    await call('auth:login', { mode: 'user', login: 'expiring', password: 'Us3r-Passw0rd!' })
+    expect(!(await call('mreports:report', { days: 30 })).ok && !(await call('mreports:refresh', { days: 30 })).ok && !(await call('mreports:export', { days: 30 })).ok, 'normal user reached marketing reports')
+    await call('auth:logout')
+    await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+    expect((await call('mreports:report', { days: 5 })).data?.ok === false, 'unsupported period accepted')
+
+    // Before anything is read, the numbers are empty – never guessed.
+    const acc: Record<string, string> = {}
+    for (const [k, platform] of [['fb', 'FACEBOOK'], ['x', 'X'], ['li', 'LINKEDIN']] as const) {
+      const r = (await call('social:addToken', { platform, token: T[k] })).data
+      if (!r?.ok) failures.push(`could not connect ${platform}: ${JSON.stringify(r)}`)
+      acc[k] = r?.account?.id
+    }
+    const cid = (await call('campaigns:save', { name: 'Report camp', budgetPlanned: '40', currency: 'USD' })).data?.campaign?.id
+    const post = (await call('posts:save', { text: '=SUM(1,1) report deal', link: 'https://shop.example.com', campaignId: cid, targets: [{ accountId: acc['fb'], targetRef: 'prep', targetName: 'Report Page' }, { accountId: acc['x'] }, { accountId: acc['li'] }] })).data?.post
+    await call('posts:approve', { id: post?.id, confirm: true })
+    const pub = (await call('posts:publish', { id: post?.id, confirm: true })).data?.post
+    expect(pub?.status === 'done', `report post not published: ${JSON.stringify(pub?.targets)}`)
+    const line0 = (await call('mreports:report', { days: 7 })).data?.report?.campaigns?.find((c: any) => c.id === cid)
+    expect(line0?.published === 3 && line0.likes === null && line0.views === null, `results shown before reading them: ${JSON.stringify(line0)}`)
+
+    // Refresh: Facebook and X answer, LinkedIn refuses – the refusal is shown, not hidden.
+    const rf = (await call('mreports:refresh', { days: 7 })).data
+    expect(rf?.ok === true && rf.updated >= 2 && rf.errors.some((e: string) => /LINKEDIN/.test(e) && /refused/.test(e)) && liFailed === 1, `refresh wrong: ${JSON.stringify(rf)}`)
+    const tg = await prisma.socialPostTarget.findMany({ where: { postId: post?.id } })
+    const of = (pl: string): any => tg.find((t) => t.platform === pl)
+    expect((of('FACEBOOK')?.metrics as any)?.likes === 5 && (of('X')?.metrics as any)?.shares === 3 && of('LINKEDIN')?.metrics === null && /refused/.test(of('LINKEDIN')?.metricsError ?? ''), `stored results wrong: ${JSON.stringify(tg.map((t) => [t.platform, t.metrics, t.metricsError]))}`)
+    const listed = (await call('posts:list')).data?.find((p: any) => p.id === post?.id)
+    expect(listed?.targets?.find((t: any) => t.platform === 'X')?.metrics?.views === 100, 'post list does not show results')
+
+    // Boosts: what you recorded as spent, and what you approved but has not finished.
+    const b1 = (await call('boosts:save', { platform: 'FACEBOOK', what: 'Report post', budget: '15', currency: 'USD', days: 3, campaignId: cid })).data?.boost
+    await call('boosts:approve', { id: b1?.id, confirm: true })
+    await call('boosts:setStatus', { id: b1?.id, status: 'launched' })
+    await call('boosts:setStatus', { id: b1?.id, status: 'finished', spent: '12.50' })
+    const b2 = (await call('boosts:save', { platform: 'X', what: 'Report post', budget: '30', currency: 'USD', days: 3 })).data?.boost
+    await call('boosts:approve', { id: b2?.id, confirm: true })
+
+    const src = (await call('traffic:add', { kind: 'ACCESS_LOG', logPath: join(base, 'access.log'), label: 'Report log' })).data?.source
+    const rep = (await call('mreports:report', { days: 7, sourceId: src?.id })).data?.report
+    const cl = rep?.campaigns?.find((c: any) => c.id === cid)
+    expect(cl?.published === 3 && cl.likes === 8 && cl.comments === 3 && cl.shares === 4 && cl.views === 100 && cl.clicks === null, `campaign results wrong: ${JSON.stringify(cl)}`)
+    expect(cl?.budgetPlanned === '40.00' && cl.spent?.[0]?.amount === '12.50', `campaign spend wrong: ${JSON.stringify(cl)}`)
+    const usd = (l: any[]): number => Number(l?.find((x: any) => x.currency === 'USD')?.amount ?? 0)
+    expect(usd(rep?.boosts?.spent) >= 12.5 && usd(rep?.boosts?.approvedNotFinished) >= 30, `boost totals wrong: ${JSON.stringify(rep?.boosts)}`)
+    const fbLine = rep?.platforms?.find((p: any) => p.platform === 'FACEBOOK')
+    expect(fbLine?.withResults >= 1 && fbLine.likes >= 5 && rep.totals.published >= 3 && rep.totals.likes >= 8, `platform totals wrong: ${JSON.stringify(rep?.platforms)}`)
+    expect(typeof rep?.promotion?.activeGrants === 'number' && typeof rep.promotion.requests.pending === 'number', 'promotion counts missing')
+    const soc = rep?.visitors?.fromSocial ?? []
+    expect(rep?.visitors?.total === 4 && soc.find((s: any) => s.name === 'Facebook')?.count >= 1 && soc.some((s: any) => s.name === 'X') && !soc.some((s: any) => /google/i.test(s.name)), `visitors from social media wrong: ${JSON.stringify(rep?.visitors)}`)
+
+    // CSV export – formulas are made harmless.
+    process.env['DDCC_TEST_SAVE_PATH'] = csvPath
+    const ex = (await call('mreports:export', { days: 7 })).data
+    const csv = fs.existsSync(csvPath) ? fs.readFileSync(csvPath, 'utf8') : ''
+    expect(ex?.ok === true && ex.rows >= 3 && csv.startsWith('\ufeffpublished_at,') && csv.includes(`"'=SUM(1,1) report deal"`) && !/,=SUM/.test(csv) && csv.includes('Report camp'), `CSV wrong: ${JSON.stringify(ex)} ${csv.slice(0, 300)}`)
+    const leak = csv + JSON.stringify(rep) + JSON.stringify(listed)
+    expect(!Object.values(T).some((t) => leak.includes(t)), 'a token leaked into the report or CSV')
+
+    const acts = new Set((await prisma.auditLog.findMany({ where: { action: { startsWith: 'report.' } } })).map((a) => a.action))
+    for (const a of ['report.refreshed', 'report.exported']) expect(acts.has(a), `audit missing ${a}`)
+
+    // UI
+    await win.webContents.reload()
+    let shown = false
+    for (let i = 0; i < 240 && !shown; i++) {
+      await new Promise((r) => setTimeout(r, 250))
+      shown = await win.webContents.executeJavaScript(`(() => {
+        const t = document.querySelector('[data-testid=part-tabs]:not(.hidden) [data-testid=part-tab-marketing]');
+        if (t && !document.querySelector('[data-testid=mreports-panel]')) t.click();
+        return /Report camp/.test(document.querySelector('[data-testid=mreports-campaigns]')?.textContent ?? '') && /12\\.50 USD/.test(document.querySelector('[data-testid=mreports-spent]')?.textContent ?? '') && !!document.querySelector('[data-testid=post-metrics]');
+      })()`)
+    }
+    expect(shown, 'reports not shown on the marketing page')
+    await win.webContents.executeJavaScript(`document.querySelector('[data-testid=mreports-panel]')?.scrollIntoView()`)
+    await screenshot(win, 'marketing-reports')
+  } catch (e) {
+    failures.push(`threw: ${(e as Error).message}`)
+  } finally {
+    delete process.env['DDCC_TEST_SAVE_PATH']
+    setSocialTestBase(null)
+    server.close()
+    await call('auth:logout').catch(() => undefined)
+  }
+  console.log(`SMOKE_MREPORTS ${failures.length ? 'issues' : 'ok'}`)
+  return failures
+}
+
 /** Phase 4 step 4: loading project data (SQL files, Prisma migrations) with preview and approval. */
 async function smokeTestProjectData(win: BrowserWindow): Promise<string[]> {
   const failures: string[] = []
@@ -10759,6 +10906,7 @@ async function smokeTestDatabase(win: BrowserWindow): Promise<string[]> {
   if (restarted.state === 'running' && want('Social')) failures.push(...(await smokeTestSocial(win)).map((f) => `social: ${f}`))
   if (restarted.state === 'running' && want('Posts')) failures.push(...(await smokeTestPosts(win)).map((f) => `posts: ${f}`))
   if (restarted.state === 'running' && want('Campaigns')) failures.push(...(await smokeTestCampaigns(win)).map((f) => `campaigns: ${f}`))
+  if (restarted.state === 'running' && want('MarketingReports')) failures.push(...(await smokeTestMarketingReports(win)).map((f) => `marketing reports: ${f}`))
   if (restarted.state === 'running' && want('Computer')) failures.push(...(await smokeTestComputer(win)).map((f) => `computer: ${f}`))
   if (restarted.state === 'running' && want('OneClick')) failures.push(...(await smokeTestOneClick(win)).map((f) => `one-click setup: ${f}`))
   if (restarted.state === 'running' && want('Readiness')) failures.push(...(await smokeTestReadiness(win)).map((f) => `readiness: ${f}`))
@@ -10914,6 +11062,9 @@ function registerHandlers(): void {
   handle('licences:revocationList', (req, { actor }) => revocationList(actor!, req))
   handle('licences:check', (req, { actor }) => checkLicence(actor!, req))
   handle('licences:publicKey', (_req, { actor }) => licencePublicKey(actor!))
+  handle('mreports:report', (req) => marketingReport(req))
+  handle('mreports:refresh', (req, { actor }) => refreshResults(actor!, req))
+  handle('mreports:export', (req, { actor, event }) => exportResultsCsv(actor!, event.sender, req))
   handle('campaigns:list', () => listCampaigns())
   handle('campaigns:save', (req, { actor }) => saveCampaign(actor!, req))
   handle('campaigns:setStatus', (req, { actor }) => setCampaignStatus(actor!, req))
