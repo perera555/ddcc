@@ -20,7 +20,7 @@ const MAX_TEXT = 63206
 const MAX_TARGETS = 60
 
 type TargetRec = { id: string; accountId: string | null; platform: string; accountName: string; targetRef: string | null; targetName: string | null; status: string; remoteId: string | null; remoteUrl: string | null; error: string | null; publishedAt: Date | null }
-type PostRec = { id: string; text: string; link: string | null; imageUrl: string | null; status: string; scheduledAt: Date | null; approvedById: string | null; approvedAt: Date | null; createdAt: Date; updatedAt: Date; targets: TargetRec[] }
+type PostRec = { id: string; campaignId: string | null; text: string; link: string | null; imageUrl: string | null; status: string; scheduledAt: Date | null; approvedById: string | null; approvedAt: Date | null; createdAt: Date; updatedAt: Date; targets: TargetRec[] }
 const include = { targets: { orderBy: { platform: 'asc' as const } } }
 
 const lengthFor = (p: SocialPlatform, text: string, link: string | null): number => (p === 'FACEBOOK' || p === 'PINTEREST' ? text.length : text.length + (link ? (p === 'X' ? 24 : link.length + 1) : 0))
@@ -56,6 +56,7 @@ function row(p: PostRec, who: Map<string, string>): PostRow {
     link: p.link,
     imageUrl: p.imageUrl,
     status: p.status as PostStatus,
+    campaignId: p.campaignId,
     scheduledAt: p.scheduledAt?.toISOString() ?? null,
     approvedBy: p.approvedById ? (who.get(p.approvedById) ?? null) : null,
     approvedAt: p.approvedAt?.toISOString() ?? null,
@@ -133,7 +134,9 @@ export async function savePost(actor: Actor, raw: SavePostInput | undefined): Pr
     seen.add(key)
     targets.push({ accountId: a.id, platform: a.platform, accountName: a.accountName, targetRef: ref || null, targetName: ref ? String(t?.targetName ?? '').slice(0, 120) || null : null, status: 'pending' })
   }
-  const data = { text, link: link.value, imageUrl: image.value, scheduledAt, status: 'draft', approvedById: null, approvedAt: null }
+  const campaignId = String(raw?.campaignId ?? '') || null
+  if (campaignId && !(await prisma.campaign.findUnique({ where: { id: campaignId } }))) return { ok: false, error: 'Campaign not found.' }
+  const data = { text, link: link.value, imageUrl: image.value, scheduledAt, campaignId, status: 'draft', approvedById: null, approvedAt: null }
   let id = String(raw?.id ?? '')
   if (id) {
     const old = await prisma.socialPost.findUnique({ where: { id } })

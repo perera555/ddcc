@@ -282,6 +282,23 @@ export interface IpcContract {
   'posts:markPosted': { request: { targetId: string }; response: import('./posts').PostResult }
   'posts:fbPages': { request: { accountId: string }; response: Array<{ id: string; name: string }> | { error: string } }
   'posts:pinBoards': { request: { accountId: string }; response: Array<{ id: string; name: string }> | { error: string } }
+  'campaigns:list': { request: void; response: import('./campaigns').CampaignRow[] }
+  'campaigns:save': { request: import('./campaigns').SaveCampaignInput; response: import('./campaigns').CampaignResult }
+  'campaigns:setStatus': { request: { id: string; status: string }; response: import('./campaigns').CampaignResult }
+  'campaigns:delete': { request: { id: string; confirm: boolean }; response: ActionResult }
+  'promo:settings': { request: void; response: import('./campaigns').PromotionSettings }
+  'promo:saveSettings': { request: { maxFreeCustomers: number }; response: ActionResult }
+  'promo:grants': { request: void; response: import('./campaigns').PromotionGrantRow[] }
+  'promo:grant': { request: { userId: string; perMonth: number; note?: string }; response: ActionResult }
+  'promo:end': { request: { userId: string }; response: ActionResult }
+  'promo:requests': { request: void; response: import('./campaigns').PromotionRequestRow[] }
+  'promo:decide': { request: { id: string; approve: boolean; reason?: string; confirm: boolean }; response: ActionResult & { postId?: string } }
+  'boosts:list': { request: void; response: import('./campaigns').BoostRow[] }
+  'boosts:save': { request: import('./campaigns').SaveBoostInput; response: import('./campaigns').BoostResult }
+  'boosts:approve': { request: { id: string; confirm: boolean }; response: import('./campaigns').BoostResult }
+  'boosts:setStatus': { request: { id: string; status: string; spent?: string; results?: string }; response: import('./campaigns').BoostResult }
+  'me:promotion': { request: void; response: import('./campaigns').MyPromotion }
+  'me:requestPromotion': { request: { url: string; text: string }; response: ActionResult }
   'market:summary': { request: void; response: import('./marketplace').MarketSummary | null }
   'market:orders': { request: { productId?: string; status?: string }; response: import('./marketplace').OrderRow[] | null }
   'market:createOrder': { request: import('./marketplace').OrderInput; response: { ok: true; id: string; number: string } | { ok: false; error: string } }
@@ -555,6 +572,23 @@ export const IPC_ACCESS: Readonly<Record<IpcChannel, Access>> = {
   'posts:markPosted': 'admin',
   'posts:fbPages': 'admin',
   'posts:pinBoards': 'admin',
+  'campaigns:list': 'admin',
+  'campaigns:save': 'admin',
+  'campaigns:setStatus': 'admin',
+  'campaigns:delete': 'admin',
+  'promo:settings': 'admin',
+  'promo:saveSettings': 'admin',
+  'promo:grants': 'admin',
+  'promo:grant': 'admin',
+  'promo:end': 'admin',
+  'promo:requests': 'admin',
+  'promo:decide': 'admin',
+  'boosts:list': 'admin',
+  'boosts:save': 'admin',
+  'boosts:approve': 'admin',
+  'boosts:setStatus': 'admin',
+  'me:promotion': 'signedIn',
+  'me:requestPromotion': 'signedIn',
   'market:summary': 'admin',
   'market:orders': 'admin',
   'market:createOrder': 'admin',

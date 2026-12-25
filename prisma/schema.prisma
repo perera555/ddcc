@@ -60,6 +60,8 @@ model User {
   auditLogs         AuditLog[]
   notifications     Notification[]
   approvedComputers Computer[]
+  promotionGrant    PromotionGrant?
+  promotionRequests PromotionRequest[]
 }
 
 /// Per-user override of a module permission (on top of the user's plan).
@@ -995,6 +997,9 @@ model SocialPost {
   createdAt    DateTime           @default(now())
   updatedAt    DateTime           @updatedAt
   targets      SocialPostTarget[]
+  campaignId   String?
+  campaign     Campaign?          @relation(fields: [campaignId], references: [id], onDelete: SetNull)
+  promotionRequests PromotionRequest[]
 
   @@index([status, scheduledAt])
 }
@@ -1018,4 +1023,79 @@ model SocialPostTarget {
   publishedAt DateTime?
 
   @@index([postId])
+}
+
+/// Phase 18 step 4: a campaign groups posts and boosts. The budget is your plan only: DDCC never spends money.
+model Campaign {
+  id            String       @id @default(cuid())
+  name          String
+  goal          String?
+  websiteUrl    String?
+  startsOn      String?
+  endsOn        String?
+  budgetPlanned Decimal?     @db.Decimal(12, 2)
+  currency      String?
+  /// planned, active, finished, cancelled
+  status        String       @default("planned")
+  createdById   String?
+  createdAt     DateTime     @default(now())
+  updatedAt     DateTime     @updatedAt
+  posts         SocialPost[]
+  boosts        AdBoost[]
+}
+
+/// Phase 18 step 4: free promotion given by an administrator to a customer (a DDCC user), with a monthly allowance.
+model PromotionGrant {
+  id          String   @id @default(cuid())
+  userId      String   @unique
+  user        User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  perMonth    Int
+  active      Boolean  @default(true)
+  note        String?
+  grantedById String?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+}
+
+/// Phase 18 step 4: a customer's request for free promotion. Approval makes a draft post (which needs its own approval).
+model PromotionRequest {
+  id          String      @id @default(cuid())
+  userId      String
+  user        User        @relation(fields: [userId], references: [id], onDelete: Cascade)
+  url         String
+  text        String
+  /// YYYY-MM, for the monthly allowance
+  month       String
+  /// pending, approved, rejected
+  status      String      @default("pending")
+  reason      String?
+  decidedById String?
+  decidedAt   DateTime?
+  postId      String?
+  post        SocialPost? @relation(fields: [postId], references: [id], onDelete: SetNull)
+  createdAt   DateTime    @default(now())
+
+  @@index([userId, month])
+}
+
+/// Phase 18 step 4: a paid boost you plan and approve here and run yourself in the platform's ads manager.
+model AdBoost {
+  id           String    @id @default(cuid())
+  campaignId   String?
+  campaign     Campaign? @relation(fields: [campaignId], references: [id], onDelete: SetNull)
+  platform     String
+  what         String
+  budget       Decimal   @db.Decimal(12, 2)
+  currency     String
+  days         Int
+  audience     String?
+  /// planned, approved, launched, finished, cancelled
+  status       String    @default("planned")
+  approvedById String?
+  approvedAt   DateTime?
+  spent        Decimal?  @db.Decimal(12, 2)
+  results      String?
+  createdById  String?
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
 }

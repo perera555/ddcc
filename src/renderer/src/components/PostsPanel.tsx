@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
+import type { CampaignRow } from '../../../shared/campaigns'
 import { POST_LATE_LIMIT_HOURS, POST_SUPPORT, type PostRow, type PostTargetInput } from '../../../shared/posts'
 import { platformInfo, type SocialAccountRow } from '../../../shared/social'
 import { callBackend } from '../lib/backend'
@@ -33,6 +34,9 @@ function Editor(props: { post: PostRow | null; accounts: SocialAccountRow[]; onD
   const [targets, setTargets] = useState<PostTargetInput[]>(p?.targets.filter((t) => t.accountId).map((t) => ({ accountId: t.accountId!, targetRef: t.targetRef ?? undefined, targetName: t.targetName ?? undefined })) ?? [])
   const [choices, setChoices] = useState<Record<string, Array<{ id: string; name: string }> | string>>({})
   const [err, setErr] = useState<string | null>(null)
+  const [campaignId, setCampaignId] = useState(p?.campaignId ?? '')
+  const [campaigns, setCampaigns] = useState<CampaignRow[]>([])
+  useEffect(() => void callBackend('campaigns:list').then((r) => r.ok && setCampaigns(r.data.filter((c) => c.status !== 'cancelled' || c.id === p?.campaignId))), [p?.campaignId])
 
   const loadChoices = async (a: SocialAccountRow): Promise<void> => {
     if (choices[a.id]) return
@@ -59,7 +63,7 @@ function Editor(props: { post: PostRow | null; accounts: SocialAccountRow[]; onD
 
   const save = async (): Promise<void> => {
     setErr(null)
-    const r = await callBackend('posts:save', { id: p?.id, text, link, imageUrl, scheduledAt: when ? new Date(when).toISOString() : undefined, targets })
+    const r = await callBackend('posts:save', { id: p?.id, text, link, imageUrl, scheduledAt: when ? new Date(when).toISOString() : undefined, targets, campaignId: campaignId || undefined })
     if (!r.ok) return setErr(r.error)
     if (!r.data.ok) return setErr(r.data.error)
     props.onDone({ ok: true, text: p?.status === 'approved' ? 'Saved. Because it changed, it needs your approval again.' : 'Saved as a draft. Approve it when it is ready.' })
@@ -91,6 +95,19 @@ function Editor(props: { post: PostRow | null; accounts: SocialAccountRow[]; onD
         <input type="datetime-local" className={input} value={when} onChange={(e) => setWhen(e.target.value)} data-testid="post-when" />
         <span className="text-slate-500">Empty = when you click Publish now. DDCC must be running at that time.</span>
       </label>
+      {campaigns.length > 0 && (
+        <label className="flex items-center gap-2 text-slate-300">
+          Campaign:
+          <select className={input} value={campaignId} onChange={(e) => setCampaignId(e.target.value)} data-testid="post-campaign">
+            <option value="">None</option>
+            {campaigns.map((c) => (
+              <option key={c.id} value={c.id}>
+                {c.name}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
       <div>
         <div className="mb-1 font-semibold text-slate-300">Post to</div>
         {props.accounts.length === 0 && <p className="text-slate-500">No social media accounts connected yet (see Social media accounts above).</p>}

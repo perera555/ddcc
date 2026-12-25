@@ -10,6 +10,7 @@ import ChangePasswordScreen from './components/ChangePasswordScreen'
 import DatabasePanel from './components/DatabasePanel'
 import LoginScreen from './components/LoginScreen'
 import UserOverview from './components/UserOverview'
+import { MyPromotion } from './components/MyPromotion'
 import PaymentsPanel from './components/PaymentsPanel'
 import PlansPanel from './components/PlansPanel'
 import ProjectsPanel from './components/ProjectsPanel'
@@ -228,6 +229,7 @@ export default function App() {
         ) : (
           <main className="flex flex-1 flex-col items-center gap-6 overflow-y-auto p-6">
             <UserOverview />
+            <MyPromotion />
             <ProjectsPanel isAdmin={false} />
             {status}
           </main>

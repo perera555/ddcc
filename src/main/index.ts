@@ -49,6 +49,7 @@ import { projectRelations } from './projects/relations'
 import { configPreview, logoData, pickLogo, productDetail, removeCustomer, saveBranding, saveCustomer, setLogo } from './products/branding'
 import { activateLicence, checkLicence, deactivateDevice, issueLicence, licencePublicKey, listLicences, revocationList, revokeLicence } from './products/licences'
 import { addSocialToken, listSocialAccounts, listSocialApps, removeSocialAccount, removeSocialApp, saveSocialApp, socialSignInStatus, startSocialSignIn, testSocialAccount } from './marketing/social'
+import { approveBoost, decidePromotion, deleteCampaign, endPromotion, grantPromotion, listBoosts, listCampaigns, listGrants, listPromotionRequests, myPromotion, promotionSettings, requestPromotion, saveBoost, saveCampaign, savePromotionSettings, setBoostStatus, setCampaignStatus } from './marketing/campaigns'
 import { approvePost, cancelPost, deletePost, facebookPages, listPosts, markPostedByYou, pinterestBoards, publishPostNow, recoverInterruptedPosts, retryPost, savePost, startPostScheduler } from './marketing/posts'
 import { addTrafficSource, listTrafficSources, pickTrafficLog, removeTrafficSource, testTrafficSource, trafficReport } from './marketing/traffic'
 import { addRelease, addTicketMessage, approvePayment, cancelOrder, createOrder, createTicket, deliverOrder, listOrders, listReleases, listTickets, marketSummary, pickEvidence, refundOrder, saveDocs } from './products/marketplace'
@@ -5905,7 +5906,7 @@ async function smokeTestLayout(win: BrowserWindow): Promise<string[]> {
     await js(`document.querySelector('[data-testid=part-tab-marketing]').click()`)
     await sleep(500)
     const mk: string = await js(`document.querySelector('[data-testid=marketing-status]')?.textContent ?? ''`)
-    expect(/Steps 1 to 3 are ready/.test(mk) && /not built yet/.test(mk) && (await js(`!!document.querySelector('[data-testid=traffic-panel]')`)), `marketing page wrong: ${mk}`)
+    expect(/Steps 1 to 4 are ready/.test(mk) && /not built yet/.test(mk) && (await js(`!!document.querySelector('[data-testid=traffic-panel]')`)), `marketing page wrong: ${mk}`)
     await screenshot(win, 'parts-marketing')
     // Going back to Setup returns to the page last open there; a hidden page button still opens its part.
     await js(`[...document.querySelectorAll('[data-testid=admin-tabs] button')].find(b => b.textContent === 'Payments').click()`)
@@ -8391,6 +8392,153 @@ async function smokeTestPosts(win: BrowserWindow): Promise<string[]> {
   return failures
 }
 
+/** Phase 18 step 4: campaigns, free promotion for chosen customers (limits in the backend), paid boosts. */
+async function smokeTestCampaigns(win: BrowserWindow): Promise<string[]> {
+  const failures: string[] = []
+  const call = (channel: string, req?: unknown): Promise<any> =>
+    win.webContents.executeJavaScript(`window.ddcc.invoke(${JSON.stringify(channel)}, ${JSON.stringify(req ?? null)})`)
+  const expect = (cond: boolean, msg: string): void => {
+    if (!cond) failures.push(msg)
+  }
+  const { getPrisma } = await import('./database/client')
+  const { hashPassword } = await import('./auth/password')
+  const prisma = getPrisma()
+  const owner = { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' }
+  const PW = 'Pr0mo-Passw0rd!'
+  const as = async (u: string): Promise<void> => {
+    await call('auth:logout')
+    const r = await call('auth:login', { mode: 'user', login: u, password: PW })
+    if (r.data?.ok !== true) failures.push(`${u} could not sign in: ${JSON.stringify(r)}`)
+  }
+  try {
+    const hash = await hashPassword(PW)
+    await prisma.user.createMany({
+      data: ['promoa', 'promob', 'promoc'].map((u) => ({ fullName: `Promo ${u.slice(-1).toUpperCase()}`, email: `${u}@example.com`, username: u, passwordHash: hash, role: 'USER' as const, status: 'ACTIVE' as const }))
+    })
+    const uid = async (u: string): Promise<string> => (await prisma.user.findUniqueOrThrow({ where: { username: u } })).id
+    const paymentsBefore = await prisma.payment.count()
+
+    // A customer cannot use the administrator parts.
+    await as('promoa')
+    expect(!(await call('campaigns:list')).ok && !(await call('boosts:save', { platform: 'X', what: 'x', budget: '1', currency: 'USD', days: 1 })).ok && !(await call('promo:grant', { userId: await uid('promoa'), perMonth: 9 })).ok, 'customer reached campaign administration')
+    expect((await call('me:promotion')).data?.grant === null, 'customer has free promotion without a grant')
+    expect((await call('me:requestPromotion', { url: 'https://a.example.com', text: 'Please promote my shop' })).data?.ok === false, 'request without a grant accepted')
+    await call('auth:logout')
+    await call('auth:login', owner)
+
+    // Campaigns
+    expect((await call('campaigns:save', { name: 'X', startsOn: '2027-02-01' })).data?.ok === false, 'one-letter name accepted')
+    expect((await call('campaigns:save', { name: 'Bad dates', startsOn: '2027-02-10', endsOn: '2027-02-01' })).data?.ok === false, 'end before start accepted')
+    expect((await call('campaigns:save', { name: 'No currency', budgetPlanned: '50' })).data?.ok === false, 'budget without currency accepted')
+    const camp = (await call('campaigns:save', { name: 'Summer sale', goal: 'More shop visits', websiteUrl: 'https://shop.example.com', startsOn: '2027-06-01', endsOn: '2027-06-30', budgetPlanned: '50', currency: 'usd' })).data
+    expect(camp?.ok === true && camp.campaign.budgetPlanned === '50.00' && camp.campaign.currency === 'USD', `campaign not saved: ${JSON.stringify(camp)}`)
+    const cid = camp?.campaign?.id
+    const post = (await call('posts:save', { text: 'Summer sale starts!', scheduledAt: '2027-06-01T09:00:00.000Z', targets: [], campaignId: cid })).data
+    expect(post?.post?.campaignId === cid, 'post not linked to the campaign')
+    const listed = (await call('campaigns:list')).data?.find((c: any) => c.id === cid)
+    expect(listed?.posts?.length === 1 && listed.posts[0].scheduledAt === '2027-06-01T09:00:00.000Z', 'campaign calendar misses the post')
+    expect((await call('campaigns:delete', { id: cid, confirm: true })).data?.ok === false, 'campaign with posts deleted')
+    const empty = (await call('campaigns:save', { name: 'Empty one' })).data?.campaign?.id
+    expect((await call('campaigns:delete', { id: empty })).data?.ok === false && (await call('campaigns:delete', { id: empty, confirm: true })).data?.ok === true, 'empty campaign delete wrong')
+    expect((await call('campaigns:setStatus', { id: cid, status: 'active' })).data?.campaign?.status === 'active', 'status not changed')
+
+    // Free promotion: maximum customers
+    expect(/off/.test((await call('promo:grant', { userId: await uid('promoa'), perMonth: 2 })).data?.error ?? ''), 'grant allowed while free promotion is off')
+    expect((await call('promo:saveSettings', { maxFreeCustomers: -1 })).data?.ok === false, 'negative maximum accepted')
+    await call('promo:saveSettings', { maxFreeCustomers: 1 })
+    expect((await call('promo:grant', { userId: await uid('promoa'), perMonth: 2, note: 'Friend' })).data?.ok === true, 'grant failed')
+    expect(/maximum of 1/.test((await call('promo:grant', { userId: await uid('promob'), perMonth: 1 })).data?.error ?? ''), 'grant over the maximum allowed')
+    expect((await call('promo:grant', { userId: await uid('promoa'), perMonth: 2 })).data?.ok === true, 'changing an existing grant blocked by the maximum')
+    expect((await call('promo:grant', { userId: await prisma.user.findUniqueOrThrow({ where: { username: 'owner' } }).then((u) => u.id), perMonth: 1 })).data?.ok === false, 'administrator given customer promotion')
+    await call('promo:saveSettings', { maxFreeCustomers: 2 })
+    expect((await call('promo:grant', { userId: await uid('promob'), perMonth: 1 })).data?.ok === true, 'grant after raising the maximum failed')
+    expect((await call('promo:settings')).data?.activeGrants === 2, 'active grant count wrong')
+
+    // Monthly allowance (customer side)
+    await as('promoa')
+    expect((await call('me:promotion')).data?.grant?.left === 2, 'allowance not shown')
+    expect((await call('me:requestPromotion', { url: 'ftp://a.example.com', text: 'Please promote my shop' })).data?.ok === false, 'bad address accepted')
+    expect((await call('me:requestPromotion', { url: 'https://a.example.com', text: 'short' })).data?.ok === false, 'too short text accepted')
+    expect((await call('me:requestPromotion', { url: 'https://a.example.com', text: 'New year offer: 20% off all cakes' })).data?.ok === true, 'first request refused')
+    expect((await call('me:requestPromotion', { url: 'https://a.example.com/menu', text: 'Our new menu is online now' })).data?.ok === true, 'second request refused')
+    const third = (await call('me:requestPromotion', { url: 'https://a.example.com', text: 'One more please, thank you' })).data
+    expect(third?.ok === false && /used all 2/.test(third.error), `allowance not enforced: ${JSON.stringify(third)}`)
+    expect(!(await call('promo:decide', { id: 'x', approve: true, confirm: true })).ok, 'customer could decide requests')
+
+    // Administrator decides
+    await call('auth:logout')
+    await call('auth:login', owner)
+    const reqs = (await call('promo:requests')).data ?? []
+    const first = reqs.find((r: any) => /cakes/.test(r.text))
+    const second = reqs.find((r: any) => /menu/.test(r.text))
+    expect((await call('promo:decide', { id: first?.id, approve: true })).data?.ok === false, 'decided without confirmation')
+    const ap = (await call('promo:decide', { id: first?.id, approve: true, confirm: true })).data
+    const madePost = ap?.postId ? await prisma.socialPost.findUnique({ where: { id: ap.postId } }) : null
+    expect(ap?.ok === true && madePost?.status === 'draft' && madePost.link === 'https://a.example.com/' && /cakes/.test(madePost.text), `approval did not make a draft post: ${JSON.stringify(ap)}`)
+    expect((await call('promo:decide', { id: first?.id, approve: false, confirm: true })).data?.ok === false, 'request decided twice')
+    expect((await call('promo:decide', { id: second?.id, approve: false, reason: 'Not this month', confirm: true })).data?.ok === true, 'reject failed')
+    await as('promoa')
+    const mine = (await call('me:promotion')).data
+    expect(mine?.grant?.left === 1 && mine.requests.some((r: any) => r.reason === 'Not this month'), `a rejected request still counts: ${JSON.stringify(mine?.grant)}`)
+    expect((await call('me:requestPromotion', { url: 'https://a.example.com', text: 'Weekend special: free delivery' })).data?.ok === true, 'request after a rejection refused')
+    expect((await prisma.payment.count()) === paymentsBefore, 'free promotion created a payment')
+
+    // UI: the customer's own card
+    await win.webContents.reload()
+    let card = false
+    for (let i = 0; i < 240 && !card; i++) {
+      await new Promise((r) => setTimeout(r, 250))
+      card = await win.webContents.executeJavaScript(`/0 more free promotion/.test(document.querySelector('[data-testid=my-promotion-left]')?.textContent ?? '')`)
+    }
+    expect(card, 'customer does not see their free promotion card')
+    await screenshot(win, 'customer-promotion')
+    await call('auth:logout')
+    await call('auth:login', owner)
+    expect((await call('promo:end', { userId: await uid('promob') })).data?.ok === true && (await call('promo:settings')).data?.activeGrants === 1, 'ending a grant failed')
+
+    // Paid boosts: DDCC never spends; you approve the cost and run it yourself.
+    expect((await call('boosts:save', { platform: 'FACEBOOK', what: 'Summer post', budget: '0', currency: 'USD', days: 5 })).data?.ok === false, 'zero budget accepted')
+    expect((await call('boosts:save', { platform: 'FACEBOOK', what: 'Summer post', budget: '20', currency: 'US', days: 5 })).data?.ok === false, 'bad currency accepted')
+    expect((await call('boosts:save', { platform: 'MYSPACE', what: 'Summer post', budget: '20', currency: 'USD', days: 5 })).data?.ok === false, 'unknown platform accepted')
+    const b = (await call('boosts:save', { platform: 'FACEBOOK', what: 'Summer sale post', budget: '20', currency: 'usd', days: 5, audience: 'Colombo, 18-45', campaignId: cid })).data?.boost
+    expect(b?.status === 'planned' && b.budget === '20.00' && b.currency === 'USD', `boost not planned: ${JSON.stringify(b)}`)
+    expect((await call('boosts:setStatus', { id: b?.id, status: 'launched' })).data?.ok === false, 'boost started before approval')
+    expect((await call('boosts:approve', { id: b?.id })).data?.ok === false, 'cost approved without confirmation')
+    const ab = (await call('boosts:approve', { id: b?.id, confirm: true })).data?.boost
+    expect(ab?.status === 'approved' && ab.approvedBy === 'owner', 'boost approval failed')
+    expect((await call('boosts:save', { id: b?.id, platform: 'FACEBOOK', what: 'Bigger', budget: '200', currency: 'USD', days: 5 })).data?.ok === false, 'approved boost budget changed')
+    expect((await call('boosts:setStatus', { id: b?.id, status: 'launched' })).data?.boost?.status === 'launched', 'launch not recorded')
+    expect((await call('boosts:setStatus', { id: b?.id, status: 'finished' })).data?.ok === false, 'finished without the amount spent')
+    expect((await call('boosts:setStatus', { id: b?.id, status: 'finished', spent: '18.40', results: '1,200 reached' })).data?.boost?.spent === '18.40', 'spent not recorded')
+    expect((await call('boosts:setStatus', { id: b?.id, status: 'cancelled' })).data?.ok === false, 'finished boost cancelled')
+    expect((await call('campaigns:list')).data?.find((c: any) => c.id === cid)?.spentRecorded === '18.40', 'campaign spend not summed')
+
+    const acts = new Set((await prisma.auditLog.findMany({ where: { OR: [{ action: { startsWith: 'campaign.' } }, { action: { startsWith: 'promotion.' } }, { action: { startsWith: 'boost.' } }] } })).map((a) => a.action))
+    for (const a of ['campaign.created', 'campaign.deleted', 'promotion.settings', 'promotion.granted', 'promotion.requested', 'promotion.approved', 'promotion.rejected', 'promotion.ended', 'boost.planned', 'boost.approved', 'boost.launched', 'boost.finished']) expect(acts.has(a), `audit missing ${a}`)
+
+    // UI: administrator
+    await win.webContents.reload()
+    let shown = false
+    for (let i = 0; i < 240 && !shown; i++) {
+      await new Promise((r) => setTimeout(r, 250))
+      shown = await win.webContents.executeJavaScript(`(() => {
+        const t = document.querySelector('[data-testid=part-tabs]:not(.hidden) [data-testid=part-tab-marketing]');
+        if (t && !document.querySelector('[data-testid=campaigns-panel]')) t.click();
+        return !!document.querySelector('[data-testid="campaign-Summer sale"]') && /1 of 2 in use/.test(document.querySelector('[data-testid=promo-usage]')?.textContent ?? '') && !!document.querySelector('[data-testid=boosts-panel] [data-testid=boost-status]');
+      })()`)
+    }
+    expect(shown, 'campaigns, promotion or boosts not shown on the marketing page')
+    await win.webContents.executeJavaScript(`document.querySelector('[data-testid=campaigns-panel]')?.scrollIntoView()`)
+    await screenshot(win, 'marketing-campaigns')
+  } catch (e) {
+    failures.push(`threw: ${(e as Error).message}`)
+  } finally {
+    await call('auth:logout').catch(() => undefined)
+  }
+  console.log(`SMOKE_CAMPAIGNS ${failures.length ? 'issues' : 'ok'}`)
+  return failures
+}
+
 /** Phase 4 step 4: loading project data (SQL files, Prisma migrations) with preview and approval. */
 async function smokeTestProjectData(win: BrowserWindow): Promise<string[]> {
   const failures: string[] = []
@@ -10610,6 +10758,7 @@ async function smokeTestDatabase(win: BrowserWindow): Promise<string[]> {
   if (restarted.state === 'running' && want('Traffic')) failures.push(...(await smokeTestTraffic(win)).map((f) => `traffic: ${f}`))
   if (restarted.state === 'running' && want('Social')) failures.push(...(await smokeTestSocial(win)).map((f) => `social: ${f}`))
   if (restarted.state === 'running' && want('Posts')) failures.push(...(await smokeTestPosts(win)).map((f) => `posts: ${f}`))
+  if (restarted.state === 'running' && want('Campaigns')) failures.push(...(await smokeTestCampaigns(win)).map((f) => `campaigns: ${f}`))
   if (restarted.state === 'running' && want('Computer')) failures.push(...(await smokeTestComputer(win)).map((f) => `computer: ${f}`))
   if (restarted.state === 'running' && want('OneClick')) failures.push(...(await smokeTestOneClick(win)).map((f) => `one-click setup: ${f}`))
   if (restarted.state === 'running' && want('Readiness')) failures.push(...(await smokeTestReadiness(win)).map((f) => `readiness: ${f}`))
@@ -10659,7 +10808,11 @@ function runSmokeTest(win: BrowserWindow): void {
       )) as { info: string | null; nodeExposed: boolean; api: string }
       if (result.info) {
         // A crash inside a test step is reported as a failure instead of waiting for the overall timeout.
-        const failures = await smokeTestDatabase(win).catch((e: unknown) => [`test crashed: ${e instanceof Error ? (e.stack ?? e.message) : String(e)}`])
+        const failures = await smokeTestDatabase(win).catch(async (e: unknown) => {
+          await screenshot(win, 'crash').catch(() => undefined)
+          const page = await win.webContents.executeJavaScript('document.body.innerText.slice(0, 300)').catch(() => '?')
+          return [`test crashed: ${e instanceof Error ? (e.stack ?? e.message) : String(e)} | page: ${JSON.stringify(page)}`]
+        })
         if (result.nodeExposed) failures.push('Node.js is exposed to the UI')
         if (result.api !== 'function') failures.push('DDCC API missing in UI')
         clearTimeout(timeout)
@@ -10761,6 +10914,23 @@ function registerHandlers(): void {
   handle('licences:revocationList', (req, { actor }) => revocationList(actor!, req))
   handle('licences:check', (req, { actor }) => checkLicence(actor!, req))
   handle('licences:publicKey', (_req, { actor }) => licencePublicKey(actor!))
+  handle('campaigns:list', () => listCampaigns())
+  handle('campaigns:save', (req, { actor }) => saveCampaign(actor!, req))
+  handle('campaigns:setStatus', (req, { actor }) => setCampaignStatus(actor!, req))
+  handle('campaigns:delete', (req, { actor }) => deleteCampaign(actor!, req))
+  handle('promo:settings', () => promotionSettings())
+  handle('promo:saveSettings', (req, { actor }) => savePromotionSettings(actor!, req))
+  handle('promo:grants', () => listGrants())
+  handle('promo:grant', (req, { actor }) => grantPromotion(actor!, req))
+  handle('promo:end', (req, { actor }) => endPromotion(actor!, req))
+  handle('promo:requests', () => listPromotionRequests())
+  handle('promo:decide', (req, { actor }) => decidePromotion(actor!, req))
+  handle('boosts:list', () => listBoosts())
+  handle('boosts:save', (req, { actor }) => saveBoost(actor!, req))
+  handle('boosts:approve', (req, { actor }) => approveBoost(actor!, req))
+  handle('boosts:setStatus', (req, { actor }) => setBoostStatus(actor!, req))
+  handle('me:promotion', (_req, { actor }) => myPromotion(actor!))
+  handle('me:requestPromotion', (req, { actor }) => requestPromotion(actor!, req))
   handle('posts:list', () => listPosts())
   handle('posts:save', (req, { actor }) => savePost(actor!, req))
   handle('posts:approve', (req, { actor }) => approvePost(actor!, req))

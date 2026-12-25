@@ -260,8 +260,32 @@ In both cases DDCC first asks the platform which account the token belongs to an
 
 Published posts stay in the list as a record and cannot be edited or deleted in DDCC. To remove a published post, delete it on the platform.
 
-### 3.4 Coming next (not built yet)
-Campaigns with free promotion for customers you choose (with limits); paid adverts only after your approval with the cost shown first; marketing reports.
+### 3.4 Campaigns (ready)
+**Marketing › Campaigns**
+1. **New campaign**: name, website, goal and audience, dates, and a **planned budget** (your plan only; DDCC never spends money).
+2. When you write a post, choose the campaign in the post form.
+3. Click the campaign's name to see its **calendar** (posts by date) and to change its status (planned, active, finished, cancelled). A campaign without posts or boosts can be deleted.
+
+### 3.5 Free promotion for customers (ready)
+**Marketing › Free promotion for customers**. You decide who gets free promotion; customers are never charged.
+1. Set **Maximum customers with free promotion** and click **Save** (0 = nobody new can get it).
+2. Choose a customer (an active normal user), set **how many free promotions per month**, and click **Give free promotion**. When the maximum is reached DDCC refuses until you raise it or **End** another customer's free promotion.
+3. The customer asks from their own DDCC page (website and text). The request appears under **Requests**.
+4. **Approve** makes a draft post in **Posts**; choose the accounts there and approve the post as usual (3.3). **Reject** lets you give a reason; a rejected request does not use up the customer's allowance.
+
+The limits (maximum customers, monthly allowance) are checked by DDCC's backend, not only on screen.
+
+### 3.6 Paid boosts (ready)
+**Marketing › Campaigns › Paid boosts**. **DDCC never pays for or starts adverts.**
+1. **Plan a boost**: platform, what to boost, budget, currency, days, audience, campaign.
+2. **Approve cost**: DDCC shows the amount and reminds you that you pay the platform yourself.
+3. Open the platform's ads manager (the address is shown), start the boost there with your own payment method, then click **I started it**.
+4. When it ends, enter the amount **actually spent** (from the ads manager) and click **Finished**. The campaign shows the total recorded spend.
+
+An approved boost cannot be changed; plan a new one instead.
+
+### 3.7 Coming next (not built yet)
+Marketing reports with real results from connected platforms and your visitor numbers, per campaign.
 
 ---
 

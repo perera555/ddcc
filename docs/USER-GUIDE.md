@@ -84,6 +84,14 @@ Some actions (running scripts, building, publishing) need an administrator. DDCC
 
 Your plan may limit, for example, the number of projects. If you reach a limit, DDCC tells you plainly and nothing is lost. Ask your administrator if you need more.
 
+## 7a. Free promotion (only if the administrator gave it to you)
+If the administrator gave your account free promotion, your dashboard shows a **Free promotion** card with how many you can still ask for this month.
+1. Enter your **website address** and a short text about what should be promoted (an offer, a product).
+2. Click **Ask for free promotion**.
+3. The card shows the status: *waiting for the administrator*, *approved – being prepared*, *published*, or *not accepted* (with the reason). A request that was not accepted does not count towards your monthly number.
+
+Free promotion is free: you are never charged for it. The administrator decides what is posted and where.
+
 ## 8. Sign out
 
 Click **Sign out** at the top right. Always sign out on a shared computer.

@@ -36,6 +36,7 @@ export interface SavePostInput {
   /** ISO time, or empty for "publish when I click Publish now". */
   scheduledAt?: string
   targets: PostTargetInput[]
+  campaignId?: string
 }
 
 export interface PostTargetRow {
@@ -59,6 +60,7 @@ export interface PostRow {
   imageUrl: string | null
   status: PostStatus
   scheduledAt: string | null
+  campaignId: string | null
   approvedBy: string | null
   approvedAt: string | null
   createdAt: string
