@@ -5882,7 +5882,7 @@ async function smokeTestLayout(win: BrowserWindow): Promise<string[]> {
       await sleep(250)
       ready = await js(`!!document.querySelector('[data-testid=part-tab-web]')`)
     }
-    expect((await js(`[...document.querySelectorAll('[data-testid=part-tabs] button')].map(b => b.textContent).join('|')`)) === 'Web manager|Setup|Marketing', 'the three part tabs are not there')
+    expect((await js(`[...document.querySelectorAll('[data-testid=part-tabs] button')].map(b => b.textContent).join('|')`)) === 'Setup|Web manager|Marketing', 'the three part tabs are not there in the order Setup, Web manager, Marketing')
     const visibleTabs = async (): Promise<string> => js(`[...document.querySelectorAll('[data-testid=admin-tab-group]:not(.hidden) button')].map(b => b.textContent).join('|')`)
     expect((await visibleTabs()) === 'Overview|Projects|Running apps|Databases|Websites|Security', `web manager pages: ${await visibleTabs()}`)
     await js(`document.querySelector('[data-testid=part-tab-setup]').click()`)

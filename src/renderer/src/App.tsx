@@ -4,6 +4,7 @@ import type { AdminTab, IssueFix } from '../../shared/overview'
 import AdminOverview from './components/AdminOverview'
 import MarketingPanel from './components/MarketingPanel'
 import { ProductsStudio } from './components/ProductsStudio'
+import { AutoSetup } from './components/AutoSetup'
 import { MarketplacePanel } from './components/MarketplacePanel'
 import ChangePasswordScreen from './components/ChangePasswordScreen'
 import DatabasePanel from './components/DatabasePanel'
@@ -43,13 +44,12 @@ const TAB_LABELS: Record<AdminTab, string> = {
 }
 
 /**
- * DDCC's three parts, each its own tab so they do not mix: the web manager (projects, websites, security), setup
- * (this computer, the other computers, users and payments) and marketing (Phase 18, not built yet). Each part shows
- * only its own pages.
+ * DDCC's three parts in order (user request 2026-12-25): 1 Setup (this computer, the other computers, users and
+ * payments), 2 Web manager (projects, websites, security, products), 3 Marketing (Phase 18, not built yet). Each part
+ * shows only its own pages. On sign-in the setup check runs first (AutoSetup) and then moves on to the Web manager.
  */
 type PartKey = 'web' | 'setup' | 'marketing'
 const PARTS: Array<{ key: PartKey; label: string; groups: Array<{ label: string; tabs: AdminTab[] }> }> = [
-  { key: 'web', label: 'Web manager', groups: [{ label: '', tabs: ['overview', 'projects', 'running', 'databases', 'websites', 'security', 'products', 'marketplace'] }] },
   {
     key: 'setup',
     label: 'Setup',
@@ -58,6 +58,7 @@ const PARTS: Array<{ key: PartKey; label: string; groups: Array<{ label: string;
       { label: 'Users & payments', tabs: ['users', 'plans', 'payments'] }
     ]
   },
+  { key: 'web', label: 'Web manager', groups: [{ label: '', tabs: ['overview', 'projects', 'running', 'databases', 'websites', 'security', 'products', 'marketplace'] }] },
   { key: 'marketing', label: 'Marketing', groups: [{ label: '', tabs: ['marketing'] }] }
 ]
 const partOf = (t: AdminTab): PartKey => PARTS.find((p) => p.groups.some((g) => g.tabs.includes(t)))!.key
@@ -76,6 +77,8 @@ export default function App() {
     setLastTab((m) => ({ ...m, [partOf(t)]: t }))
   }
   /** Set by an overview "Fix" button: which users to show when the Users tab opens. */
+  /** The automatic setup check has finished (ready, or showing what it installs). */
+  const [setupChecked, setSetupChecked] = useState(false)
   const [usersView, setUsersView] = useState<{ filter?: AccountStatus; search?: string; n: number }>({ n: 0 })
 
   function openFrom(fix: Extract<IssueFix, { kind: 'open' }>): void {
@@ -154,7 +157,17 @@ export default function App() {
         </header>
         {isAdmin ? (
           <main className="flex flex-1 flex-col items-center gap-6 overflow-y-auto p-6">
-            <div className="flex w-full max-w-6xl gap-2" data-testid="part-tabs">
+            <AutoSetup
+              onReady={() => {
+                setSetupChecked(true)
+                setTabRaw((t) => (t === 'system' ? 'overview' : t))
+              }}
+              onNeedsSetup={() => {
+                setSetupChecked(true)
+                setTab('system')
+              }}
+            />
+            <div className={`flex w-full max-w-6xl gap-2 ${setupChecked ? '' : 'hidden'}`} data-testid="part-tabs">
               {PARTS.map((p) => (
                 <button
                   key={p.key}
@@ -167,7 +180,7 @@ export default function App() {
               ))}
             </div>
             {/* All page buttons stay in the page (other parts hidden), so links and shortcuts to any page keep working. */}
-            <nav className="flex w-full max-w-6xl flex-wrap items-end gap-x-4 gap-y-2 border-b border-slate-700" data-testid="admin-tabs">
+            <nav className={`flex w-full max-w-6xl flex-wrap items-end gap-x-4 gap-y-2 border-b border-slate-700 ${setupChecked ? '' : 'hidden'}`} data-testid="admin-tabs">
               {PARTS.map((p) =>
                 p.groups.map((g) => (
                   <div key={`${p.key}-${g.label}`} className={partOf(tab) === p.key && !(p.key === 'marketing') ? 'flex flex-col' : 'hidden'} data-testid="admin-tab-group" data-part={p.key}>
@@ -190,6 +203,8 @@ export default function App() {
                 ))
               )}
             </nav>
+            {setupChecked && (
+              <>
             {tab === 'overview' && <AdminOverview onOpen={openFrom} />}
             {tab === 'projects' && <ProjectsPanel isAdmin />}
             {tab === 'users' && <UsersPanel key={usersView.n} initialFilter={usersView.filter} initialSearch={usersView.search} />}
@@ -206,6 +221,8 @@ export default function App() {
             {tab === 'products' && <ProductsStudio />}
             {tab === 'marketplace' && <MarketplacePanel />}
             {tab === 'marketing' && <MarketingPanel />}
+              </>
+            )}
             {status}
           </main>
         ) : (

@@ -428,7 +428,7 @@ export async function setupPlan(actor: Actor): Promise<SetupPlan> {
     confirmToken = randomBytes(18).toString('base64url')
     setupTokens.set(confirmToken, { actorId: actor.id, keys: items.map((i) => i.key), expires: Date.now() + TOKEN_LIFETIME_MS })
   }
-  return { items, manual, confirmToken, commands }
+  return { items, manual, confirmToken, commands, autoAllowed: process.env['DDCC_SMOKE_TEST'] !== '1' }
 }
 
 /**

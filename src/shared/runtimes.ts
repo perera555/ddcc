@@ -110,6 +110,8 @@ export interface SetupPlan {
   confirmToken: string | null
   /** exact commands DDCC will run, one per program */
   commands: Record<string, string>
+  /** False while DDCC runs its automated tests: then nothing is ever installed automatically. */
+  autoAllowed: boolean
 }
 
 export interface SetupRequest {
