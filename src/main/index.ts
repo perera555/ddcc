@@ -7,6 +7,8 @@ import { createOwner, getSetupStatus } from './auth/setup'
 import { changePassword, forgetWindow, login, logout, register } from './auth/auth-service'
 import {
   deleteUser,
+  setUserRole,
+  createAdmin,
   listUsers,
   resetPassword,
   setUserAccess,
@@ -5880,11 +5882,11 @@ async function smokeTestLayout(win: BrowserWindow): Promise<string[]> {
     let ready = false
     for (let i = 0; i < 240 && !ready; i++) {
       await sleep(250)
-      ready = await js(`!!document.querySelector('[data-testid=part-tab-web]')`)
+      ready = await js(`!!document.querySelector('[data-testid=part-tabs]:not(.hidden) [data-testid=part-tab-web]')`)
     }
     expect((await js(`[...document.querySelectorAll('[data-testid=part-tabs] button')].map(b => b.textContent).join('|')`)) === 'Setup|Web manager|Marketing', 'the three part tabs are not there in the order Setup, Web manager, Marketing')
     const visibleTabs = async (): Promise<string> => js(`[...document.querySelectorAll('[data-testid=admin-tab-group]:not(.hidden) button')].map(b => b.textContent).join('|')`)
-    expect((await visibleTabs()) === 'Overview|Projects|Running apps|Databases|Websites|Security', `web manager pages: ${await visibleTabs()}`)
+    expect((await visibleTabs()) === 'Overview|Projects|Running apps|Databases|Websites|Security|Products|Marketplace', `web manager pages: ${await visibleTabs()}`)
     await js(`document.querySelector('[data-testid=part-tab-setup]').click()`)
     await sleep(500)
     expect((await visibleTabs()) === 'System|Computers|Resources|Backups|Users|Plans|Payments', `setup pages: ${await visibleTabs()}`)
@@ -5918,7 +5920,7 @@ async function smokeTestLayout(win: BrowserWindow): Promise<string[]> {
         return document.querySelectorAll('[data-testid=deploy-role-group]').length === 3;
       })()`)
     }
-    expect((await js(`[...document.querySelectorAll('[data-testid=detail-tabs] button')].map(b => b.textContent).join('|')`)) === 'Overview & ready to run|Apps|Data & code|Version control|Publish online', 'details tabs wrong')
+    expect((await js(`[...document.querySelectorAll('[data-testid=detail-tabs] button')].map(b => b.textContent).join('|')`)) === 'Overview & ready to run|Apps|Data & code|Version control|Build|Publish online', `details tabs wrong: ${await js(`[...document.querySelectorAll('[data-testid=detail-tabs] button')].map(b => b.textContent).join('|')`)}`)
     expect((await js(`[...document.querySelectorAll('[data-testid=apps-role-group]')].map(g => g.dataset.role).join()`)) === 'ADMIN,USER,BACKEND', 'apps not grouped Admin/User/Backend')
     expect((await js(`[...document.querySelectorAll('[data-testid=deploy-role-group]')].map(g => g.dataset.role).join()`)) === 'ADMIN,USER,BACKEND', 'publish list not grouped')
     expect(await js(`document.querySelector('[data-testid=detail-panel-apps]').classList.contains('hidden') && !document.querySelector('[data-testid=detail-panel-overview]').classList.contains('hidden')`), 'details does not open on Overview')
@@ -7787,6 +7789,87 @@ async function smokeTestMarketplace(win: BrowserWindow): Promise<string[]> {
     fs.rmSync(base, { recursive: true, force: true })
   }
   console.log(`SMOKE_MARKETPLACE ${failures.length ? 'issues' : 'ok'}`)
+  return failures
+}
+
+/** Administrators can add administrators; registration never creates one. */
+async function smokeTestAdminRoles(win: BrowserWindow): Promise<string[]> {
+  const failures: string[] = []
+  const call = (channel: string, req?: unknown): Promise<any> =>
+    win.webContents.executeJavaScript(`window.ddcc.invoke(${JSON.stringify(channel)}, ${JSON.stringify(req ?? null)})`)
+  const expect = (cond: boolean, msg: string): void => {
+    if (!cond) failures.push(msg)
+  }
+  const { getPrisma } = await import('./database/client')
+  const prisma = getPrisma()
+  const { hashPassword } = await import('./auth/password')
+  const id = async (username: string): Promise<string> => (await prisma.user.findUniqueOrThrow({ where: { username } })).id
+  const owner = { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' }
+  try {
+    await call('auth:logout')
+    // Registration with a forged role still makes a pending normal user.
+    await call('auth:register', { fullName: 'Role Pending', email: 'rolepend@example.com', username: 'rolepend', password: 'Us3r-Passw0rd!', role: 'ADMIN', status: 'ACTIVE' })
+    const pend = await prisma.user.findUniqueOrThrow({ where: { username: 'rolepend' } })
+    expect(pend.role === 'USER' && pend.status === 'PENDING', `registration made ${pend.role}/${pend.status}`)
+    const hash = await hashPassword('Us3r-Passw0rd!')
+    await prisma.user.createMany({
+      data: [
+        { fullName: 'Role User', email: 'roleuser@example.com', username: 'roleuser', passwordHash: hash, role: 'USER', status: 'ACTIVE' },
+        { fullName: 'Role Admin', email: 'roleadm@example.com', username: 'roleadm', passwordHash: hash, role: 'ADMIN', status: 'ACTIVE' }
+      ]
+    })
+
+    // A normal user cannot promote anyone, including themselves.
+    await call('auth:login', { mode: 'user', login: 'roleuser', password: 'Us3r-Passw0rd!' })
+    const selfPromote = await call('users:setRole', { userId: await id('roleuser'), role: 'ADMIN', confirm: true })
+    expect(!selfPromote.ok, 'normal user promoted themselves')
+    const userCreate = await call('users:createAdmin', { fullName: 'Sneaky Admin', email: 'sneak@example.com', username: 'sneak' })
+    expect(!userCreate.ok, 'normal user created an administrator')
+    await call('auth:logout')
+
+    // A non-owner administrator can promote an active user, but not pending ones, not themselves, and cannot demote.
+    await call('auth:login', { mode: 'admin', login: 'roleadm', password: 'Us3r-Passw0rd!' })
+    const noConfirm = await call('users:setRole', { userId: await id('roleuser'), role: 'ADMIN' })
+    expect(noConfirm.data?.ok === false, 'role changed without confirmation')
+    const pending = await call('users:setRole', { userId: pend.id, role: 'ADMIN', confirm: true })
+    expect(pending.data?.ok === false && /active/.test(pending.data.error), 'pending account became administrator')
+    const promote = await call('users:setRole', { userId: await id('roleuser'), role: 'ADMIN', confirm: true })
+    expect(promote.data?.ok === true, `promote failed: ${JSON.stringify(promote)}`)
+    expect((await prisma.user.findUniqueOrThrow({ where: { username: 'roleuser' } })).role === 'ADMIN', 'promotion not saved')
+    const demote = await call('users:setRole', { userId: await id('roleuser'), role: 'USER', confirm: true })
+    expect(demote.data?.ok === false && /Only the Owner/.test(demote.data.error), 'non-owner admin demoted an admin')
+    const self = await call('users:setRole', { userId: await id('roleadm'), role: 'USER', confirm: true })
+    expect(self.data?.ok === false, 'admin changed own role')
+    const onOwner = await call('users:setRole', { userId: await id('owner'), role: 'USER', confirm: true })
+    expect(onOwner.data?.ok === false, 'Owner role changed')
+
+    // Create a new administrator with a temporary password.
+    const clash = await call('users:createAdmin', { fullName: 'Dup Admin', email: 'dup@example.com', username: 'roleuser' })
+    expect(clash.data?.ok === false && !!clash.data.fieldErrors?.username, 'duplicate username accepted')
+    const made = await call('users:createAdmin', { fullName: 'New Admin', email: 'NewAdm@Example.com', username: 'newadm' })
+    const temp: string = made.data?.temporaryPassword ?? ''
+    expect(made.data?.ok === true && temp.length >= 10, `createAdmin failed: ${JSON.stringify(made)}`)
+    const created = await prisma.user.findUniqueOrThrow({ where: { username: 'newadm' } })
+    expect(created.role === 'ADMIN' && created.status === 'ACTIVE' && created.mustChangePassword && created.email === 'newadm@example.com', 'new admin saved wrongly')
+    expect(!created.passwordHash.includes(temp), 'temporary password stored in plain text')
+    await call('auth:logout')
+    const tempLogin = await call('auth:login', { mode: 'admin', login: 'newadm', password: temp })
+    expect(tempLogin.data?.ok === true && tempLogin.data.user.mustChangePassword === true, `temp admin login failed: ${JSON.stringify(tempLogin)}`)
+    await call('auth:logout')
+
+    // The Owner can demote; the demoted account's sessions end.
+    await call('auth:login', owner)
+    const ownerDemote = await call('users:setRole', { userId: await id('roleuser'), role: 'USER', confirm: true })
+    expect(ownerDemote.data?.ok === true, `owner demote failed: ${JSON.stringify(ownerDemote)}`)
+    expect((await prisma.user.findUniqueOrThrow({ where: { username: 'roleuser' } })).role === 'USER', 'demotion not saved')
+    const actions = (await prisma.auditLog.findMany({ where: { action: { in: ['user.madeAdmin', 'user.adminRemoved', 'user.adminCreated'] } } })).map((a) => a.action)
+    for (const a of ['user.madeAdmin', 'user.adminRemoved', 'user.adminCreated']) expect(actions.includes(a), `audit log missing ${a}`)
+  } catch (e) {
+    failures.push(`threw: ${(e as Error).message}`)
+  } finally {
+    await call('auth:logout').catch(() => undefined)
+  }
+  console.log(`SMOKE_ADMINROLES ${failures.length ? 'issues' : 'ok'}`)
   return failures
 }
 
@@ -10005,6 +10088,7 @@ async function smokeTestDatabase(win: BrowserWindow): Promise<string[]> {
   if (restarted.state === 'running' && want('ProductPackage')) failures.push(...(await smokeTestProductPackage(win)).map((f) => `product package: ${f}`))
   if (restarted.state === 'running' && want('Licences')) failures.push(...(await smokeTestLicences(win)).map((f) => `licences: ${f}`))
   if (restarted.state === 'running' && want('Marketplace')) failures.push(...(await smokeTestMarketplace(win)).map((f) => `marketplace: ${f}`))
+  if (restarted.state === 'running' && want('AdminRoles')) failures.push(...(await smokeTestAdminRoles(win)).map((f) => `admin roles: ${f}`))
   if (restarted.state === 'running' && want('Computer')) failures.push(...(await smokeTestComputer(win)).map((f) => `computer: ${f}`))
   if (restarted.state === 'running' && want('OneClick')) failures.push(...(await smokeTestOneClick(win)).map((f) => `one-click setup: ${f}`))
   if (restarted.state === 'running' && want('Readiness')) failures.push(...(await smokeTestReadiness(win)).map((f) => `readiness: ${f}`))
@@ -10097,6 +10181,8 @@ function registerHandlers(): void {
   handle('users:update', (req, ctx) => updateUser(ctx.actor!, req))
   handle('users:resetPassword', (req, ctx) => resetPassword(ctx.actor!, req))
   handle('users:delete', (req, ctx) => deleteUser(ctx.actor!, req))
+  handle('users:setRole', (req, ctx) => setUserRole(ctx.actor!, req))
+  handle('users:createAdmin', (req, ctx) => createAdmin(ctx.actor!, req))
   handle('auth:changePassword', (req, ctx) => changePassword(ctx.actor!, req))
   handle('plans:list', () => listPlans())
   handle('plans:save', (req, ctx) => savePlan(ctx.actor!, req))

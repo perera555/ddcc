@@ -35,6 +35,28 @@ export default function UsersPanel(props: { initialFilter?: AccountStatus; initi
   const [assigning, setAssigning] = useState<UserRow | null>(null)
   const [accessFor, setAccessFor] = useState<UserRow | null>(null)
   const [detailFor, setDetailFor] = useState<UserRow | null>(null)
+  const [newAdmin, setNewAdmin] = useState<{ fullName: string; email: string; username: string } | null>(null)
+  const [adminResult, setAdminResult] = useState<{ username: string; password: string } | null>(null)
+
+  async function changeRole(u: UserRow, role: 'ADMIN' | 'USER'): Promise<void> {
+    const text = role === 'ADMIN' ? `Make ${u.fullName} an administrator? They get every module and can manage users.` : `Change ${u.fullName} back to a normal user?`
+    if (!window.confirm(text)) return
+    const res = await callBackend('users:setRole', { userId: u.id, role, confirm: true })
+    if (!res.ok) setError(res.error)
+    else if (!res.data.ok) setError(res.data.error)
+    await load()
+  }
+
+  async function addAdmin(): Promise<void> {
+    if (!newAdmin) return
+    const res = await callBackend('users:createAdmin', newAdmin)
+    if (!res.ok) return setError(res.error)
+    if (!res.data.ok) return setError(Object.values(res.data.fieldErrors ?? {}).join(' ') || res.data.error)
+    setError(null)
+    setAdminResult({ username: newAdmin.username, password: res.data.temporaryPassword })
+    setNewAdmin(null)
+    await load()
+  }
 
   const load = useCallback(async () => {
     const res = await callBackend('users:list')
@@ -88,10 +110,35 @@ export default function UsersPanel(props: { initialFilter?: AccountStatus; initi
     <section className="w-full max-w-6xl" data-testid="users-panel">
       <div className="mb-4 flex flex-wrap items-center gap-3">
         <h2 className="mr-auto text-xl font-semibold">User management</h2>
+        <button className="btn-secondary text-sm" onClick={() => setNewAdmin({ fullName: '', email: '', username: '' })} data-testid="add-admin">
+          Add administrator
+        </button>
         <span className="text-sm text-slate-400">
           {users?.length ?? 0} users · {counts.PENDING ?? 0} pending · {counts.FREE ?? 0} free · {counts.PAID ?? 0} paid
         </span>
       </div>
+
+      {newAdmin && (
+        <div className="mb-4 space-y-2 rounded-lg border border-slate-700 p-3 text-sm" data-testid="add-admin-form">
+          <p className="font-semibold">New administrator</p>
+          <div className="grid gap-2 sm:grid-cols-3">
+            {(['fullName', 'email', 'username'] as const).map((k) => (
+              <input key={k} className="rounded-md border border-slate-600 bg-slate-900 px-2 py-1" placeholder={k === 'fullName' ? 'Full name' : k === 'email' ? 'Email' : 'User name'} value={newAdmin[k]} data-testid={`add-admin-${k}`} onChange={(e) => setNewAdmin({ ...newAdmin, [k]: e.target.value })} />
+            ))}
+          </div>
+          <p className="text-xs text-slate-400">DDCC makes a temporary password, shown once. They must choose their own at the first sign-in.</p>
+          <div className="flex gap-2">
+            <button className="btn-primary text-sm" onClick={() => void addAdmin()} data-testid="add-admin-save">Create administrator</button>
+            <button className="btn-secondary text-sm" onClick={() => setNewAdmin(null)}>Cancel</button>
+          </div>
+        </div>
+      )}
+      {adminResult && (
+        <div className="mb-4 rounded-lg border border-emerald-700 p-3 text-sm" data-testid="add-admin-result">
+          <p>Administrator <b>{adminResult.username}</b> created. Temporary password (shown only now): <span className="font-mono">{adminResult.password}</span></p>
+          <button className="btn-secondary mt-2 text-xs" onClick={() => setAdminResult(null)}>Done</button>
+        </div>
+      )}
 
       <div className="mb-3 flex flex-wrap gap-2">
         {(['ALL', 'PENDING', 'ACTIVE', 'SUSPENDED', 'DISABLED'] as Filter[]).map((f) => (
@@ -186,6 +233,8 @@ export default function UsersPanel(props: { initialFilter?: AccountStatus; initi
                       )}
                       <ActionButton onClick={() => setAssigning(u)}>Plan</ActionButton>
                       {u.role === 'USER' && <ActionButton onClick={() => setAccessFor(u)}>Access</ActionButton>}
+                      {u.role === 'USER' && u.status === 'ACTIVE' && <ActionButton onClick={() => void changeRole(u, 'ADMIN')}>Make administrator</ActionButton>}
+                      {u.role === 'ADMIN' && <ActionButton onClick={() => void changeRole(u, 'USER')}>Make normal user</ActionButton>}
                       <ActionButton onClick={() => setEditing(u)}>Edit</ActionButton>
                       <ActionButton onClick={() => setPending({ kind: 'reset', user: u })}>Reset password</ActionButton>
                       <ActionButton onClick={() => setDeleting(u)} danger>

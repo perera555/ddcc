@@ -1,0 +1,234 @@
+# DDCC – Administrator Guide
+
+This guide is for the **owner and administrators** of DDCC (Dhanushka Digital Control Centre). It goes through DDCC in the order you use it: **1 Setup → 2 Web manager → 3 Marketing**. Normal users have their own guide (`USER-GUIDE.md`).
+
+Your own administrator access is free on all your computers. DDCC needs no paid service for its core work.
+
+---
+
+## Part 0 – Install and first start
+
+### 0.1 Install
+1. Run **DDCC-Setup.exe**.
+2. Read and accept the DDCC licence, then click **Install**. DDCC installs for your Windows account only. You do not need administrator rights in Windows.
+3. DDCC adds a **desktop shortcut** and a **Start menu** entry.
+
+DDCC brings its own Node.js runtime and its own PostgreSQL database server. You do **not** install Node.js, PostgreSQL or Docker for DDCC itself. Your data is kept in `%LOCALAPPDATA%\DDCC`. Uninstalling keeps your data.
+
+### 0.2 First-run wizard (first start only)
+1. Open DDCC. It starts its built-in database (a few seconds the first time).
+2. The **setup wizard** appears. Create the **owner account**: your name, email, user name and a strong password (at least 10 characters).
+   This account is the **Owner**, the top administrator. It can be created only once: after that the wizard never appears again and the database refuses a second Owner. Type your details here yourself; never put your password in a file or message.
+3. Finish the wizard. You are taken to the sign-in screen.
+
+### 0.3 Sign in
+1. Choose **Administrator login**.
+2. Enter your user name or email and password, then click **Sign in**.
+3. After several wrong passwords DDCC locks that sign-in name for a few minutes.
+
+---
+
+## Part 1 – Setup (always first)
+
+### 1.1 Automatic setup check
+Right after you sign in, DDCC checks what this computer already has (Git, Node.js, npm and the other programs it needs).
+
+- **Everything present:** DDCC goes straight on to the **Web manager**.
+- **Something missing:** DDCC opens **Setup** and installs the missing programs automatically, one after another, with Windows' own installer (winget) from the publishers' official packages. Each program shows *waiting → installing → installed*. When all succeed, DDCC moves on to the Web manager by itself.
+- **Something cannot be installed automatically** (for example Node.js managed by nvm): DDCC says exactly what to do, and **Go to the Web manager** continues.
+
+Automatic setup accepts those programs' licence terms for you, and the screen says so. To be asked first instead, untick **Install missing programs automatically when DDCC opens**; you then get a **Set up now** button. Optional tools are never installed automatically.
+
+### 1.2 System (this computer)
+**Setup › Computers › System**
+- **Runtime health:** each tool with its version and status. Use **Fix** for a tool that is missing or not working.
+- **One-click setup:** installs several programs after one confirmation, the same way as the automatic check.
+- **Updates and repair:** DDCC's version, optional update check, database checks.
+
+### 1.3 Computers (up to 5)
+**Setup › Computers › Computers**. Use this to link your other computers and sync selected projects.
+1. On your **main computer**, open **Computers** and start **Pairing**. DDCC shows the **Address to type on the other computer**, a **One-time code** and its key fingerprint.
+2. On the other computer, install DDCC, sign in, open **Computers**, type that address and code, check the fingerprint matches, and click **Send request**.
+3. On the main computer, approve the request (**Waiting for approval**). Both computers now show **Paired**.
+4. Choose which projects to synchronise. Use **Sync now**, **Pause** and **Resume** when needed.
+5. **Conflicts:** if the same record changed on two computers, DDCC shows both versions and you choose. Nothing is overwritten silently.
+6. A computer that is offline keeps working; it catches up when it is back.
+
+### 1.4 Resources
+**Setup › Computers › Resources**: processor, memory, disk and per-project storage. **Clean-up** suggestions always show what would be removed and ask before deleting anything. DDCC never deletes your files on its own.
+
+### 1.5 Backups
+**Setup › Computers › Backups**
+1. **Choose a backup folder.** An external SSD or HDD is best, and it must not be inside a project.
+2. Choose the protection: **Windows account** (only this Windows user can open the backup) or **password** (works on any computer; keep the password safe, it cannot be recovered).
+3. **Back up now**, or set a **schedule** (daily or weekly; optional "keep the last N").
+4. Every backup is **checked** after it is written.
+5. **Restore:** pick a backup, inspect what it holds, then restore. DDCC first makes a safety copy of the current state. The only remaining backup is never overwritten.
+
+### 1.6 Users
+**Setup › Users & payments › Users**
+1. **Pending registrations:** approve or reject new accounts.
+2. For each user decide **FREE** or **PAID** access. Free users are never charged.
+3. Choose which **modules** the user may use (for example Projects) and the limits.
+4. You can suspend, reactivate or reset a password (the user must change it at next sign-in).
+
+**Add an administrator**
+- **Brand-new administrator:** click **Add administrator**, enter full name, email and user name, then **Create administrator**. DDCC shows a **temporary password** once. Give it to that person privately; they must choose their own password at first sign-in.
+- **Promote an existing user:** on an **active** user's row click **Make administrator** and confirm. Pending or suspended accounts must be approved or reactivated first.
+- **Remove administrator rights:** **Make normal user** on an administrator's row. Only the **Owner** can do this. Nobody can change the Owner account or their own role.
+- Every change is written to the activity log, and the changed person is signed out so the new role takes effect at once.
+
+**Can someone make themselves an administrator by registering?** No. The public registration page always creates a normal, FREE account that waits for your approval, whatever is sent. Only the Owner or an administrator can grant administrator rights.
+
+Permissions are enforced by DDCC's backend, not just by hiding buttons.
+
+### 1.7 Plans
+**Setup › Users & payments › Plans**. Create the plans for PAID users: name, length, modules, limits and the price you set. DDCC does not hard-code prices.
+
+### 1.8 Payments (DDCC user plans)
+**Setup › Users & payments › Payments**
+1. When a user says they paid, click **Record payment**: user, plan, amount, bank reference, optional slip (image or PDF). It is saved as pending.
+2. Check your bank. Then **Approve** (the user's access becomes PAID for the plan period) or **Reject** with a reason.
+3. **Record refund** records a refund you made yourself. DDCC never moves money.
+
+---
+
+## Part 2 – Web manager
+
+### 2.1 Overview
+Totals for projects (running, stopped, failed), websites, databases, deployments, builds, computers, users (free / paid / pending), payments waiting, storage, security alerts, backup status and recent activity. **Fix** buttons open the right page.
+
+### 2.2 Projects – add your projects
+**Web manager › Projects**
+
+**A. An existing folder (any drive)**
+1. Click **Add an existing project folder** → **Choose folder…** → **Read folder**.
+2. DDCC reads the folder **without changing anything**. It finds every app (user app, admin panel, backend, API, worker, shared code…), its framework, port, scripts and databases. `.env` files are listed by name and never opened.
+3. For a PostgreSQL project, keep **Create database … and link it** ticked to get its own database.
+4. Click **Add project**.
+
+**B. From GitHub**
+1. Click **Import from GitHub**, paste the address, optionally choose a branch and a GitHub connection (needed for private repositories).
+2. Choose **Download into** and a **New folder name**, then click **Download** and then **Add project**.
+
+**C. More apps into one project** (several folders, repositories or ZIPs)
+1. Open the project → **Apps** → **Add more apps**.
+2. Choose **Another folder…**, **A GitHub repository…** or **A ZIP file…**, and optionally a role (Admin, User, Backend…).
+3. Each app keeps its own folder and Git history. Nothing is moved or merged. ZIP files are checked completely before anything is unpacked, and only into a new folder.
+
+### 2.3 Project Details
+Click a project to open its Details.
+
+**Overview & ready to run**
+1. See what the project needs on this computer: Node.js, packages, database, settings.
+2. Settings are filled in automatically where possible (database address, ports, generated secrets). Missing ones are listed.
+3. **Approve the scripts.** DDCC shows each app's start and build scripts and any install-time scripts. Nothing runs until you approve, and a changed script must be approved again.
+4. **Install packages** when asked (shown first, run only after you confirm).
+
+**Apps**
+- Each app with role, framework, port, scripts, "Needs running first", health path and restart-on-crash.
+- **Start whole project / Stop whole project:** starts apps in the right order, each checked (port answers, health check passes) before the next.
+- For projects with several apps: **Restart all**, **Start Admin / User / Backend** (that app plus the apps it needs), **Open Admin / User**, **Combined logs**, **Build all**, **Backup all**.
+- **How the apps connect:** a map that only shows connections DDCC can prove (your settings, local addresses found in files with file and line, shared code packages), plus a warning when more than one app has database migrations.
+
+**Data & code**
+- Databases of the project, data files (SQL dumps, seeds), and **code checks**. Suggested fixes are previewed and applied only after your approval.
+
+**Version control** (Git, local – no paid GitHub needed)
+- See changes and history, commit the ticked files (warnings for `.env`, keys and secrets first), branches, pull and push (your local changes are never overwritten without asking), release tags.
+
+**Build**
+- Targets: Web (production, PWA), Windows (EXE, MSI, Portable), Android (APK, AAB). macOS and iOS are explained honestly: they need a Mac with Xcode; Windows alone cannot make signed Apple apps.
+- **Build now:** runs the approved build script. The outputs are copied into DDCC's own builds folder, separate for each project and app. History, logs, **Open folder**, and **Remove outputs** (with confirmation).
+
+**Publish online**
+- Optional. For each app DDCC shows the suitable hosts (Vercel, Netlify, Cloudflare Pages, GitHub Pages, your own VPS…), the method, known free-tier limits, commercial-use rules and the credentials needed. It never subscribes to anything and never promises unlimited free hosting.
+- Deploy by Git push, by upload with a host's API, or to your own server by SSH (you confirm the server's identity first). Each deployment is shown with its result.
+
+### 2.4 Running apps
+Every app DDCC started: status, port, memory and processor use, health, logs. **Stop**, **Restart**, **Open**. **Stop all** stops everything gracefully.
+
+### 2.5 Databases
+DDCC's own PostgreSQL (and MariaDB for MySQL projects, installed on request): each project database, its size and login, backups, and external databases (connection tested, credentials encrypted). DDCC never changes a database's structure silently; it backs up before any schema change.
+
+### 2.6 Websites
+1. **Add website:** the domain, and confirm you own it.
+2. DDCC checks uptime, response time, HTTPS, security headers, SSL certificate and domain expiry, and DNS changes. **Publicly online** is shown only when a real check reached a public address; local addresses are always "this computer only".
+3. **Hosting accounts:** connect Vercel, Netlify, Cloudflare or GitHub with a token (encrypted, only the last 4 characters shown) to add what the host says.
+4. DDCC never changes live DNS records without your confirmation.
+
+### 2.7 Security
+- **Secrets in project files:** finds keys and passwords written in code (values masked).
+- **Packages:** known vulnerabilities in dependencies.
+- **Tools:** Gitleaks, Trivy, ClamAV and OWASP ZAP. Each is found on this computer and verified with a real test run before use.
+- **Alerts & schedules:** automatic checks (off by default) and notifications.
+- **Reports:** PDF, HTML or CSV.
+- Only scan websites and systems you own or have permission to test.
+
+### 2.8 Products – prepare a project for sale
+**Web manager › Products**
+1. **New product:** choose the project, tick the apps you sell, enter a name and version (e.g. 1.0.0).
+2. **Review for sale:**
+   - credentials in the code (masked);
+   - private files that must never ship (`.env`, keys, certificates, database files);
+   - the licence of every dependency, sorted as permissive / weak copyleft / strong copyleft / commercial restriction / unknown.
+
+   This is automatic sorting, **not legal clearance**. Have unclear results checked.
+3. **Branding & customers:**
+   - product name, company, website, support email, colours, logo;
+   - the settings each customer copy gets, never passwords or keys;
+   - customers with their own branding and setting values, and a preview of each.
+4. **Package:**
+   1. Build every app first (Build tab).
+   2. Choose the general package or a customer, then click **Prepare package**. DDCC checks everything and lists what goes in and what is left out (private files, source maps).
+   3. Add release notes, and your own licence text if you have one.
+   4. Tick **I approve this package** → **Make the package**. You get a new ZIP with LICENSE, THIRD-PARTY-NOTICES, an SBOM (CycloneDX), README, INSTALL, RELEASE-NOTES, USER-GUIDE, branding and settings, and the licence checker, plus a SHA-256 checksum. Source files are never removed.
+5. **Licences:**
+   1. Issue personal, professional, business, trial, lifetime, subscription or customer-specific licences: holder, number of devices, expiry.
+   2. **Copy key** and give it to the customer. The product checks it offline with the public key included in every package (`licence/verify-licence.js`).
+   3. **Activate device:** enter the device id the product shows. The limit is enforced, and deactivating frees a seat.
+   4. **Revoke** with a reason, then give installations the new **Revocation list**. Offline copies only learn of it when they receive the list.
+
+   Customer licences never affect DDCC's own users or your access.
+
+### 2.9 Marketplace (optional)
+**Web manager › Marketplace**. DDCC records sales; it never takes, sends or refunds money.
+1. **New order:** product, customer, licence type, devices, expiry, the amount you agreed and the currency, and the payment method (bank transfer, cash, other, free).
+2. **Approve payment** only after you have seen the money arrive. Enter the bank reference, optionally attach the slip, and optionally **Issue the licence now** (the key is shown to copy).
+3. **Deliver a package:** **Copy to a folder…** puts the customer's package and its checksum where you choose. This is refused before payment, or for another customer's package.
+4. **Record refund** (amount and reason; optionally revoke the licence). **Cancel order** for unpaid orders.
+5. **Support:** save what a customer wrote, save your answer, close the request.
+6. **Releases & user guide:** releases are recorded when you package. Write the product's user guide (Markdown); it is shipped as USER-GUIDE.md.
+
+Online payment gateways are not built in (optional).
+
+---
+
+## Part 3 – Marketing
+
+Planned (Phase 18), not built yet. When it comes, it will show only real data from connected platforms, never spend money or publish without your approval, and never store social media passwords in plain text.
+
+---
+
+## What DDCC never does
+
+- Delete or overwrite your project files without your approval.
+- Run a project's scripts before you approve them.
+- Expose local services to the internet by default.
+- Show or store passwords, API keys or tokens in plain text (they are encrypted with Windows DPAPI).
+- Change live websites, DNS, databases or source code without your approval.
+- Subscribe to paid services or charge free users.
+- Claim a feature works when it has not been checked.
+
+## Troubleshooting
+
+| Problem | What to do |
+|---|---|
+| DDCC shows "database not running" | Wait 30 seconds; it restarts its database itself. If it stays, open **Setup › System** and use the database repair. Check that the drive holding `%LOCALAPPDATA%` has free space. |
+| A project will not start | Open its Details → **Overview & ready to run** and fix what is listed (scripts not approved, packages not installed, missing settings, port in use). Look at the app's log in **Running apps**. |
+| "Port already in use" | Another program uses that port. Stop it, or change the app's port in **Apps**. |
+| Automatic setup failed for a program | Read the message next to it. Retry with **Fix** on **Setup › System**, or install it from the publisher's page. |
+| A drive is missing | Projects on a removed USB drive show "Folder not found". Plug it back in; nothing is lost. |
+| A backup cannot be opened on another computer | Backups protected with the **Windows account** only open for the same Windows user. Use **password** protection for backups you move. |
+| A token or SSH key "cannot be read here" | Secrets are encrypted for one computer and Windows account. Add them again on the other computer. |
+| Licence keys cannot be issued on a second computer | The signing key lives on the computer that first issued licences. Issue licences there. |

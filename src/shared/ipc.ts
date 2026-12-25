@@ -198,6 +198,8 @@ export interface IpcContract {
   'users:update': { request: UpdateUserRequest; response: FormResult }
   'users:resetPassword': { request: { userId: string }; response: ResetPasswordResult }
   'users:delete': { request: DeleteUserRequest; response: ActionResult }
+  'users:setRole': { request: { userId: string; role: 'ADMIN' | 'USER'; confirm: boolean }; response: ActionResult }
+  'users:createAdmin': { request: { fullName: string; email: string; username: string }; response: { ok: true; temporaryPassword: string } | { ok: false; error: string; fieldErrors?: Record<string, string> } }
   'auth:changePassword': { request: ChangePasswordRequest; response: FormResult }
   'plans:list': { request: void; response: PlanRow[] }
   'plans:save': { request: PlanInput; response: PlanSaveResult }
@@ -442,6 +444,8 @@ export const IPC_ACCESS: Readonly<Record<IpcChannel, Access>> = {
   'users:update': 'admin',
   'users:resetPassword': 'admin',
   'users:delete': 'admin',
+  'users:setRole': 'admin',
+  'users:createAdmin': 'admin',
   'auth:changePassword': 'signedIn',
   'plans:list': 'admin',
   'plans:save': 'admin',

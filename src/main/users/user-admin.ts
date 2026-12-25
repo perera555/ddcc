@@ -268,3 +268,44 @@ export async function deleteUser(actor: Actor, raw: DeleteUserRequest): Promise<
   ])
   return { ok: true }
 }
+
+/**
+ * User request 2026-12-25: administrators can add administrators.
+ * - Promote: an active normal user becomes an administrator (Owner or administrator may do this).
+ * - Demote: an administrator becomes a normal user again – Owner only (the existing rule for changing administrators).
+ * The Owner account and your own account cannot be changed. Every change is audit-logged and signs the person out,
+ * so their next sign-in uses the new role.
+ */
+export async function setUserRole(actor: Actor, raw: { userId?: unknown; role?: unknown; confirm?: unknown }): Promise<ActionResult> {
+  if (raw?.confirm !== true) return { ok: false, error: 'Confirm first.' }
+  const role = String(raw?.role ?? '')
+  if (role !== 'ADMIN' && role !== 'USER') return { ok: false, error: 'Choose administrator or normal user.' }
+  const prisma = getPrisma()
+  const target = await prisma.user.findUnique({ where: { id: String(raw?.userId ?? '') }, select: { id: true, role: true, status: true, username: true } })
+  if (!target) return { ok: false, error: 'User not found.' }
+  if (target.role === 'OWNER') return { ok: false, error: 'The Owner account cannot be changed here.' }
+  if (target.id === actor.id) return { ok: false, error: 'You cannot change your own account.' }
+  if (target.role === role) return { ok: false, error: role === 'ADMIN' ? 'Already an administrator.' : 'Already a normal user.' }
+  if (role === 'USER' && actor.role !== 'OWNER') return { ok: false, error: 'Only the Owner can change administrator accounts.' }
+  if (role === 'ADMIN' && target.status !== 'ACTIVE') return { ok: false, error: 'Approve or reactivate the account first; only active accounts can become administrators.' }
+  await prisma.$transaction([
+    prisma.user.update({ where: { id: target.id }, data: { role } }),
+    prisma.session.updateMany({ where: { userId: target.id, revokedAt: null }, data: { revokedAt: new Date() } }),
+    prisma.auditLog.create({ data: { actorId: actor.id, action: role === 'ADMIN' ? 'user.madeAdmin' : 'user.adminRemoved', targetType: 'User', targetId: target.id, details: { username: target.username } } })
+  ])
+  return { ok: true }
+}
+
+/** Creates a new administrator account with a temporary password shown once; they must change it at first sign-in. */
+export async function createAdmin(actor: Actor, raw: { fullName?: unknown; email?: unknown; username?: unknown }): Promise<{ ok: true; temporaryPassword: string } | { ok: false; error: string; fieldErrors?: Record<string, string> }> {
+  const input = normaliseAccount({ fullName: String(raw?.fullName ?? ''), email: String(raw?.email ?? ''), username: String(raw?.username ?? '') })
+  const fieldErrors = validateProfile(input)
+  if (Object.keys(fieldErrors).length) return { ok: false, error: 'Please correct the highlighted fields.', fieldErrors: fieldErrors as Record<string, string> }
+  const prisma = getPrisma()
+  const clash = await prisma.user.findFirst({ where: { OR: [{ username: input.username }, { email: input.email }] }, select: { username: true } })
+  if (clash) return { ok: false, error: 'Please correct the highlighted fields.', fieldErrors: clash.username === input.username ? { username: 'This username is already taken.' } : { email: 'Another account uses this email.' } }
+  const temp = temporaryPassword()
+  const u = await prisma.user.create({ data: { ...input, passwordHash: await hashPassword(temp), role: 'ADMIN', status: 'ACTIVE', mustChangePassword: true } })
+  await prisma.auditLog.create({ data: { actorId: actor.id, action: 'user.adminCreated', targetType: 'User', targetId: u.id, details: { username: u.username } } })
+  return { ok: true, temporaryPassword: temp }
+}
