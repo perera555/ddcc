@@ -59,7 +59,8 @@ nsis:
 mac:
   target:
     - target: dmg
-  icon: build/icon.png
+  # Mac needs at least 512 x 512: same design as icon.png, drawn at 1024 x 1024.
+  icon: build/icon-1024.png
   category: public.app-category.developer-tools
   # No Apple Developer certificate yet: an ad-hoc signature, so Macs with an Apple chip can open it
   # (first time: right-click › Open). Not notarized.
@@ -74,7 +75,7 @@ linux:
   target:
     - target: AppImage
     - target: deb
-  icon: build/icon.png
+  icon: build/icon-1024.png
   category: Development
   executableName: ddcc
   synopsis: Dhanushka Digital Control Centre
