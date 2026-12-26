@@ -311,8 +311,18 @@ Results are read only when you click Refresh, so the page shows when they were r
 
 Earlier checks are kept, so you can compare after you fix something.
 
-### 3.9 Coming next (not built yet)
-Products to promote, graphics from templates and a product launch checklist.
+### 3.9 Pictures for social media (ready)
+**Marketing › Pictures for social media** makes posters, link previews and post pictures. DDCC draws them on this computer: free, offline, nothing is uploaded.
+1. Optionally **Start from a product** (fills in the title from Products).
+2. Choose a **template** (Bold, Split, Offer, Minimal) and a **size** (link preview 1200 × 630, Instagram square / portrait, story 1080 × 1920, X header, Pinterest pin).
+3. Enter the title and, if you like, a subtitle, button text, badge (for example "20% OFF") and website. Pick the colours. **Choose picture…** adds a PNG or JPEG photo.
+4. **Preview**, then **Save as PNG**. Upload the picture on the platform, or put it on your website and use its https address in a post.
+
+### 3.10 Launch checklist (ready)
+Open a campaign in **Marketing › Campaigns**. The **Launch checklist** shows what is done and what is missing, worked out from what DDCC really has (you cannot tick it by hand): goal and website, website added in Websites, marketing check without problems, visitor numbers, social accounts, pictures, posts for the campaign, approval, published, results read. Each open item says where to do it.
+
+### 3.11 Not built yet
+Writing help (captions, hashtags, texts in several languages) and video posting to TikTok and YouTube.
 
 ---
 

@@ -342,3 +342,39 @@ export async function setBoostStatus(actor: Actor, req: { id?: unknown; status?:
   await prisma.auditLog.create({ data: { actorId: actor.id, action: `boost.${status}`, targetType: 'AdBoost', targetId: id, details: data.spent ? { spent: data.spent } : undefined } })
   return { ok: true, boost: await oneBoost(id) }
 }
+
+/** Phase 18 step 6d: launch checklist, worked out from real records only. */
+export async function campaignChecklist(req: { id?: unknown } | undefined): Promise<import('../../shared/campaigns').LaunchChecklistResult> {
+  const prisma = getPrisma()
+  const c = await prisma.campaign.findUnique({ where: { id: String(req?.id ?? '') }, include: { posts: { include: { targets: true } }, boosts: true } })
+  if (!c) return { ok: false, error: 'Campaign not found.' }
+  type Step = import('../../shared/campaigns').LaunchStep
+  const steps: Step[] = []
+  const add = (key: string, label: string, done: boolean, detail: string, where: string): void => void steps.push({ key, label, done, detail, where })
+
+  let host: string | null = null
+  try {
+    host = c.websiteUrl ? new URL(c.websiteUrl).host.toLowerCase().replace(/^www\./, '') : null
+  } catch {
+    host = null
+  }
+  add('goal', 'Goal and website written down', !!c.goal && !!c.websiteUrl, c.goal && c.websiteUrl ? `${c.websiteUrl}` : 'Add a goal and the website address to the campaign.', 'Marketing › Campaigns › Edit')
+  const site = host ? (await prisma.website.findMany({ where: { archivedAt: null } })).find((w) => w.domain.toLowerCase().replace(/^www\./, '') === host) : undefined
+  add('website', 'Website added and ownership confirmed', !!site, site ? `${site.name} (${site.url})` : host ? `${host} is not in Websites yet.` : 'No website address in the campaign.', 'Web manager › Websites')
+  const check = site ? await prisma.marketingCheck.findFirst({ where: { websiteId: site.id }, orderBy: { createdAt: 'desc' } }) : null
+  add('check', 'Website marketing check without problems', !!check && !check.error && check.problems === 0, check ? (check.error ? check.error : `${check.problems} problem(s), ${check.warnings} to improve (${check.createdAt.toISOString().slice(0, 10)})`) : 'Not checked yet.', 'Marketing › Website marketing check')
+  const sources = await prisma.trafficSource.count()
+  add('visitors', 'Visitor numbers connected', sources > 0, sources ? `${sources} visitor source(s).` : 'No visitor source: you will not see whether the launch brings visitors.', 'Marketing › Website visitors')
+  const accounts = await prisma.socialAccount.count({ where: { platform: { not: 'GOOGLE' } } })
+  add('accounts', 'Social media accounts connected', accounts > 0, accounts ? `${accounts} account(s).` : 'No social media account connected.', 'Marketing › Social media accounts')
+  const pictures = await prisma.auditLog.count({ where: { action: 'graphic.saved', createdAt: { gte: c.createdAt } } })
+  add('pictures', 'Pictures made', pictures > 0 || c.posts.some((p) => !!p.imageUrl), pictures ? `${pictures} picture(s) saved since the campaign was created.` : c.posts.some((p) => !!p.imageUrl) ? 'A post has a picture.' : 'No picture saved yet.', 'Marketing › Pictures for social media')
+  add('posts', 'Posts written for this campaign', c.posts.length > 0, c.posts.length ? `${c.posts.length} post(s).` : 'No post linked to this campaign.', 'Marketing › Posts (choose the campaign)')
+  const approved = c.posts.filter((p) => p.approvedAt || ['done', 'partly'].includes(p.status)).length
+  add('approved', 'Posts approved by an administrator', approved > 0, c.posts.length ? `${approved} of ${c.posts.length} approved.` : 'Nothing to approve yet.', 'Marketing › Posts › Approve')
+  const published = c.posts.flatMap((p) => p.targets).filter((t) => t.status === 'published' || t.status === 'posted-by-you').length
+  add('published', 'Published', published > 0, published ? `${published} account(s) received a post.` : 'Nothing published yet.', 'Marketing › Posts')
+  const withResults = c.posts.flatMap((p) => p.targets).filter((t) => t.metricsAt).length
+  add('results', 'Results read', withResults > 0, withResults ? `Results read for ${withResults} published post(s).` : 'Click Refresh in Reports after publishing.', 'Marketing › Reports')
+  return { ok: true, steps, done: steps.filter((s) => s.done).length }
+}

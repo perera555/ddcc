@@ -130,3 +130,15 @@ export const ADS_MANAGERS: Record<string, string> = {
   TIKTOK: 'https://ads.tiktok.com',
   PINTEREST: 'https://ads.pinterest.com'
 }
+
+/** Phase 18 step 6d: launch checklist of a campaign, worked out from what DDCC really has (nothing ticked by hand). */
+export interface LaunchStep {
+  key: string
+  label: string
+  done: boolean
+  /** What was found, or what is missing. */
+  detail: string
+  /** Where in DDCC to do it. */
+  where: string
+}
+export type LaunchChecklistResult = { ok: true; steps: LaunchStep[]; done: number } | { ok: false; error: string }

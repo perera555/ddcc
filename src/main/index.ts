@@ -51,7 +51,8 @@ import { activateLicence, checkLicence, deactivateDevice, issueLicence, licenceP
 import { addSocialToken, listSocialAccounts, listSocialApps, removeSocialAccount, removeSocialApp, saveSocialApp, socialSignInStatus, startSocialSignIn, testSocialAccount } from './marketing/social'
 import { exportResultsCsv, marketingReport, refreshResults } from './marketing/insights'
 import { marketingCheck, marketingCheckHistory } from './marketing/seo-check'
-import { approveBoost, decidePromotion, deleteCampaign, endPromotion, grantPromotion, listBoosts, listCampaigns, listGrants, listPromotionRequests, myPromotion, promotionSettings, requestPromotion, saveBoost, saveCampaign, savePromotionSettings, setBoostStatus, setCampaignStatus } from './marketing/campaigns'
+import { pickGraphicImage, renderGraphic, saveGraphic } from './marketing/graphics'
+import { approveBoost, campaignChecklist, decidePromotion, deleteCampaign, endPromotion, grantPromotion, listBoosts, listCampaigns, listGrants, listPromotionRequests, myPromotion, promotionSettings, requestPromotion, saveBoost, saveCampaign, savePromotionSettings, setBoostStatus, setCampaignStatus } from './marketing/campaigns'
 import { approvePost, cancelPost, deletePost, facebookPages, listPosts, markPostedByYou, pinterestBoards, publishPostNow, recoverInterruptedPosts, retryPost, savePost, startPostScheduler } from './marketing/posts'
 import { addTrafficSource, listTrafficSources, pickTrafficLog, removeTrafficSource, testTrafficSource, trafficReport } from './marketing/traffic'
 import { addRelease, addTicketMessage, approvePayment, cancelOrder, createOrder, createTicket, deliverOrder, listOrders, listReleases, listTickets, marketSummary, pickEvidence, refundOrder, saveDocs } from './products/marketplace'
@@ -8873,6 +8874,150 @@ async function smokeTestGoogleSources(win: BrowserWindow): Promise<string[]> {
   return failures
 }
 
+/** Phase 18 step 6c: pictures from templates, drawn locally (exact sizes, colours, picture, escaping, save). */
+async function smokeTestGraphics(win: BrowserWindow): Promise<string[]> {
+  const failures: string[] = []
+  const call = (channel: string, req?: unknown): Promise<any> =>
+    win.webContents.executeJavaScript(`window.ddcc.invoke(${JSON.stringify(channel)}, ${JSON.stringify(req ?? null)})`)
+  const expect = (cond: boolean, msg: string): void => {
+    if (!cond) failures.push(msg)
+  }
+  const fs = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { nativeImage } = await import('electron')
+  const { graphicHtml } = await import('./marketing/graphics')
+  const { GRAPHIC_SIZES } = await import('../shared/graphics')
+  const { getPrisma } = await import('./database/client')
+  const base = join(tmpdir(), `ddcc-graphics-${process.pid}`)
+  fs.rmSync(base, { recursive: true, force: true })
+  fs.mkdirSync(base, { recursive: true })
+  const red = Buffer.alloc(40 * 40 * 4)
+  for (let i = 0; i < red.length; i += 4) red.set([0, 0, 255, 255], i) // BGRA red
+  fs.writeFileSync(join(base, 'red.png'), nativeImage.createFromBitmap(red, { width: 40, height: 40 }).toPNG())
+  fs.writeFileSync(join(base, 'fake.png'), 'not a picture')
+  const f = { template: 'bold', size: 'share', title: 'Fresh cakes every day', subtitle: 'Free delivery in Colombo', cta: 'Order now', badge: '20% OFF', footer: 'shop.example.com', background: '#102030', text: '#ffffff', accent: '#ffcc00' }
+  const pixel = (img: Electron.NativeImage, x: number, y: number): number[] => {
+    const s = img.getSize()
+    const b = img.toBitmap()
+    const i = (y * s.width + x) * 4
+    return [b[i + 2], b[i + 1], b[i]] // RGB
+  }
+  const near = (a: number[], b: number[]): boolean => a.every((v, i) => Math.abs(v - b[i]) <= 12)
+  try {
+    expect(!/<script>/i.test(graphicHtml({ ...f, title: '<script>alert(1)</script>', image: null, w: 100, h: 100 } as any)), 'title not escaped in the template')
+    await call('auth:logout')
+    await call('auth:login', { mode: 'user', login: 'expiring', password: 'Us3r-Passw0rd!' })
+    expect(!(await call('graphics:render', f)).ok && !(await call('graphics:save', f)).ok, 'normal user reached the graphics maker')
+    await call('auth:logout')
+    await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+    expect((await call('graphics:render', { ...f, title: '  ' })).data?.ok === false, 'picture without a title drawn')
+    expect((await call('graphics:render', { ...f, background: 'red' })).data?.ok === false, 'bad colour accepted')
+    expect((await call('graphics:render', { ...f, size: 'huge' })).data?.ok === false, 'unknown size accepted')
+    expect((await call('graphics:render', { ...f, imagePath: 'red.png' })).data?.ok === false, 'relative picture path accepted')
+    expect(/PNG or JPEG/.test((await call('graphics:render', { ...f, imagePath: join(base, 'fake.png') })).data?.error ?? ''), 'non-picture file accepted')
+
+    for (const s of GRAPHIC_SIZES) {
+      const r = (await call('graphics:render', { ...f, size: s.key })).data
+      const img = r?.ok ? nativeImage.createFromDataURL(r.png) : null
+      const got = img?.getSize()
+      expect(!!img && got?.width === s.w && got?.height === s.h, `${s.key}: size ${JSON.stringify(got)} instead of ${s.w}x${s.h} (${r?.error ?? ''})`)
+      if (img && s.key === 'share') expect(near(pixel(img, 3, 3), [0x10, 0x20, 0x30]), `background colour wrong: ${pixel(img, 3, 3)}`)
+    }
+    const sp = (await call('graphics:render', { ...f, template: 'split', imagePath: join(base, 'red.png') })).data
+    const spi = sp?.ok ? nativeImage.createFromDataURL(sp.png) : null
+    expect(!!spi && near(pixel(spi, 100, 315), [255, 0, 0]) && near(pixel(spi, 1190, 5), [0x10, 0x20, 0x30]), `picture not placed in the split template: ${spi ? pixel(spi, 100, 315) : sp?.error}`)
+
+    process.env['DDCC_TEST_SAVE_PATH'] = join(base, 'out.png')
+    const sv = (await call('graphics:save', { ...f, size: 'square', template: 'offer' })).data
+    const saved = fs.existsSync(join(base, 'out.png')) ? fs.readFileSync(join(base, 'out.png')) : Buffer.alloc(0)
+    expect(sv?.ok === true && saved.subarray(0, 4).toString('hex') === '89504e47' && nativeImage.createFromBuffer(saved).getSize().width === 1080, `saved picture wrong: ${JSON.stringify(sv)}`)
+    expect((await getPrisma().auditLog.count({ where: { action: 'graphic.saved' } })) >= 1, 'audit missing graphic.saved')
+
+    // UI
+    await win.webContents.reload()
+    let shown = false
+    for (let i = 0; i < 240 && !shown; i++) {
+      await new Promise((r) => setTimeout(r, 250))
+      shown = await win.webContents.executeJavaScript(`(() => {
+        const t = document.querySelector('[data-testid=part-tabs]:not(.hidden) [data-testid=part-tab-marketing]');
+        if (t && !document.querySelector('[data-testid=graphics-panel]')) t.click();
+        const inp = document.querySelector('[data-testid=graphics-title]');
+        if (inp && !inp.value) { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(inp, 'Grand opening'); inp.dispatchEvent(new Event('input', { bubbles: true })); }
+        const b = document.querySelector('[data-testid=graphics-preview]');
+        if (b && !b.disabled && !document.querySelector('[data-testid=graphics-img]')) b.click();
+        return !!document.querySelector('[data-testid=graphics-img]')?.getAttribute('src')?.startsWith('data:image/png');
+      })()`)
+    }
+    expect(shown, 'graphics maker preview not shown')
+    await win.webContents.executeJavaScript(`document.querySelector('[data-testid=graphics-panel]')?.scrollIntoView()`)
+    await screenshot(win, 'marketing-graphics')
+  } catch (e) {
+    failures.push(`threw: ${(e as Error).message}`)
+  } finally {
+    delete process.env['DDCC_TEST_SAVE_PATH']
+    await call('auth:logout').catch(() => undefined)
+  }
+  console.log(`SMOKE_GRAPHICS ${failures.length ? 'issues' : 'ok'}`)
+  return failures
+}
+
+/** Phase 18 step 6d: campaign launch checklist worked out from real records. */
+async function smokeTestLaunch(win: BrowserWindow): Promise<string[]> {
+  const failures: string[] = []
+  const call = (channel: string, req?: unknown): Promise<any> =>
+    win.webContents.executeJavaScript(`window.ddcc.invoke(${JSON.stringify(channel)}, ${JSON.stringify(req ?? null)})`)
+  const expect = (cond: boolean, msg: string): void => {
+    if (!cond) failures.push(msg)
+  }
+  const { getPrisma } = await import('./database/client')
+  const prisma = getPrisma()
+  try {
+    await call('auth:logout')
+    await call('auth:login', { mode: 'user', login: 'expiring', password: 'Us3r-Passw0rd!' })
+    expect(!(await call('campaigns:checklist', { id: 'x' })).ok, 'normal user reached the launch checklist')
+    await call('auth:logout')
+    await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+    expect((await call('campaigns:checklist', { id: 'nope' })).data?.ok === false, 'checklist for an unknown campaign')
+    const c = (await call('campaigns:save', { name: 'Launch test' })).data?.campaign
+    const st = (r: any, k: string): boolean | undefined => r?.steps?.find((s: any) => s.key === k)?.done
+    const r0 = (await call('campaigns:checklist', { id: c?.id })).data
+    expect(r0?.ok === true && r0.steps.length === 10 && st(r0, 'goal') === false && st(r0, 'website') === false && st(r0, 'posts') === false && st(r0, 'published') === false, `empty campaign checklist wrong: ${JSON.stringify(r0)}`)
+    await call('campaigns:save', { id: c?.id, name: 'Launch test', goal: 'Launch the new menu', websiteUrl: 'https://www.launch.test' })
+    const r1 = (await call('campaigns:checklist', { id: c?.id })).data
+    expect(st(r1, 'goal') === true && st(r1, 'website') === false && /not in Websites/.test(r1?.steps?.find((s: any) => s.key === 'website')?.detail ?? ''), 'website step wrong before adding the website')
+    const w = (await call('websites:add', { url: 'https://launch.test', name: 'Launch site', ownershipConfirmed: true })).data?.website
+    await prisma.marketingCheck.create({ data: { websiteId: w.id, url: 'https://launch.test', passed: 10, warnings: 2, problems: 1, items: [] } })
+    const r2 = (await call('campaigns:checklist', { id: c?.id })).data
+    expect(st(r2, 'website') === true && st(r2, 'check') === false && /1 problem/.test(r2?.steps?.find((s: any) => s.key === 'check')?.detail ?? ''), 'a check with problems counted as done')
+    await prisma.marketingCheck.create({ data: { websiteId: w.id, url: 'https://launch.test', passed: 12, warnings: 1, problems: 0, items: [] } })
+    await call('posts:save', { text: 'Our new menu is here!', targets: [], campaignId: c?.id })
+    const r3 = (await call('campaigns:checklist', { id: c?.id })).data
+    expect(st(r3, 'check') === true && st(r3, 'posts') === true && st(r3, 'approved') === false && r3.done > r0.done, `checklist did not follow the real records: ${JSON.stringify(r3?.steps)}`)
+
+    await win.webContents.reload()
+    let shown = false
+    for (let i = 0; i < 240 && !shown; i++) {
+      await new Promise((r) => setTimeout(r, 250))
+      shown = await win.webContents.executeJavaScript(`(() => {
+        const t = document.querySelector('[data-testid=part-tabs]:not(.hidden) [data-testid=part-tab-marketing]');
+        if (t && !document.querySelector('[data-testid=campaigns-panel]')) t.click();
+        const card = document.querySelector('[data-testid="campaign-Launch test"]');
+        if (card && !card.querySelector('[data-testid=launch-checklist]')) card.querySelector('button')?.click();
+        return card?.querySelector('[data-testid=launch-check]')?.getAttribute('data-done') === '1';
+      })()`)
+    }
+    expect(shown, 'launch checklist not shown on the campaign')
+    await win.webContents.executeJavaScript(`document.querySelector('[data-testid="campaign-Launch test"]')?.scrollIntoView()`)
+    await screenshot(win, 'marketing-launch')
+  } catch (e) {
+    failures.push(`threw: ${(e as Error).message}`)
+  } finally {
+    await call('auth:logout').catch(() => undefined)
+  }
+  console.log(`SMOKE_LAUNCH ${failures.length ? 'issues' : 'ok'}`)
+  return failures
+}
+
 /** Phase 4 step 4: loading project data (SQL files, Prisma migrations) with preview and approval. */
 async function smokeTestProjectData(win: BrowserWindow): Promise<string[]> {
   const failures: string[] = []
@@ -11096,6 +11241,8 @@ async function smokeTestDatabase(win: BrowserWindow): Promise<string[]> {
   if (restarted.state === 'running' && want('MarketingReports')) failures.push(...(await smokeTestMarketingReports(win)).map((f) => `marketing reports: ${f}`))
   if (restarted.state === 'running' && want('MarketingCheck')) failures.push(...(await smokeTestMarketingCheck(win)).map((f) => `marketing check: ${f}`))
   if (restarted.state === 'running' && want('GoogleSources')) failures.push(...(await smokeTestGoogleSources(win)).map((f) => `google sources: ${f}`))
+  if (restarted.state === 'running' && want('Graphics')) failures.push(...(await smokeTestGraphics(win)).map((f) => `graphics: ${f}`))
+  if (restarted.state === 'running' && want('Launch')) failures.push(...(await smokeTestLaunch(win)).map((f) => `launch: ${f}`))
   if (restarted.state === 'running' && want('Computer')) failures.push(...(await smokeTestComputer(win)).map((f) => `computer: ${f}`))
   if (restarted.state === 'running' && want('OneClick')) failures.push(...(await smokeTestOneClick(win)).map((f) => `one-click setup: ${f}`))
   if (restarted.state === 'running' && want('Readiness')) failures.push(...(await smokeTestReadiness(win)).map((f) => `readiness: ${f}`))
@@ -11256,10 +11403,14 @@ function registerHandlers(): void {
   handle('mreports:export', (req, { actor, event }) => exportResultsCsv(actor!, event.sender, req))
   handle('seo:check', (req, { actor }) => marketingCheck(actor!, req))
   handle('seo:history', (req) => marketingCheckHistory(req))
+  handle('graphics:render', (req) => renderGraphic(req))
+  handle('graphics:save', (req, { actor, event }) => saveGraphic(actor!, event.sender, req))
+  handle('graphics:pickImage', (_req, { event }) => pickGraphicImage(event.sender))
   handle('campaigns:list', () => listCampaigns())
   handle('campaigns:save', (req, { actor }) => saveCampaign(actor!, req))
   handle('campaigns:setStatus', (req, { actor }) => setCampaignStatus(actor!, req))
   handle('campaigns:delete', (req, { actor }) => deleteCampaign(actor!, req))
+  handle('campaigns:checklist', (req) => campaignChecklist(req))
   handle('promo:settings', () => promotionSettings())
   handle('promo:saveSettings', (req, { actor }) => savePromotionSettings(actor!, req))
   handle('promo:grants', () => listGrants())

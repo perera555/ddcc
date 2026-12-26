@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
-import { ADS_MANAGERS, type BoostRow, type CampaignRow, type PromotionGrantRow, type PromotionRequestRow, type PromotionSettings } from '../../../shared/campaigns'
+import { ADS_MANAGERS, type BoostRow, type CampaignRow, type LaunchChecklistResult, type PromotionGrantRow, type PromotionRequestRow, type PromotionSettings } from '../../../shared/campaigns'
 import type { UserRow } from '../../../shared/ipc'
 import { platformInfo, SOCIAL_PLATFORMS, type SocialPlatform } from '../../../shared/social'
 import { callBackend } from '../lib/backend'
@@ -191,6 +191,28 @@ function Boosts(props: { campaigns: CampaignRow[]; setMsg: (m: Msg) => void }): 
   )
 }
 
+function Checklist(props: { id: string }): React.JSX.Element {
+  const [r, setR] = useState<LaunchChecklistResult | null>(null)
+  useEffect(() => void callBackend('campaigns:checklist', { id: props.id }).then((x) => x.ok && setR(x.data)), [props.id])
+  if (!r) return <p className="text-slate-500">Loading the launch checklist…</p>
+  if (!r.ok) return <p className="text-rose-300">{r.error}</p>
+  return (
+    <div className="rounded-md border border-slate-700 p-2" data-testid="launch-checklist">
+      <div className="mb-1 font-semibold">
+        Launch checklist: <span data-testid="launch-done">{r.done} of {r.steps.length}</span> done
+      </div>
+      <ul className="space-y-0.5">
+        {r.steps.map((s) => (
+          <li key={s.key} data-testid={`launch-${s.key}`} data-done={s.done ? '1' : '0'}>
+            <span className={s.done ? 'text-emerald-300' : 'text-slate-500'}>{s.done ? '\u2713' : '\u25cb'}</span> <span className="font-medium">{s.label}</span> <span className="text-slate-400">– {s.detail}</span>
+            {!s.done && <span className="text-slate-500"> ({s.where})</span>}
+          </li>
+        ))}
+      </ul>
+    </div>
+  )
+}
+
 export function CampaignsPanel(): React.JSX.Element {
   const [list, setList] = useState<CampaignRow[]>([])
   const [editing, setEditing] = useState<CampaignRow | 'new' | null>(null)
@@ -240,6 +262,7 @@ export function CampaignsPanel(): React.JSX.Element {
           {open === c.id && (
             <>
               <Calendar c={c} />
+              <Checklist id={c.id} />
               <div className="flex flex-wrap gap-1 pt-1">
                 <button className="btn-secondary text-[11px]" onClick={() => setEditing(c)}>
                   Edit

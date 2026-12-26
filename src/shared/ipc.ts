@@ -286,6 +286,7 @@ export interface IpcContract {
   'campaigns:save': { request: import('./campaigns').SaveCampaignInput; response: import('./campaigns').CampaignResult }
   'campaigns:setStatus': { request: { id: string; status: string }; response: import('./campaigns').CampaignResult }
   'campaigns:delete': { request: { id: string; confirm: boolean }; response: ActionResult }
+  'campaigns:checklist': { request: { id: string }; response: import('./campaigns').LaunchChecklistResult }
   'promo:settings': { request: void; response: import('./campaigns').PromotionSettings }
   'promo:saveSettings': { request: { maxFreeCustomers: number }; response: ActionResult }
   'promo:grants': { request: void; response: import('./campaigns').PromotionGrantRow[] }
@@ -304,6 +305,9 @@ export interface IpcContract {
   'mreports:export': { request: { days: number }; response: { ok: true; path: string; rows: number } | { ok: false; error: string; cancelled?: boolean } }
   'seo:check': { request: { websiteId: string }; response: import('./seo').SeoCheckResult }
   'seo:history': { request: { websiteId: string }; response: import('./seo').SeoCheckRow[] }
+  'graphics:render': { request: import('./graphics').GraphicInput; response: import('./graphics').GraphicResult }
+  'graphics:save': { request: import('./graphics').GraphicInput; response: import('./graphics').GraphicSaveResult }
+  'graphics:pickImage': { request: void; response: string | null }
   'market:summary': { request: void; response: import('./marketplace').MarketSummary | null }
   'market:orders': { request: { productId?: string; status?: string }; response: import('./marketplace').OrderRow[] | null }
   'market:createOrder': { request: import('./marketplace').OrderInput; response: { ok: true; id: string; number: string } | { ok: false; error: string } }
@@ -581,6 +585,7 @@ export const IPC_ACCESS: Readonly<Record<IpcChannel, Access>> = {
   'campaigns:save': 'admin',
   'campaigns:setStatus': 'admin',
   'campaigns:delete': 'admin',
+  'campaigns:checklist': 'admin',
   'promo:settings': 'admin',
   'promo:saveSettings': 'admin',
   'promo:grants': 'admin',
@@ -599,6 +604,9 @@ export const IPC_ACCESS: Readonly<Record<IpcChannel, Access>> = {
   'mreports:export': 'admin',
   'seo:check': 'admin',
   'seo:history': 'admin',
+  'graphics:render': 'admin',
+  'graphics:save': 'admin',
+  'graphics:pickImage': 'admin',
   'market:summary': 'admin',
   'market:orders': 'admin',
   'market:createOrder': 'admin',

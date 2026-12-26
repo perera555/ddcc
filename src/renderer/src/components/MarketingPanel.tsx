@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react'
 import { TRAFFIC_DAYS, TRAFFIC_KINDS, type TrafficKind, type TrafficReport, type TrafficSourceRow } from '../../../shared/marketing'
 import { callBackend } from '../lib/backend'
 import { CampaignsPanel, PromotionAdmin } from './CampaignsPanel'
+import { GraphicsMaker } from './GraphicsMaker'
 import { MarketingCheck } from './MarketingCheck'
 import { MarketingReports } from './MarketingReports'
 import { PostsPanel } from './PostsPanel'
@@ -14,7 +15,6 @@ import { SocialAccounts } from './SocialAccounts'
 const PLANNED: string[] = [
   'Content help: captions, hashtags, emails, video scripts, launch and offer texts, several languages; video posting for TikTok and YouTube',
   'Products to promote: name, description, features, logo and screenshots from your projects and websites',
-  'Graphics: posters, banners and social images from templates, made with local tools',
   'Product launch workflow: project \u2192 selling points \u2192 content \u2192 graphics \u2192 campaigns \u2192 approve \u2192 monitor'
 ]
 
@@ -344,7 +344,7 @@ export default function MarketingPanel() {
       <div className="rounded-lg border border-sky-800/60 bg-sky-950/30 p-4">
         <h2 className="text-lg font-semibold">Marketing &amp; promotion centre</h2>
         <p className="mt-1 text-sm text-sky-200" data-testid="marketing-status">
-          Steps 1 to 5 are ready: visitor numbers, social media accounts, posts published only after your approval, campaigns, free promotion for customers you choose, paid boosts you approve and run yourself, reports with real numbers, the website marketing check, and Google Analytics / Search Console as visitor sources. Graphics, products to promote and the launch checklist are not built yet.
+          Steps 1 to 5 are ready: visitor numbers, social media accounts, posts published only after your approval, campaigns, free promotion for customers you choose, paid boosts you approve and run yourself, reports with real numbers, the website marketing check, Google Analytics / Search Console as visitor sources, and pictures made from templates. The product launch checklist is not built yet.
         </p>
       </div>
       <Traffic />
@@ -354,6 +354,7 @@ export default function MarketingPanel() {
       <PromotionAdmin />
       <MarketingReports />
       <MarketingCheck />
+      <GraphicsMaker />
       <div className="grid gap-4 md:grid-cols-2">
         <div className="rounded-lg border border-slate-700 bg-slate-800/50 p-4">
           <h3 className="mb-2 text-sm font-semibold">Coming next (not built yet)</h3>
