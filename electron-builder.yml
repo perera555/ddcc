@@ -54,3 +54,32 @@ nsis:
   # Never delete user data on uninstall. DDCC data lives in %LOCALAPPDATA%\DDCC.
   deleteAppDataOnUninstall: false
   license: build/LICENSE-DDCC.txt
+
+# ── Mac (built on GitHub's Mac machines: Windows cannot build a proper Mac app) ──
+mac:
+  target:
+    - target: dmg
+  icon: build/icon.png
+  category: public.app-category.developer-tools
+  # No Apple Developer certificate yet: an ad-hoc signature, so Macs with an Apple chip can open it
+  # (first time: right-click › Open). Not notarized.
+  identity: '-'
+  hardenedRuntime: false
+  gatekeeperAssess: false
+dmg:
+  artifactName: DDCC-mac-${arch}.dmg
+
+# ── Linux (built on GitHub's Linux machines) ──
+linux:
+  target:
+    - target: AppImage
+    - target: deb
+  icon: build/icon.png
+  category: Development
+  executableName: ddcc
+  synopsis: Dhanushka Digital Control Centre
+  maintainer: Dhanushka <perera555@users.noreply.github.com>
+appImage:
+  artifactName: DDCC-linux-${arch}.AppImage
+deb:
+  artifactName: DDCC-linux-${arch}.deb

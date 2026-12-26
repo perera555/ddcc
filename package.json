@@ -50,5 +50,14 @@
     "tailwindcss": "4.3.5",
     "typescript": "7.1.2",
     "vite": "8.4.4"
+  },
+  "allowScripts": {
+    "@embedded-postgres/darwin-arm64@18.7.0-beta.19": true,
+    "@embedded-postgres/darwin-x64@18.7.0-beta.19": true,
+    "@embedded-postgres/linux-arm64@18.7.0-beta.19": true,
+    "@embedded-postgres/linux-x64@18.7.0-beta.19": true,
+    "@embedded-postgres/windows-x64@18.7.0-beta.19": true,
+    "@prisma/engines@7.10.1": true,
+    "prisma@7.10.1": true
   }
 }

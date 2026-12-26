@@ -1,0 +1,105 @@
+# Builds the DDCC installers for Windows, Mac and Linux on GitHub's own machines.
+# Runs on a version tag (v0.1.1 …) or by hand (Actions › Build installers › Run workflow).
+# The core smoke tests run on every platform before its installer is made.
+# On a tag, the installers are attached to a DRAFT release: nothing is published automatically.
+name: Build installers
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows (x64)
+            os: windows-latest
+            target: --win nsis --x64
+            files: |
+              release/*.exe
+              release/latest.yml
+          - name: Mac (Apple chip)
+            os: macos-14
+            target: --mac dmg --arm64
+            files: release/*.dmg
+          - name: Mac (Intel)
+            os: macos-13
+            target: --mac dmg --x64
+            files: release/*.dmg
+          - name: Linux (x64)
+            os: ubuntu-22.04
+            target: --linux AppImage deb --x64
+            files: |
+              release/*.AppImage
+              release/*.deb
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install packages
+        run: npm ci
+
+      - name: Prepare (database client, licence notices)
+        run: |
+          npx prisma generate
+          npm run licences
+
+      - name: Core smoke tests
+        shell: bash
+        env:
+          DDCC_SMOKE_ONLY: Portable,Runtimes,Computer,Layout,Graphics
+          DDCC_SCREENSHOT_DIR: ${{ runner.temp }}/ddcc-shots
+        run: |
+          if [ "$RUNNER_OS" = "Linux" ]; then xvfb-run -a npm run test:smoke; else npm run test:smoke; fi
+
+      - name: Screenshots from the tests
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: screenshots-${{ matrix.os }}
+          path: ${{ runner.temp }}/ddcc-shots
+          if-no-files-found: ignore
+
+      - name: Build installer
+        run: npx electron-builder ${{ matrix.target }} --publish never
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installer-${{ matrix.os }}
+          path: ${{ matrix.files }}
+          if-no-files-found: error
+
+  release:
+    name: Attach to draft release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: installer-*
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        run: cd dist && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt
+      - name: Upload to the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! gh release view "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --draft --title "DDCC ${GITHUB_REF_NAME#v}" --notes "Draft built by GitHub Actions. Check it, then publish it yourself."
+          fi
+          gh release upload "$GITHUB_REF_NAME" dist/* -R "$GITHUB_REPOSITORY" --clobber
