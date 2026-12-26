@@ -9109,6 +9109,67 @@ async function smokeTestUserInstall(win: BrowserWindow): Promise<string[]> {
   return failures
 }
 
+/** Phase 19 step 1: Mac / Linux readings, checked with real sample output from those systems (pure functions). */
+async function smokeTestPortable(): Promise<string[]> {
+  const failures: string[] = []
+  const expect = (cond: boolean, msg: string): void => {
+    if (!cond) failures.push(msg)
+  }
+  try {
+    const { parsePs } = await import('./runner/resources')
+    const { parseLsof, parseSs } = await import('./runner/app-runner')
+    const { parseProcNetDev, parseNetstatIb } = await import('./resources/monitor')
+    const { parseProcMounts } = await import('./resources/resource-alerts')
+    const { macFromDarwin, judgeComputer } = await import('./system/computer-check')
+    const { postgresPackage } = await import('./database/postgres-manager')
+
+    const ps = [
+      '    1     0  12345      0:03.12 Thu Dec 25 09:00:01 2026     /sbin/launchd',
+      '  812     1 204800   1-02:03:04 Fri Dec 26 16:21:05 2026     /Applications/DDCC.app/Contents/MacOS/DDCC',
+      ' 9001   812  51200     00:00:07 Fri Dec 26 17:01:00 2026     node',
+      'garbage'
+    ].join('\n')
+    const p = parsePs(ps)
+    const app = p.get(812)
+    expect(p.size === 3 && app?.ppid === 1 && app.memory === 204800 * 1024 && app.cpuTime === (86400 + 2 * 3600 + 3 * 60 + 4) * 1e7 && app.name === 'DDCC' && app.created === Date.parse('Fri Dec 26 16:21:05 2026') && p.get(9001)?.cpuTime === 7e7, `ps parsing wrong: ${JSON.stringify([...p.values()])}`)
+
+    const ls = parseLsof('p4242\nf20\nn127.0.0.1:3000\np4243\nn*:3000\nn[::1]:3000\n')
+    expect(ls.pids.join() === '4242,4243' && ls.addresses.includes('127.0.0.1') && ls.addresses.includes('0.0.0.0') && ls.addresses.includes('[::1]'), `lsof parsing wrong: ${JSON.stringify(ls)}`)
+    const ss = parseSs('LISTEN 0 511 127.0.0.1:3000 0.0.0.0:* users:(("node",pid=777,fd=21))\nLISTEN 0 511 *:8080 *:* users:(("x",pid=1,fd=3))\nLISTEN 0 511 [::]:3000 [::]:* users:(("node",pid=778,fd=22))\n', 3000)
+    expect(ss.pids.join() === '777,778' && ss.addresses.join() === '127.0.0.1,[::]', `ss parsing wrong: ${JSON.stringify(ss)}`)
+
+    const dev = parseProcNetDev('Inter-|   Receive |  Transmit\n face |bytes packets errs drop fifo frame compressed multicast|bytes packets\n    lo: 9999 10 0 0 0 0 0 0 9999 10 0 0 0 0 0 0\n  eth0: 1000 5 0 0 0 0 0 0 400 3 0 0 0 0 0 0\n wlan0: 500 2 0 0 0 0 0 0 100 1 0 0 0 0 0 0\n')
+    expect(dev?.rx === 1500 && dev.tx === 500, `/proc/net/dev parsing wrong: ${JSON.stringify(dev)}`)
+    const ib = parseNetstatIb([
+      'Name       Mtu   Network       Address            Ipkts Ierrs     Ibytes    Opkts Oerrs     Obytes  Coll',
+      'lo0        16384 <Link#1>                        100     0      9000      100     0      9000     0',
+      'en0        1500  <Link#6>    a4:83:e7:11:22:33   2000     0    300000     1500     0    120000     0',
+      'en0        1500  192.168.1     192.168.1.20      2000     -    300000     1500     -    120000     -',
+      'utun0      1380  <Link#9>                          10     0       700       12     0       800     0'
+    ].join('\n'))
+    expect(ib?.rx === 300700 && ib.tx === 120800, `netstat -ib parsing wrong: ${JSON.stringify(ib)}`)
+
+    const mounts = parseProcMounts('/dev/sda2 / ext4 rw 0 0\nproc /proc proc rw 0 0\n/dev/sdb1 /media/dhanu/USB\\040Drive exfat rw 0 0\ntmpfs /run tmpfs rw 0 0\n/dev/sda1 /boot/efi vfat rw 0 0\n')
+    expect(mounts.join('|') === '/|/boot/efi|/media/dhanu/USB Drive', `mount parsing wrong: ${mounts.join('|')}`)
+
+    expect(macFromDarwin(21) === 12 && macFromDarwin(24) === 15 && macFromDarwin(25) === 26 && macFromDarwin(19) === 0, 'macOS version mapping wrong')
+    const base = { arch: 'arm64', memoryGB: 16, logicalCpus: 8, cpuModel: 'Apple M2', dataDrive: '/', freeGB: 100, winget: false, windowsBuild: 0, tools: [] }
+    const mac = judgeComputer({ ...base, platform: 'darwin', macMajor: 15 })
+    expect(mac.overall === 'ready' && mac.items.some((i) => i.key === 'os' && i.value === 'macOS 15') && !mac.items.some((i) => i.key === 'winget' || i.key === 'windows'), `Mac verdict wrong: ${JSON.stringify(mac)}`)
+    expect(judgeComputer({ ...base, platform: 'darwin', macMajor: 11 }).overall === 'notReady', 'macOS 11 accepted')
+    const lin = judgeComputer({ ...base, arch: 'x64', platform: 'linux', linuxName: 'Ubuntu 24.04 LTS', kernel: '6.8.0' })
+    expect(lin.overall === 'ready' && lin.items.find((i) => i.key === 'os')?.value === 'Ubuntu 24.04 LTS, kernel 6.8.0', `Linux verdict wrong: ${JSON.stringify(lin.items[0])}`)
+    const win = judgeComputer({ ...base, arch: 'x64', windowsBuild: 26200, winget: true })
+    expect(win.items[0]?.key === 'windows' && win.items.some((i) => i.key === 'winget'), 'Windows verdict changed')
+
+    expect(postgresPackage('win32', 'x64') === 'windows-x64' && postgresPackage('darwin', 'arm64') === 'darwin-arm64' && postgresPackage('darwin', 'x64') === 'darwin-x64' && postgresPackage('linux', 'x64') === 'linux-x64' && postgresPackage('linux', 'arm64') === 'linux-arm64' && postgresPackage('win32', 'arm64') === null && postgresPackage('freebsd', 'x64') === null, 'PostgreSQL package choice wrong')
+  } catch (e) {
+    failures.push(`threw: ${(e as Error).message}`)
+  }
+  console.log(`SMOKE_PORTABLE ${failures.length ? 'issues' : 'ok'}`)
+  return failures
+}
+
 /** Phase 4 step 4: loading project data (SQL files, Prisma migrations) with preview and approval. */
 async function smokeTestProjectData(win: BrowserWindow): Promise<string[]> {
   const failures: string[] = []
@@ -11338,6 +11399,7 @@ async function smokeTestDatabase(win: BrowserWindow): Promise<string[]> {
   if (restarted.state === 'running' && want('Graphics')) failures.push(...(await smokeTestGraphics(win)).map((f) => `graphics: ${f}`))
   if (restarted.state === 'running' && want('Launch')) failures.push(...(await smokeTestLaunch(win)).map((f) => `launch: ${f}`))
   if (restarted.state === 'running' && want('UserInstall')) failures.push(...(await smokeTestUserInstall(win)).map((f) => `user install: ${f}`))
+  if (want('Portable')) failures.push(...(await smokeTestPortable()).map((f) => `portable: ${f}`))
   if (restarted.state === 'running' && want('Computer')) failures.push(...(await smokeTestComputer(win)).map((f) => `computer: ${f}`))
   if (restarted.state === 'running' && want('OneClick')) failures.push(...(await smokeTestOneClick(win)).map((f) => `one-click setup: ${f}`))
   if (restarted.state === 'running' && want('Readiness')) failures.push(...(await smokeTestReadiness(win)).map((f) => `readiness: ${f}`))

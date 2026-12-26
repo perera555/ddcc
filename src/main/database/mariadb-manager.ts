@@ -112,8 +112,18 @@ function audit(actor: Actor | null, action: string, details: Record<string, unkn
 
 // ── Install ────────────────────────────────────────────────────────────────
 
+/**
+ * DDCC installs MariaDB from its official Windows download (fixed address and checksum). MariaDB publishes no
+ * official Mac download, and the Linux one is a different package: there DDCC explains instead of guessing.
+ */
+const NOT_ON_THIS_SYSTEM =
+  process.platform === 'darwin'
+    ? 'DDCC installs MariaDB itself only on Windows. On a Mac, install it with Homebrew ("brew install mariadb", then "brew services start mariadb"), then add it in Databases as an existing database (host 127.0.0.1, port 3306).'
+    : 'DDCC installs MariaDB itself only on Windows. On Linux, install it with your package manager (for example "sudo apt install mariadb-server"), then add it in Databases as an existing database (host 127.0.0.1, port 3306).'
+
 export function mariaInstallPlan(actor: Actor): { ok: true; plan: MariaInstallPlan } | { ok: false; error: string } {
   if (!isAdmin(actor)) return { ok: false, error: 'Only administrators install database servers.' }
+  if (process.platform !== 'win32') return { ok: false, error: NOT_ON_THIS_SYSTEM }
   if (isInstalled()) return { ok: false, error: 'MariaDB is already installed.' }
   const confirmToken = randomBytes(18).toString('base64url')
   tokens.set(confirmToken, { actorId: actor.id, expires: Date.now() + 5 * 60 * 1000 })
@@ -217,6 +227,7 @@ async function doInstall(actor: Actor): Promise<void> {
 
 export function startMariaInstall(actor: Actor, req: { confirmToken?: unknown } | undefined): { ok: true } | { ok: false; error: string } {
   if (!isAdmin(actor)) return { ok: false, error: 'Only administrators install database servers.' }
+  if (process.platform !== 'win32') return { ok: false, error: NOT_ON_THIS_SYSTEM }
   const t = tokens.get(String(req?.confirmToken ?? ''))
   if (!t || t.actorId !== actor.id || t.expires < Date.now()) return { ok: false, error: 'Open the install again and confirm (the confirmation is missing or expired).' }
   if (['downloading', 'installing', 'starting'].includes(status.state)) return { ok: false, error: 'MariaDB is already being installed.' }

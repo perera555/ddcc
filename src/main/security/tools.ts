@@ -1,3 +1,4 @@
+import { homedir } from 'node:os'
 import { app } from 'electron'
 import { randomBytes } from 'node:crypto'
 import { existsSync, readdirSync, statSync } from 'node:fs'
@@ -86,10 +87,15 @@ function firstFile(candidates: Array<string | null>, name: RegExp): string | nul
   return null
 }
 
+const WIN = process.platform === 'win32'
+const exeName = (n: string): string => (WIN ? `${n}.exe` : n)
+/** Mac / Linux: the usual install folders (Homebrew on Apple and Intel Macs, package managers, snap). */
+const unixBins = (n: string): string[] => (WIN ? [] : ['/opt/homebrew/bin', '/usr/local/bin', '/usr/bin', '/snap/bin'].map((d) => join(d, n)))
+
 const EXE: Record<Exclude<ToolKey, 'zap'>, { name: string; re: RegExp; winget: string; extra: string[] }> = {
-  gitleaks: { name: 'gitleaks', re: /^gitleaks\.exe$/i, winget: 'Gitleaks.Gitleaks_', extra: ['C:\\ProgramData\\chocolatey\\bin\\gitleaks.exe'] },
-  trivy: { name: 'trivy', re: /^trivy\.exe$/i, winget: 'AquaSecurity.Trivy_', extra: ['C:\\ProgramData\\chocolatey\\bin\\trivy.exe'] },
-  clamav: { name: 'clamscan', re: /^clamscan\.exe$/i, winget: 'Cisco.ClamAV_', extra: [join(env('ProgramFiles'), 'ClamAV', 'clamscan.exe'), join(env('ProgramFiles(x86)'), 'ClamAV', 'clamscan.exe')] }
+  gitleaks: { name: 'gitleaks', re: /^gitleaks(\.exe)?$/i, winget: 'Gitleaks.Gitleaks_', extra: WIN ? ['C:\\ProgramData\\chocolatey\\bin\\gitleaks.exe'] : unixBins('gitleaks') },
+  trivy: { name: 'trivy', re: /^trivy(\.exe)?$/i, winget: 'AquaSecurity.Trivy_', extra: WIN ? ['C:\\ProgramData\\chocolatey\\bin\\trivy.exe'] : unixBins('trivy') },
+  clamav: { name: 'clamscan', re: /^clamscan(\.exe)?$/i, winget: 'Cisco.ClamAV_', extra: WIN ? [join(env('ProgramFiles'), 'ClamAV', 'clamscan.exe'), join(env('ProgramFiles(x86)'), 'ClamAV', 'clamscan.exe')] : unixBins('clamscan') }
 }
 
 function zapIn(folder: string): Located | null {
@@ -97,9 +103,9 @@ function zapIn(folder: string): Located | null {
     if (!existsSync(folder) || !statSync(folder).isDirectory()) return null
     const jar = readdirSync(folder).filter((f) => /^zap-\d+\.\d+\.\d+\.jar$/i.test(f)).sort().pop()
     if (!jar) return null
-    const bundled = join(folder, 'jre', 'bin', 'java.exe')
+    const bundled = join(folder, 'jre', 'bin', exeName('java'))
     const java = existsSync(bundled) ? bundled : findOnPath('java')
-    if (!java || !/^java\.exe$/i.test(basename(java))) return null
+    if (!java || !/^java(\.exe)?$/i.test(basename(java))) return null
     return { path: java, jar: join(folder, jar), folder, stamp: stampOf(join(folder, jar)) }
   } catch {
     return null
@@ -113,7 +119,9 @@ export function locateTool(key: ToolKey, custom?: string | null): Located | null
       custom ? (/\.(jar|bat|exe)$/i.test(custom) ? dirname(custom) : custom) : null,
       join(env('ProgramFiles'), 'ZAP', 'Zed Attack Proxy'),
       join(env('ProgramFiles(x86)'), 'ZAP', 'Zed Attack Proxy'),
-      join(env('LOCALAPPDATA'), 'Programs', 'ZAP', 'Zed Attack Proxy')
+      join(env('LOCALAPPDATA'), 'Programs', 'ZAP', 'Zed Attack Proxy'),
+      // Mac app bundle; Linux packages and the official installer.
+      ...(WIN ? [] : ['/Applications/ZAP.app/Contents/Java', '/opt/zaproxy', '/usr/share/zaproxy', join(homedir(), 'ZAP')])
     ]
     for (const f of folders) {
       const z = f ? zapIn(f) : null
@@ -124,7 +132,7 @@ export function locateTool(key: ToolKey, custom?: string | null): Located | null
   const e = EXE[key]
   const onPath = findOnPath(e.name)
   const path = firstFile(
-    [custom ?? null, onPath && /\.exe$/i.test(onPath) ? onPath : null, join(env('LOCALAPPDATA'), 'Microsoft', 'WinGet', 'Links', `${e.name}.exe`), ...wingetPackages(e.winget, `${e.name}.exe`), ...e.extra],
+    [custom ?? null, onPath && (WIN ? /\.exe$/i.test(onPath) : true) ? onPath : null, ...(WIN ? [join(env('LOCALAPPDATA'), 'Microsoft', 'WinGet', 'Links', `${e.name}.exe`), ...wingetPackages(e.winget, `${e.name}.exe`)] : []), ...e.extra],
     e.re
   )
   if (!path) return null
@@ -242,9 +250,9 @@ export async function setTool(actor: Actor, req: { key?: unknown; enabled?: unkn
     if (req.path === null || req.path === '') delete s.custom[key]
     else {
       const p = String(req.path).trim().replace(/^"|"$/g, '')
-      if (!isAbsolute(p) || p.length > 400) return { ok: false, error: 'Give the full path, for example C:\\Tools\\gitleaks.exe.' }
+      if (!isAbsolute(p) || p.length > 400) return { ok: false, error: WIN ? 'Give the full path, for example C:\\Tools\\gitleaks.exe.' : 'Give the full path, for example /usr/local/bin/gitleaks.' }
       const expected = key === 'zap' ? null : EXE[key].re
-      if (expected && !expected.test(basename(p))) return { ok: false, error: `The file must be named ${EXE[key as Exclude<ToolKey, 'zap'>].name}.exe.` }
+      if (expected && !expected.test(basename(p))) return { ok: false, error: `The file must be named ${exeName(EXE[key as Exclude<ToolKey, 'zap'>].name)}.` }
       if (!existsSync(p)) return { ok: false, error: 'Nothing found at that path.' }
       if (key === 'zap' && !zapIn(/\.(jar|bat|exe)$/i.test(p) ? dirname(p) : p) && !hooks.locate) return { ok: false, error: 'No ZAP program (zap-x.y.z.jar) and no Java found for that folder.' }
       s.custom[key] = p

@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs'
 import { statfs } from 'node:fs/promises'
 import { arch, cpus, hostname, release, totalmem } from 'node:os'
 import { parse } from 'node:path'
@@ -7,6 +8,12 @@ import { detectRuntimes } from './runtimes'
 
 /** What DDCC reads about the computer (read-only). */
 export interface ComputerFacts {
+  /** win32 (default), darwin or linux */
+  platform?: string
+  /** Mac: macOS major version (12 = Monterey …); Linux: the distribution's name */
+  macMajor?: number
+  linuxName?: string
+  kernel?: string
   windowsBuild: number
   arch: string
   memoryGB: number
@@ -38,17 +45,27 @@ export function judgeComputer(f: ComputerFacts): { overall: ComputerOverall; ite
   const add = (key: string, label: string, value: string, minimum: string, recommended: string, status: ComputerItemStatus, note: string): void => {
     items.push({ key, label, value, minimum, recommended, status, note })
   }
-  add(
-    'windows',
-    'Windows',
-    windowsName(f.windowsBuild),
-    'Windows 10 (1809)',
-    'Windows 10 22H2 or Windows 11',
-    f.windowsBuild < 17763 ? 'fail' : f.windowsBuild < 19045 ? 'low' : 'ok',
-    f.windowsBuild < 17763 ? 'Too old: DDCC and the program installer (winget) need Windows 10 version 1809 or newer.' : f.windowsBuild < 19045 ? 'Install the Windows updates (Settings → Windows Update).' : 'Supported.'
-  )
+  const platform = f.platform ?? 'win32'
+  if (platform === 'darwin') {
+    // The Electron version inside DDCC needs macOS 12 (Monterey) or newer.
+    const v = f.macMajor ?? 0
+    add('os', 'macOS', v ? `macOS ${v}` : 'unknown version', 'macOS 12', 'macOS 14 or newer', v && v < 12 ? 'fail' : v && v < 14 ? 'low' : 'ok', v && v < 12 ? 'Too old: DDCC needs macOS 12 (Monterey) or newer.' : v && v < 14 ? 'Works; install the macOS updates when you can.' : 'Supported.')
+  } else if (platform === 'linux') {
+    add('os', 'Linux', [f.linuxName, f.kernel && `kernel ${f.kernel}`].filter(Boolean).join(', ') || 'Linux', '64-bit Linux with a desktop', 'Ubuntu 22.04 / Debian 12 / Fedora 40 or newer', 'ok', 'Supported.')
+  } else {
+    add(
+      'windows',
+      'Windows',
+      windowsName(f.windowsBuild),
+      'Windows 10 (1809)',
+      'Windows 10 22H2 or Windows 11',
+      f.windowsBuild < 17763 ? 'fail' : f.windowsBuild < 19045 ? 'low' : 'ok',
+      f.windowsBuild < 17763 ? 'Too old: DDCC and the program installer (winget) need Windows 10 version 1809 or newer.' : f.windowsBuild < 19045 ? 'Install the Windows updates (Settings → Windows Update).' : 'Supported.'
+    )
+  }
   const is64 = f.arch === 'x64' || f.arch === 'arm64'
-  add('arch', '64-bit system', f.arch, '64-bit', '64-bit (x64)', is64 ? 'ok' : 'fail', is64 ? (f.arch === 'arm64' ? 'ARM computer: most tools work; some projects may need x64 emulation.' : 'Supported.') : 'DDCC needs 64-bit Windows.')
+  const armNote = platform === 'darwin' ? 'Apple chip: supported.' : 'ARM computer: most tools work; some projects may need x64 emulation.'
+  add('arch', '64-bit system', f.arch, '64-bit', '64-bit (x64)', is64 ? 'ok' : 'fail', is64 ? (f.arch === 'arm64' ? armNote : 'Supported.') : 'DDCC needs a 64-bit system.')
   add(
     'memory',
     'Memory (RAM)',
@@ -80,7 +97,7 @@ export function judgeComputer(f: ComputerFacts): { overall: ComputerOverall; ite
         ? 'Projects, their packages and backups need room: free some space soon.'
         : 'Enough.'
   )
-  add(
+  if (platform === 'win32') add(
     'winget',
     'Program installer (winget)',
     f.winget ? 'available' : 'not available',
@@ -105,6 +122,20 @@ export function judgeComputer(f: ComputerFacts): { overall: ComputerOverall; ite
   return { overall, items }
 }
 
+/** Darwin kernel major → macOS major version (Darwin 20 = macOS 11, 25 = macOS 26). */
+export function macFromDarwin(d: number): number {
+  if (!Number.isFinite(d) || d < 20) return 0
+  return d >= 25 ? d + 1 : d - 9
+}
+
+function linuxName(): string | undefined {
+  try {
+    return /^PRETTY_NAME="?([^"\n]+)"?/m.exec(readFileSync('/etc/os-release', 'utf8'))?.[1]
+  } catch {
+    return undefined
+  }
+}
+
 async function readFacts(): Promise<ComputerFacts> {
   const drive = parse(paths.root).root || paths.root
   let freeGB: number | null = null
@@ -117,7 +148,12 @@ async function readFacts(): Promise<ComputerFacts> {
   const report = await detectRuntimes()
   const c = cpus()
   return {
-    windowsBuild: Number(release().split('.')[2] ?? 0),
+    platform: process.platform,
+    // Darwin 21 = macOS 12, 22 = 13, 23 = 14, 24 = 15, 25 = 26.
+    macMajor: process.platform === 'darwin' ? macFromDarwin(Number(release().split('.')[0])) : undefined,
+    linuxName: process.platform === 'linux' ? linuxName() : undefined,
+    kernel: process.platform === 'linux' ? release() : undefined,
+    windowsBuild: process.platform === 'win32' ? Number(release().split('.')[2] ?? 0) : 0,
     arch: arch(),
     memoryGB: totalmem() / 1024 ** 3,
     logicalCpus: c.length,
