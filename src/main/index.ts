@@ -133,6 +133,15 @@ function createWindow(): void {
   })
 }
 
+/** Smoke tests: removes a temporary test folder; retries while Windows (antivirus, indexer) holds a file, never crashes the run. */
+function rmTemp(fs: typeof import('node:fs'), p: string): void {
+  try {
+    fs.rmSync(p, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 })
+  } catch (e) {
+    console.log(`[smoke] could not remove ${p}: ${(e as Error).message}`)
+  }
+}
+
 /** First-run setup checks, driven through the real UI bridge. */
 async function smokeTestSetup(win: BrowserWindow): Promise<string[]> {
   const failures: string[] = []
@@ -2545,7 +2554,7 @@ async function smokeTestCodeFixes(win: BrowserWindow): Promise<string[]> {
   await win.webContents.executeJavaScript(`document.querySelector('[data-testid=code-diff]')?.scrollIntoView({ block: 'center' })`)
   await screenshot(win, 'project-code')
   await call('auth:logout')
-  fs.rmSync(base, { recursive: true, force: true })
+  rmTemp(fs, base)
   console.log(`SMOKE_CODE ${failures.length ? 'issues' : 'ok'}`)
   return failures
 }
@@ -2854,7 +2863,7 @@ async function smokeTestFileBackup(win: BrowserWindow): Promise<string[]> {
   const prisma = (await import('./database/client')).getPrisma()
   const bk = await import('./backup/ddcc-backup')
   const base = join(tmpdir(), `ddcc-filebk-${process.pid}`)
-  fs.rmSync(base, { recursive: true, force: true })
+  rmTemp(fs, base)
   const root = join(base, 'filebk-shop')
   const folder = join(base, 'backups')
   const put = (rel: string, c: string | Buffer): void => {
@@ -2945,7 +2954,7 @@ async function smokeTestFileBackup(win: BrowserWindow): Promise<string[]> {
   await win.webContents.executeJavaScript(`document.querySelector('[data-testid=backups-files-section]')?.scrollIntoView({ block: 'center' })`)
   await screenshot(win, 'backups-files')
   await call('auth:logout')
-  fs.rmSync(base, { recursive: true, force: true })
+  rmTemp(fs, base)
   console.log(`SMOKE_BACKUPFILES ${failures.length ? 'issues' : 'ok'}`)
   return failures
 }
@@ -2966,7 +2975,7 @@ async function smokeTestRestore(win: BrowserWindow): Promise<string[]> {
   const bf = await import('./backup/backup-file')
   const pm = await import('./database/postgres-manager')
   const base = join(tmpdir(), `ddcc-restore-${process.pid}`)
-  fs.rmSync(base, { recursive: true, force: true })
+  rmTemp(fs, base)
   const folder = join(base, 'backups')
   const PW = 'Backup-Passw0rd-2026'
   const PW2 = 'Another-Passw0rd-2027'
@@ -3104,7 +3113,7 @@ async function smokeTestRestore(win: BrowserWindow): Promise<string[]> {
   await win.webContents.executeJavaScript(`document.querySelector('[data-testid=restore-close]')?.click()`)
   await call('auth:logout')
   for (const d of ['rst_copy', 'rst_copy2', 'rst_ui']) expect(!!(await q(d, 'SELECT 1').catch(() => null)), `${d} missing`)
-  fs.rmSync(base, { recursive: true, force: true })
+  rmTemp(fs, base)
   void bk
   console.log(`SMOKE_RESTORE ${failures.length ? 'issues' : 'ok'}`)
   return failures
@@ -3127,7 +3136,7 @@ async function smokeTestRestoreDdcc(win: BrowserWindow): Promise<string[]> {
   const { migrationNames } = await import('./database/migrator')
   const { paths } = await import('./core/paths')
   const base = join(tmpdir(), `ddcc-restoreddcc-${process.pid}`)
-  fs.rmSync(base, { recursive: true, force: true })
+  rmTemp(fs, base)
   const folder = join(base, 'backups')
   const PW = 'Backup-Passw0rd-2026'
   const q = async (db: string, sql: string, params: unknown[] = []): Promise<any[]> => {
@@ -3235,7 +3244,7 @@ async function smokeTestRestoreDdcc(win: BrowserWindow): Promise<string[]> {
   await screenshot(win, 'restore-ddcc')
   await win.webContents.executeJavaScript(`document.querySelector('[data-testid=restore-close]')?.click()`)
   await call('auth:logout')
-  fs.rmSync(base, { recursive: true, force: true })
+  rmTemp(fs, base)
   console.log(`SMOKE_RESTOREDDCC ${failures.length ? 'issues' : 'ok'}`)
   return failures
 }
@@ -3254,7 +3263,7 @@ async function smokeTestBackupSchedule(win: BrowserWindow): Promise<string[]> {
   const bk = await import('./backup/ddcc-backup')
   const fb = await import('./backup/file-backup')
   const base = join(tmpdir(), `ddcc-schedule-${process.pid}`)
-  fs.rmSync(base, { recursive: true, force: true })
+  rmTemp(fs, base)
   const folder = join(base, 'backups')
   const PW = 'Backup-Passw0rd-2026'
   const at = (days: number, h: number, m: number): Date => {
@@ -3344,7 +3353,7 @@ async function smokeTestBackupSchedule(win: BrowserWindow): Promise<string[]> {
   await win.webContents.executeJavaScript(`document.querySelector('[data-testid=backups-schedule]')?.scrollIntoView({ block: 'center' })`)
   await screenshot(win, 'backups-schedule')
   await call('auth:logout')
-  fs.rmSync(base, { recursive: true, force: true })
+  rmTemp(fs, base)
   console.log(`SMOKE_BACKUPSCHEDULE ${failures.length ? 'issues' : 'ok'}`)
   return failures
 }
@@ -3363,7 +3372,7 @@ async function smokeTestRunApp(win: BrowserWindow): Promise<string[]> {
   const { tmpdir } = await import('node:os')
   const prisma = (await import('./database/client')).getPrisma()
   const base = join(tmpdir(), `ddcc-runapp-${process.pid}`)
-  fs.rmSync(base, { recursive: true, force: true })
+  rmTemp(fs, base)
   const root = join(base, 'run-api')
   fs.mkdirSync(root, { recursive: true })
   const pkg = (start: string): string => JSON.stringify({ name: 'run-api', scripts: { start, crash: 'node crash.js' } }, null, 2)
@@ -3501,7 +3510,7 @@ async function smokeTestRunApp(win: BrowserWindow): Promise<string[]> {
   const audits = await Promise.all(['app.started', 'app.stopped', 'app.crashed'].map((action) => prisma.auditLog.count({ where: { action, targetId: a.id } })))
   expect(audits[0] === 3 && audits[1] === 2 && audits[2] === 1, `audit wrong: ${audits.join()}`)
   await call('auth:logout')
-  fs.rmSync(base, { recursive: true, force: true })
+  rmTemp(fs, base)
   console.log(`SMOKE_RUNAPP ${failures.length ? 'issues' : 'ok'}`)
   return failures
 }
@@ -3518,7 +3527,7 @@ async function smokeTestInstall(win: BrowserWindow): Promise<string[]> {
   const { tmpdir } = await import('node:os')
   const prisma = (await import('./database/client')).getPrisma()
   const base = join(tmpdir(), `ddcc-install-${process.pid}`)
-  fs.rmSync(base, { recursive: true, force: true })
+  rmTemp(fs, base)
   const root = join(base, 'inst-app')
   // The local package lives next to the project, not inside it (inside, it would be found as a second app).
   fs.mkdirSync(join(base, 'dep'), { recursive: true })
@@ -3645,7 +3654,7 @@ async function smokeTestInstall(win: BrowserWindow): Promise<string[]> {
   const audits = await Promise.all(['app.installStarted', 'app.installed', 'app.installFailed'].map((action) => prisma.auditLog.count({ where: { action, targetId: a.id } })))
   expect(audits[0] === 4 && audits[1] === 3 && audits[2] === 1, `install audit wrong: ${audits.join()}`)
   await call('auth:logout')
-  fs.rmSync(base, { recursive: true, force: true })
+  rmTemp(fs, base)
   console.log(`SMOKE_INSTALL ${failures.length ? 'issues' : 'ok'}`)
   return failures
 }
@@ -3665,7 +3674,7 @@ async function smokeTestProjectRun(win: BrowserWindow): Promise<string[]> {
   const prisma = (await import('./database/client')).getPrisma()
   const runner = await import('./runner/app-runner')
   const base = join(tmpdir(), `ddcc-projectrun-${process.pid}`)
-  fs.rmSync(base, { recursive: true, force: true })
+  rmTemp(fs, base)
   const root = join(base, 'shop')
   const server = [
     "const http = require('http'), fs = require('fs'), started = Date.now()",
@@ -3827,7 +3836,7 @@ async function smokeTestProjectRun(win: BrowserWindow): Promise<string[]> {
   const audits = await Promise.all(['project.startAll', 'project.started', 'project.stopped'].map((action) => prisma.auditLog.count({ where: { action, targetId: id } })))
   expect(audits.join() === '2,2,2', `project audit wrong: ${audits.join()}`)
   await call('auth:logout')
-  fs.rmSync(base, { recursive: true, force: true })
+  rmTemp(fs, base)
   console.log(`SMOKE_PROJECTRUN ${failures.length ? 'issues' : 'ok'}`)
   return failures
 }
@@ -3846,7 +3855,7 @@ async function smokeTestRunningApps(win: BrowserWindow): Promise<string[]> {
   const prisma = (await import('./database/client')).getPrisma()
   const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms))
   const base = join(tmpdir(), `ddcc-running-${process.pid}`)
-  fs.rmSync(base, { recursive: true, force: true })
+  rmTemp(fs, base)
   const root = join(base, 'busy-app')
   fs.mkdirSync(root, { recursive: true })
   fs.writeFileSync(join(root, 'package.json'), JSON.stringify({ name: 'busy-app', version: '1.0.0', scripts: { start: 'node server.js' } }))
@@ -3911,7 +3920,7 @@ async function smokeTestRunningApps(win: BrowserWindow): Promise<string[]> {
   const after = (await call('runner:status', { appIds: [a.id] })).data?.[0]
   expect(/Stopped 1 app/.test(msg) && after?.status === 'stopped' && (await prisma.auditLog.count({ where: { action: 'app.stoppedAll' } })) === 1, `Stop all failed: ${msg} ${JSON.stringify(after)}`)
   await call('auth:logout')
-  fs.rmSync(base, { recursive: true, force: true })
+  rmTemp(fs, base)
   console.log(`SMOKE_RUNNING ${failures.length ? 'issues' : 'ok'}`)
   return failures
 }
@@ -4067,7 +4076,7 @@ async function smokeTestStorage(win: BrowserWindow): Promise<string[]> {
   const storage = await import('./resources/storage')
   const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms))
   const base = join(tmpdir(), `ddcc-storage-${process.pid}`)
-  fs.rmSync(base, { recursive: true, force: true })
+  rmTemp(fs, base)
   const root = join(base, 'store-app')
   const put = (rel: string, data: string | Buffer): void => {
     fs.mkdirSync(dirname(join(root, rel)), { recursive: true })
@@ -4180,7 +4189,7 @@ async function smokeTestStorage(win: BrowserWindow): Promise<string[]> {
   await sleep(1500)
   await screenshot(win, 'storage')
   await call('auth:logout')
-  fs.rmSync(base, { recursive: true, force: true })
+  rmTemp(fs, base)
   console.log(`SMOKE_STORAGE ${failures.length ? 'issues' : 'ok'}`)
   return failures
 }
@@ -4199,7 +4208,7 @@ async function smokeTestCleanup(win: BrowserWindow): Promise<string[]> {
   const storage = await import('./resources/storage')
   const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms))
   const base = join(tmpdir(), `ddcc-cleanup-${process.pid}`)
-  fs.rmSync(base, { recursive: true, force: true })
+  rmTemp(fs, base)
   const root = join(base, 'clean-app')
   const bin = join(base, 'recycle-bin')
   const put = (rel: string, data: string): void => {
@@ -4347,7 +4356,7 @@ async function smokeTestGitView(win: BrowserWindow): Promise<string[]> {
     return ['git not installed on the test computer']
   }
   const base = join(tmpdir(), `ddcc-gitview-${process.pid}`)
-  fs.rmSync(base, { recursive: true, force: true })
+  rmTemp(fs, base)
   const repo = join(base, 'git-app')
   const remote = join(base, 'remote.git')
   fs.mkdirSync(repo, { recursive: true })
@@ -4816,7 +4825,7 @@ async function smokeTestReadiness(win: BrowserWindow): Promise<string[]> {
   const RT = await import('./system/runtimes')
   const prisma = (await import('./database/client')).getPrisma()
   const base = join(tmpdir(), `ddcc-ready-${process.pid}`)
-  fs.rmSync(base, { recursive: true, force: true })
+  rmTemp(fs, base)
   const root = join(base, 'ready-shop')
   fs.mkdirSync(join(root, 'prisma'), { recursive: true })
   fs.writeFileSync(join(root, 'package.json'), JSON.stringify({ name: 'ready-shop', scripts: { start: 'node server.js' }, dependencies: {}, prisma: {} }, null, 2))
@@ -5084,7 +5093,7 @@ async function smokeTestMysqlProject(win: BrowserWindow): Promise<string[]> {
   }
   M.setMariaTestSource(zip)
   const base = join(tmpdir(), `ddcc-mysqlproj-${process.pid}`)
-  fs.rmSync(base, { recursive: true, force: true })
+  rmTemp(fs, base)
   const root = join(base, 'my-shop')
   fs.mkdirSync(root, { recursive: true })
   fs.writeFileSync(join(root, 'package.json'), JSON.stringify({ name: 'my-shop', scripts: { start: 'node server.js' }, dependencies: { mysql2: '^3.0.0' } }, null, 2))
@@ -5202,7 +5211,7 @@ async function smokeTestGitBranch(win: BrowserWindow): Promise<string[]> {
     return ['git not installed on the test computer']
   }
   const base = join(tmpdir(), `ddcc-gitbranch-${process.pid}`)
-  fs.rmSync(base, { recursive: true, force: true })
+  rmTemp(fs, base)
   const repo = join(base, 'branch-app')
   const remote = join(base, 'remote.git')
   const other = join(base, 'other')
@@ -5369,7 +5378,7 @@ async function smokeTestGitSync(win: BrowserWindow): Promise<string[]> {
     return ['git not installed on the test computer']
   }
   const base = join(tmpdir(), `ddcc-gitsync-${process.pid}`)
-  fs.rmSync(base, { recursive: true, force: true })
+  rmTemp(fs, base)
   const remotes = join(base, 'remotes')
   const remote = join(remotes, 'sync.git')
   const repo = join(base, 'sync-app')
@@ -5626,7 +5635,7 @@ async function smokeTestGitTag(win: BrowserWindow): Promise<string[]> {
     return ['git not installed on the test computer']
   }
   const base = join(tmpdir(), `ddcc-gittag-${process.pid}`)
-  fs.rmSync(base, { recursive: true, force: true })
+  rmTemp(fs, base)
   const remotes = join(base, 'remotes')
   const remote = join(remotes, 'tag.git')
   const repo = join(base, 'tag-app')
@@ -5773,7 +5782,7 @@ async function smokeTestDeployPlan(win: BrowserWindow): Promise<string[]> {
   const { DEPLOY_TARGETS } = await import('../shared/deploy')
   const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms))
   const base = join(tmpdir(), `ddcc-deployplan-${process.pid}`)
-  fs.rmSync(base, { recursive: true, force: true })
+  rmTemp(fs, base)
   const put = (rel: string, data: string): void => {
     fs.mkdirSync(dirname(join(base, rel)), { recursive: true })
     fs.writeFileSync(join(base, rel), data)
@@ -5857,7 +5866,7 @@ async function smokeTestDeployPlan(win: BrowserWindow): Promise<string[]> {
     if (dbId) await prisma.projectDatabase.delete({ where: { id: dbId } }).catch(() => undefined)
     if (secretId) await prisma.secret.delete({ where: { id: secretId } }).catch(() => undefined)
     await call('auth:logout')
-    fs.rmSync(base, { recursive: true, force: true })
+    rmTemp(fs, base)
   }
   console.log(`SMOKE_DEPLOYPLAN ${failures.length ? 'issues' : 'ok'}`)
   return failures
@@ -5876,7 +5885,7 @@ async function smokeTestLayout(win: BrowserWindow): Promise<string[]> {
   const { tmpdir } = await import('node:os')
   const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms))
   const base = join(tmpdir(), `ddcc-layout-${process.pid}`)
-  fs.rmSync(base, { recursive: true, force: true })
+  rmTemp(fs, base)
   const put = (rel: string, data: string): void => {
     fs.mkdirSync(dirname(join(base, rel)), { recursive: true })
     fs.writeFileSync(join(base, rel), data)
@@ -5945,7 +5954,7 @@ async function smokeTestLayout(win: BrowserWindow): Promise<string[]> {
     await screenshot(win, 'details-apps-tab')
   } finally {
     await call('auth:logout')
-    fs.rmSync(base, { recursive: true, force: true })
+    rmTemp(fs, base)
   }
   console.log(`SMOKE_LAYOUT ${failures.length ? 'issues' : 'ok'}`)
   return failures
@@ -5970,7 +5979,7 @@ async function smokeTestOrphans(win: BrowserWindow): Promise<string[]> {
   const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms))
   const tag = `ddccorph${process.pid}`
   const base = join(tmpdir(), `ddcc-orphans-${process.pid}`)
-  fs.rmSync(base, { recursive: true, force: true })
+  rmTemp(fs, base)
   const ps = join(process.env['SystemRoot'] ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
   /** Processes whose command line contains the tag (only this test's programs). */
   const alive = (): number[] =>
@@ -6071,7 +6080,7 @@ async function smokeTestDeployGit(win: BrowserWindow): Promise<string[]> {
     return ['git not installed on the test computer']
   }
   const base = join(tmpdir(), `ddcc-deploygit-${process.pid}`)
-  fs.rmSync(base, { recursive: true, force: true })
+  rmTemp(fs, base)
   const remotes = join(base, 'remotes')
   const remote = join(remotes, 'shop.git')
   const repo = join(base, 'shop-web')
@@ -6287,7 +6296,7 @@ async function smokeTestDeployUpload(win: BrowserWindow): Promise<string[]> {
   const { setHostingTestRoutes } = await import('./hosting/hosting-api')
   const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms))
   const base = join(tmpdir(), `ddcc-upload-${process.pid}`)
-  fs.rmSync(base, { recursive: true, force: true })
+  rmTemp(fs, base)
   const put = (rel: string, data: string): void => {
     fs.mkdirSync(dirname(join(base, rel)), { recursive: true })
     fs.writeFileSync(join(base, rel), data)
@@ -6488,7 +6497,7 @@ async function smokeTestDeployUpload(win: BrowserWindow): Promise<string[]> {
     for (const id of conns) if (id) await call('hosting:remove', { id, confirm: true }).catch(() => undefined)
     await call('auth:logout')
     srv.close()
-    fs.rmSync(base, { recursive: true, force: true })
+    rmTemp(fs, base)
   }
   console.log(`SMOKE_DEPLOYUPLOAD ${failures.length ? 'issues' : 'ok'}`)
   return failures
@@ -6511,7 +6520,7 @@ async function smokeTestDeployServer(win: BrowserWindow): Promise<string[]> {
   const { Server, utils } = (ssh2Mod.default ?? ssh2Mod) as typeof import('ssh2')
   const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms))
   const base = join(tmpdir(), `ddcc-server-${process.pid}`)
-  fs.rmSync(base, { recursive: true, force: true })
+  rmTemp(fs, base)
   const put = (rel: string, data: string): void => {
     fs.mkdirSync(dirname(join(base, rel)), { recursive: true })
     fs.writeFileSync(join(base, rel), data)
@@ -6811,7 +6820,7 @@ async function smokeTestDeployServer(win: BrowserWindow): Promise<string[]> {
     await call('auth:logout')
     srvA.close()
     srvB.close()
-    fs.rmSync(base, { recursive: true, force: true })
+    rmTemp(fs, base)
   }
   console.log(`SMOKE_DEPLOYSERVER ${failures.length ? 'issues' : 'ok'}`)
   return failures
@@ -6832,7 +6841,7 @@ async function smokeTestDeployStatus(win: BrowserWindow): Promise<string[]> {
   const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms))
   const prisma = (await import('./database/client')).getPrisma()
   const base = join(tmpdir(), `ddcc-status-${process.pid}`)
-  fs.rmSync(base, { recursive: true, force: true })
+  rmTemp(fs, base)
   const siteIds: string[] = []
   try {
     // The rule itself.
@@ -6923,7 +6932,7 @@ async function smokeTestDeployStatus(win: BrowserWindow): Promise<string[]> {
   } finally {
     for (const id of siteIds) await call('websites:archive', { id, archived: true }).catch(() => undefined)
     await call('auth:logout')
-    fs.rmSync(base, { recursive: true, force: true })
+    rmTemp(fs, base)
   }
   console.log(`SMOKE_DEPLOYSTATUS ${failures.length ? 'issues' : 'ok'}`)
   return failures
@@ -6941,7 +6950,7 @@ async function smokeTestBuildPlan(win: BrowserWindow): Promise<string[]> {
   const { tmpdir } = await import('node:os')
   const { appBuildPlan } = await import('./build/compat')
   const base = join(tmpdir(), `ddcc-buildplan-${process.pid}`)
-  fs.rmSync(base, { recursive: true, force: true })
+  rmTemp(fs, base)
   const put = (rel: string, data: string): void => {
     fs.mkdirSync(dirname(join(base, rel)), { recursive: true })
     fs.writeFileSync(join(base, rel), data)
@@ -6982,7 +6991,7 @@ async function smokeTestBuildPlan(win: BrowserWindow): Promise<string[]> {
     expect(bp?.apps?.length === 1 && bp.apps[0].stack.includes('Electron') && typeof bp.tools === 'object', `build:plan: ${JSON.stringify(bp)?.slice(0, 300)}`)
   } finally {
     await call('auth:logout')
-    fs.rmSync(base, { recursive: true, force: true })
+    rmTemp(fs, base)
   }
   console.log(`SMOKE_BUILDPLAN ${failures.length ? 'issues' : 'ok'}`)
   return failures
@@ -7001,7 +7010,7 @@ async function smokeTestBuildRun(win: BrowserWindow): Promise<string[]> {
   const { paths } = await import('./core/paths')
   const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms))
   const base = join(tmpdir(), `ddcc-buildrun-${process.pid}`)
-  fs.rmSync(base, { recursive: true, force: true })
+  rmTemp(fs, base)
   const put = (rel: string, data: string): void => {
     fs.mkdirSync(dirname(join(base, rel)), { recursive: true })
     fs.writeFileSync(join(base, rel), data)
@@ -7086,7 +7095,7 @@ async function smokeTestMultiSource(win: BrowserWindow): Promise<string[]> {
   const zlib = await import('node:zlib')
   const { tmpdir } = await import('node:os')
   const base = join(tmpdir(), `ddcc-multisrc-${process.pid}`)
-  fs.rmSync(base, { recursive: true, force: true })
+  rmTemp(fs, base)
   const put = (rel: string, data: string): void => {
     fs.mkdirSync(dirname(join(base, rel)), { recursive: true })
     fs.writeFileSync(join(base, rel), data)
@@ -7177,7 +7186,7 @@ async function smokeTestMultiSource(win: BrowserWindow): Promise<string[]> {
     expect(!ua.ok || !ua.data?.ok, 'a user added apps to someone else\u2019s project')
   } finally {
     await call('auth:logout')
-    fs.rmSync(base, { recursive: true, force: true })
+    rmTemp(fs, base)
   }
   console.log(`SMOKE_MULTISOURCE ${failures.length ? 'issues' : 'ok'}`)
   return failures
@@ -7195,7 +7204,7 @@ async function smokeTestMaster(win: BrowserWindow): Promise<string[]> {
   const net = await import('node:net')
   const { tmpdir } = await import('node:os')
   const base = join(tmpdir(), `ddcc-master-${process.pid}`)
-  fs.rmSync(base, { recursive: true, force: true })
+  rmTemp(fs, base)
   const root = join(base, 'suite')
   const server = "require('http').createServer((q, s) => s.end('hi ' + process.env.npm_package_name)).listen(Number(process.env.PORT), process.env.HOST, () => console.log('listening ' + process.env.npm_package_name))"
   for (const n of ['api', 'admin', 'user']) {
@@ -7300,7 +7309,7 @@ async function smokeTestRelations(win: BrowserWindow): Promise<string[]> {
   const fs = await import('node:fs')
   const { tmpdir } = await import('node:os')
   const base = join(tmpdir(), `ddcc-relations-${process.pid}`)
-  fs.rmSync(base, { recursive: true, force: true })
+  rmTemp(fs, base)
   const root = join(base, 'rel')
   const put = (rel: string, data: string): void => {
     fs.mkdirSync(dirname(join(root, rel)), { recursive: true })
@@ -7345,7 +7354,7 @@ async function smokeTestRelations(win: BrowserWindow): Promise<string[]> {
     expect(!(await call('projects:relations', { projectId: id })).data, "a user read another person's project map")
   } finally {
     await call('auth:logout')
-    fs.rmSync(base, { recursive: true, force: true })
+    rmTemp(fs, base)
   }
   console.log(`SMOKE_RELATIONS ${failures.length ? 'issues' : 'ok'}`)
   return failures
@@ -7364,7 +7373,7 @@ async function smokeTestProductReview(win: BrowserWindow): Promise<string[]> {
   const { tmpdir } = await import('node:os')
   const { licenceCategory } = await import('./products/review')
   const base = join(tmpdir(), `ddcc-product-${process.pid}`)
-  fs.rmSync(base, { recursive: true, force: true })
+  rmTemp(fs, base)
   const root = join(base, 'shopapp')
   const put = (rel: string, data: string): void => {
     fs.mkdirSync(dirname(join(root, rel)), { recursive: true })
@@ -7424,7 +7433,7 @@ async function smokeTestProductReview(win: BrowserWindow): Promise<string[]> {
     expect((await call('products:remove', { id, confirm: true })).data?.ok && fs.existsSync(join(root, 'package.json')), 'remove failed or touched files')
   } finally {
     await call('auth:logout')
-    fs.rmSync(base, { recursive: true, force: true })
+    rmTemp(fs, base)
   }
   console.log(`SMOKE_PRODUCTREVIEW ${failures.length ? 'issues' : 'ok'}`)
   return failures
@@ -7443,7 +7452,7 @@ async function smokeTestProductBrand(win: BrowserWindow): Promise<string[]> {
   const { tmpdir } = await import('node:os')
   const { productsRoot } = await import('./products/branding')
   const base = join(tmpdir(), `ddcc-brand-${process.pid}`)
-  fs.rmSync(base, { recursive: true, force: true })
+  rmTemp(fs, base)
   const root = join(base, 'brandapp')
   fs.mkdirSync(root, { recursive: true })
   fs.writeFileSync(join(root, 'package.json'), JSON.stringify({ name: 'brandapp', scripts: { start: 'node s.js' } }))
@@ -7506,7 +7515,7 @@ async function smokeTestProductBrand(win: BrowserWindow): Promise<string[]> {
   } finally {
     if (id) await call('products:remove', { id, confirm: true })
     await call('auth:logout')
-    fs.rmSync(base, { recursive: true, force: true })
+    rmTemp(fs, base)
   }
   console.log(`SMOKE_PRODUCTBRAND ${failures.length ? 'issues' : 'ok'}`)
   return failures
@@ -7525,7 +7534,7 @@ async function smokeTestProductPackage(win: BrowserWindow): Promise<string[]> {
   const { tmpdir } = await import('node:os')
   const prisma = (await import('./database/client')).getPrisma()
   const base = join(tmpdir(), `ddcc-package-${process.pid}`)
-  fs.rmSync(base, { recursive: true, force: true })
+  rmTemp(fs, base)
   const put = (rel: string, data: string): void => {
     fs.mkdirSync(dirname(join(base, rel)), { recursive: true })
     fs.writeFileSync(join(base, rel), data)
@@ -7606,7 +7615,7 @@ async function smokeTestProductPackage(win: BrowserWindow): Promise<string[]> {
       await call('products:remove', { id, confirm: true })
     }
     await call('auth:logout')
-    fs.rmSync(base, { recursive: true, force: true })
+    rmTemp(fs, base)
   }
   console.log(`SMOKE_PRODUCTPACKAGE ${failures.length ? 'issues' : 'ok'}`)
   return failures
@@ -7626,7 +7635,7 @@ async function smokeTestLicences(win: BrowserWindow): Promise<string[]> {
   const prisma = (await import('./database/client')).getPrisma()
   const { VERIFY_LICENCE_JS } = await import('../shared/licences')
   const base = join(tmpdir(), `ddcc-licences-${process.pid}`)
-  fs.rmSync(base, { recursive: true, force: true })
+  rmTemp(fs, base)
   fs.mkdirSync(join(base, 'app'), { recursive: true })
   fs.writeFileSync(join(base, 'app', 'package.json'), JSON.stringify({ name: 'licapp', scripts: { start: 'node s.js' } }))
   const future = new Date(Date.now() + 40 * 86400000).toISOString().slice(0, 10)
@@ -7694,7 +7703,7 @@ async function smokeTestLicences(win: BrowserWindow): Promise<string[]> {
     expect(!(await call('licences:list', {})).ok && !(await call('licences:issue', { productId: id, type: 'personal', holder: 'Hack', maxDevices: 1 })).ok && !(await call('licences:publicKey')).ok, 'a user reached licences')
   } finally {
     await call('auth:logout')
-    fs.rmSync(base, { recursive: true, force: true })
+    rmTemp(fs, base)
   }
   console.log(`SMOKE_LICENCES ${failures.length ? 'issues' : 'ok'}`)
   return failures
@@ -7713,7 +7722,7 @@ async function smokeTestMarketplace(win: BrowserWindow): Promise<string[]> {
   const { paths } = await import('./core/paths')
   const { productsRoot } = await import('./products/branding')
   const base = join(tmpdir(), `ddcc-market-${process.pid}`)
-  fs.rmSync(base, { recursive: true, force: true })
+  rmTemp(fs, base)
   fs.mkdirSync(join(base, 'app'), { recursive: true })
   fs.mkdirSync(join(base, 'out'), { recursive: true })
   fs.writeFileSync(join(base, 'app', 'package.json'), JSON.stringify({ name: 'mktapp', scripts: { start: 'node s.js' } }))
@@ -7801,7 +7810,7 @@ async function smokeTestMarketplace(win: BrowserWindow): Promise<string[]> {
   } finally {
     if (id) fs.rmSync(join(productsRoot(), id), { recursive: true, force: true })
     await call('auth:logout')
-    fs.rmSync(base, { recursive: true, force: true })
+    rmTemp(fs, base)
   }
   console.log(`SMOKE_MARKETPLACE ${failures.length ? 'issues' : 'ok'}`)
   return failures
@@ -7902,7 +7911,7 @@ async function smokeTestTraffic(win: BrowserWindow): Promise<string[]> {
   const { getPrisma } = await import('./database/client')
   const prisma = getPrisma()
   const base = join(tmpdir(), `ddcc-traffic-${process.pid}`)
-  fs.rmSync(base, { recursive: true, force: true })
+  rmTemp(fs, base)
   fs.mkdirSync(base, { recursive: true })
   const MON = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
   const stamp = (d: Date): string => `${String(d.getUTCDate()).padStart(2, '0')}/${MON[d.getUTCMonth()]}/${d.getUTCFullYear()}:${String(d.getUTCHours()).padStart(2, '0')}:00:00 +0000`
@@ -8048,7 +8057,7 @@ async function smokeTestTraffic(win: BrowserWindow): Promise<string[]> {
   } finally {
     server.close()
     await call('auth:logout').catch(() => undefined)
-    fs.rmSync(base, { recursive: true, force: true })
+    rmTemp(fs, base)
   }
   console.log(`SMOKE_TRAFFIC ${failures.length ? 'issues' : 'ok'}`)
   return failures
@@ -8557,7 +8566,7 @@ async function smokeTestMarketingReports(win: BrowserWindow): Promise<string[]> 
   const { setSocialTestBase } = await import('./marketing/social')
   const prisma = getPrisma()
   const base = join(tmpdir(), `ddcc-reports-${process.pid}`)
-  fs.rmSync(base, { recursive: true, force: true })
+  rmTemp(fs, base)
   fs.mkdirSync(base, { recursive: true })
   const MON = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
   const now = new Date()
@@ -8889,7 +8898,7 @@ async function smokeTestGraphics(win: BrowserWindow): Promise<string[]> {
   const { GRAPHIC_SIZES } = await import('../shared/graphics')
   const { getPrisma } = await import('./database/client')
   const base = join(tmpdir(), `ddcc-graphics-${process.pid}`)
-  fs.rmSync(base, { recursive: true, force: true })
+  rmTemp(fs, base)
   fs.mkdirSync(base, { recursive: true })
   const red = Buffer.alloc(40 * 40 * 4)
   for (let i = 0; i < red.length; i += 4) red.set([0, 0, 255, 255], i) // BGRA red
@@ -9298,7 +9307,7 @@ async function smokeTestProjectDetails(win: BrowserWindow): Promise<string[]> {
   }
   expect(approvedShown && (await prisma.appUnit.count({ where: { projectId: id, commandsApproved: true } })) === 1, 'approve button did not work')
   await call('auth:logout')
-  fs.rmSync(base, { recursive: true, force: true })
+  rmTemp(fs, base)
   console.log(`SMOKE_DETAILS ${failures.length ? 'issues' : 'ok'}`)
   return failures
 }
@@ -9637,7 +9646,7 @@ async function smokeTestParts(win: BrowserWindow): Promise<string[]> {
   }
   try {
     writable(base)
-    fs.rmSync(base, { recursive: true, force: true })
+    rmTemp(fs, base)
   } catch {
     // Left in the temp folder; harmless.
   }
@@ -11117,8 +11126,11 @@ async function smokeTestProjectDatabases(win: BrowserWindow): Promise<string[]> 
 }
 
 /** Database checks for the smoke test. Returns a list of failures (empty = pass). */
+/** Failures found so far, so an overall timeout still reports them. */
+let smokeFailuresSoFar: string[] = []
 async function smokeTestDatabase(win: BrowserWindow): Promise<string[]> {
   const failures: string[] = []
+  smokeFailuresSoFar = failures
   let db = getDbStatus()
   const deadline = Date.now() + 300000 // first run creates the database: slow on a 2-core PC with the project on a USB drive
   while (!['running', 'error'].includes(db.state) && Date.now() < deadline) {
@@ -11279,8 +11291,8 @@ function runSmokeTest(win: BrowserWindow): void {
         ]))()`
       )
       .catch((e: unknown) => `probe failed: ${String(e)}`)
-    finish(false, `timeout; screen shows: ${JSON.stringify(body)}; probe: ${probe}`)
-  }, 1800000) // the full suite (36 groups) takes 10+ minutes on a 2-core PC with the project on a USB drive
+    finish(false, `timeout; failures so far: ${smokeFailuresSoFar.join('; ') || 'none'}; screen shows: ${JSON.stringify(String(body).slice(0, 400))}; probe: ${probe}`)
+  }, 4500000) // the full suite (about 70 groups) takes 30+ minutes on a 2-core PC with the project on a USB drive
   win.webContents.once('did-finish-load', async () => {
     // Keep polling until the overall timeout; slow PCs can take a while on first launch.
     for (;;) {
