@@ -50,6 +50,7 @@ import { configPreview, logoData, pickLogo, productDetail, removeCustomer, saveB
 import { activateLicence, checkLicence, deactivateDevice, issueLicence, licencePublicKey, listLicences, revocationList, revokeLicence } from './products/licences'
 import { addSocialToken, listSocialAccounts, listSocialApps, removeSocialAccount, removeSocialApp, saveSocialApp, socialSignInStatus, startSocialSignIn, testSocialAccount } from './marketing/social'
 import { exportResultsCsv, marketingReport, refreshResults } from './marketing/insights'
+import { marketingCheck, marketingCheckHistory } from './marketing/seo-check'
 import { approveBoost, decidePromotion, deleteCampaign, endPromotion, grantPromotion, listBoosts, listCampaigns, listGrants, listPromotionRequests, myPromotion, promotionSettings, requestPromotion, saveBoost, saveCampaign, savePromotionSettings, setBoostStatus, setCampaignStatus } from './marketing/campaigns'
 import { approvePost, cancelPost, deletePost, facebookPages, listPosts, markPostedByYou, pinterestBoards, publishPostNow, recoverInterruptedPosts, retryPost, savePost, startPostScheduler } from './marketing/posts'
 import { addTrafficSource, listTrafficSources, pickTrafficLog, removeTrafficSource, testTrafficSource, trafficReport } from './marketing/traffic'
@@ -8206,7 +8207,7 @@ async function smokeTestSocial(win: BrowserWindow): Promise<string[]> {
       shown = await win.webContents.executeJavaScript(`(() => {
         const t = document.querySelector('[data-testid=part-tabs]:not(.hidden) [data-testid=part-tab-marketing]');
         if (t && !document.querySelector('[data-testid=social-panel]')) t.click();
-        return document.querySelectorAll('[data-testid^=social-platform-]').length === 9 && document.querySelector('[data-testid=social-count-X]')?.textContent === '10/10';
+        return document.querySelectorAll('[data-testid^=social-platform-]').length === 10 && document.querySelector('[data-testid=social-count-X]')?.textContent === '10/10';
       })()`)
     }
     expect(shown, 'social accounts not shown on the marketing page')
@@ -8683,6 +8684,192 @@ async function smokeTestMarketingReports(win: BrowserWindow): Promise<string[]> 
     await call('auth:logout').catch(() => undefined)
   }
   console.log(`SMOKE_MREPORTS ${failures.length ? 'issues' : 'ok'}`)
+  return failures
+}
+
+/** Phase 18 step 6a: website marketing check (search engines, sharing previews) against local stand-in websites. */
+async function smokeTestMarketingCheck(win: BrowserWindow): Promise<string[]> {
+  const failures: string[] = []
+  const call = (channel: string, req?: unknown): Promise<any> =>
+    win.webContents.executeJavaScript(`window.ddcc.invoke(${JSON.stringify(channel)}, ${JSON.stringify(req ?? null)})`)
+  const expect = (cond: boolean, msg: string): void => {
+    if (!cond) failures.push(msg)
+  }
+  const http = await import('node:http')
+  const sc = await import('./websites/site-check')
+  const { analyseRobots } = await import('./marketing/seo-check')
+  const { getPrisma } = await import('./database/client')
+  const good = `<!doctype html><html lang="en"><head><title>Cake Shop – fresh cakes in Colombo</title>
+<meta name="description" content="Order fresh birthday and wedding cakes online with free delivery across Colombo every day.">
+<meta name="viewport" content="width=device-width, initial-scale=1"><link rel="canonical" href="https://good.test/">
+<meta property="og:title" content="Cake Shop"><meta property="og:description" content="Fresh cakes &amp; free delivery">
+<meta property="og:image" content="/share.png"><meta name="twitter:card" content="summary_large_image"><link rel="icon" href="/icon.png">
+<script type="application/ld+json">{"@type":"Bakery"}</script></head><body><!-- <h1>old</h1> --><h1>Cakes</h1><img src="a.png" alt="Chocolate cake"></body></html>`
+  const bad = `<html><head><title>Hi</title><meta name="robots" content="noindex,follow"><meta property="og:image" content="https://bad.test/missing.png"></head><body><h1>A</h1><h1>B</h1><img src="x.png"><img src="y.png" alt=""></body></html>`
+  const mk = (pages: Record<string, [number, string, string]>): import('node:http').Server =>
+    http.createServer((req, res) => {
+      const p = pages[new URL(req.url ?? '/', 'http://x').pathname]
+      if (!p) {
+        res.writeHead(404, { 'Content-Type': 'text/html' })
+        return res.end('<h1>Not found</h1>')
+      }
+      res.writeHead(p[0], { 'Content-Type': p[1] })
+      res.end(p[2])
+    })
+  const goodSrv = mk({ '/': [200, 'text/html; charset=utf-8', good], '/robots.txt': [200, 'text/plain', 'User-agent: *\nAllow: /\nSitemap: https://good.test/site-map.xml\n'], '/site-map.xml': [200, 'application/xml', '<?xml version="1.0"?><urlset><url><loc>https://good.test/</loc></url><url><loc>https://good.test/cakes</loc></url></urlset>'], '/share.png': [200, 'image/png', 'png'] })
+  const badSrv = mk({ '/': [200, 'text/html', bad], '/robots.txt': [200, 'text/plain', '# test site\nUser-agent: Googlebot\nAllow: /\n\nUser-agent: *\nDisallow: /\n'] })
+  await Promise.all([goodSrv, badSrv].map((s) => new Promise<void>((r) => s.listen(0, '127.0.0.1', () => r()))))
+  const port = (s: import('node:http').Server): number => (s.address() as { port: number }).port
+  sc.setSiteCheckTestRoutes({ 'https://good.test': `http://127.0.0.1:${port(goodSrv)}`, 'http://bad.test': `http://127.0.0.1:${port(badSrv)}`, 'https://bad.test': `http://127.0.0.1:${port(badSrv)}` })
+  try {
+    // Pure robots.txt reading
+    expect(analyseRobots('User-agent: Googlebot\nDisallow: /\n').blocksAll === false, 'blocking one crawler counted as blocking all')
+    expect(analyseRobots('User-agent: a\nUser-agent: *\nDisallow: /   # all\nSitemap: https://x/s.xml').blocksAll === true, 'Disallow: / for * not found')
+
+    await call('auth:logout')
+    await call('auth:login', { mode: 'user', login: 'expiring', password: 'Us3r-Passw0rd!' })
+    expect(!(await call('seo:check', { websiteId: 'x' })).ok && !(await call('seo:history', { websiteId: 'x' })).ok, 'normal user reached the marketing check')
+    await call('auth:logout')
+    await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+    expect((await call('seo:check', { websiteId: 'nope' })).data?.ok === false, 'unknown website checked')
+    const g = (await call('websites:add', { url: 'https://good.test', name: 'Good shop', ownershipConfirmed: true })).data?.website
+    const b = (await call('websites:add', { url: 'http://bad.test', name: 'Bad shop', ownershipConfirmed: true })).data?.website
+    expect(!!g?.id && !!b?.id, 'stand-in websites not added')
+
+    const gc = (await call('seo:check', { websiteId: g?.id })).data?.check
+    const st = (c: any, k: string): string | undefined => c?.items?.find((i: any) => i.key === k)?.status
+    const notPass = (gc?.items ?? []).filter((i: any) => i.status !== 'pass').map((i: any) => `${i.key}:${i.status}:${i.detail}`)
+    expect(gc && !gc.error && gc.problems === 0 && gc.warnings === 0 && notPass.length === 0, `good site not all OK: ${gc?.error} ${notPass.join(' | ')}`)
+    expect(/2 address/.test(gc?.items?.find((i: any) => i.key === 'sitemap')?.detail ?? ''), 'sitemap named in robots.txt not read')
+    expect(gc?.preview?.title === 'Cake Shop' && gc.preview.description === 'Fresh cakes & free delivery' && gc.preview.image === 'https://good.test/share.png' && gc.preview.imageOk === true, `sharing preview wrong: ${JSON.stringify(gc?.preview)}`)
+
+    const bc = (await call('seo:check', { websiteId: b?.id })).data?.check
+    const exp: Record<string, string> = { https: 'fail', title: 'warn', description: 'fail', noindex: 'fail', robots: 'fail', sitemap: 'warn', viewport: 'fail', h1: 'warn', lang: 'warn', alt: 'warn', 'og:image': 'fail', 'og:title': 'warn', icon: 'warn', canonical: 'info', structured: 'info' }
+    const wrong = Object.entries(exp).filter(([k, v]) => st(bc, k) !== v).map(([k, v]) => `${k}: ${st(bc, k)} (want ${v})`)
+    expect(wrong.length === 0, `bad site results wrong: ${wrong.join(', ')}`)
+    expect(/1 of 2/.test(bc?.items?.find((i: any) => i.key === 'alt')?.detail ?? '') && bc?.preview?.imageOk === false && bc.items.every((i: any) => i.status === 'pass' || !!i.fix || i.key === 'sitemap'), 'bad site details or fixes missing')
+
+    const hist = (await call('seo:history', { websiteId: b?.id })).data
+    expect(Array.isArray(hist) && hist.length === 1 && hist[0].problems === bc?.problems, 'check history not kept')
+    expect((await getPrisma().auditLog.count({ where: { action: 'marketing.checked' } })) >= 2, 'audit missing marketing.checked')
+
+    // UI
+    await win.webContents.reload()
+    let shown = false
+    for (let i = 0; i < 240 && !shown; i++) {
+      await new Promise((r) => setTimeout(r, 250))
+      shown = await win.webContents.executeJavaScript(`(() => {
+        const t = document.querySelector('[data-testid=part-tabs]:not(.hidden) [data-testid=part-tab-marketing]');
+        if (t && !document.querySelector('[data-testid=mcheck-panel]')) t.click();
+        const sel = document.querySelector('[data-testid=mcheck-site]');
+        const want = ${JSON.stringify(b?.id ?? '')};
+        if (sel && sel.value !== want) { const set = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set; set.call(sel, want); sel.dispatchEvent(new Event('change', { bubbles: true })); }
+        return document.querySelector('[data-testid="mcheck-item-noindex"]')?.getAttribute('data-status') === 'fail' && /Picture not loading/.test(document.querySelector('[data-testid=mcheck-preview]')?.textContent ?? '');
+      })()`)
+    }
+    expect(shown, 'marketing check not shown on the marketing page')
+    await win.webContents.executeJavaScript(`document.querySelector('[data-testid=mcheck-panel]')?.scrollIntoView()`)
+    await screenshot(win, 'marketing-check')
+  } catch (e) {
+    failures.push(`threw: ${(e as Error).message}`)
+  } finally {
+    sc.setSiteCheckTestRoutes(null)
+    goodSrv.close()
+    badSrv.close()
+    await call('auth:logout').catch(() => undefined)
+  }
+  console.log(`SMOKE_MCHECK ${failures.length ? 'issues' : 'ok'}`)
+  return failures
+}
+
+/** Phase 18 step 6b: Google Analytics 4 and Search Console as visitor sources (stand-in Google servers). */
+async function smokeTestGoogleSources(win: BrowserWindow): Promise<string[]> {
+  const failures: string[] = []
+  const call = (channel: string, req?: unknown): Promise<any> =>
+    win.webContents.executeJavaScript(`window.ddcc.invoke(${JSON.stringify(channel)}, ${JSON.stringify(req ?? null)})`)
+  const expect = (cond: boolean, msg: string): void => {
+    if (!cond) failures.push(msg)
+  }
+  const http = await import('node:http')
+  const { getPrisma } = await import('./database/client')
+  const { setSocialTestBase } = await import('./marketing/social')
+  const prisma = getPrisma()
+  const TOKEN = 'ya29.google-test-token-000001'
+  const today = new Date().toISOString().slice(0, 10)
+  const server = http.createServer((req, res) => {
+    const u = new URL(req.url ?? '/', 'http://x')
+    const send = (code: number, body: unknown): void => {
+      res.writeHead(code, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify(body))
+    }
+    let body = ''
+    req.on('data', (c) => (body += c))
+    req.on('end', () => {
+      if (req.headers.authorization !== `Bearer ${TOKEN}`) return send(401, { error: { message: 'bad token' } })
+      const p = decodeURIComponent(u.pathname)
+      const j = body ? JSON.parse(body) : {}
+      const dim = j.dimensions?.[0]?.name ?? j.dimensions?.[0] ?? null
+      if (p === '/openidconnect.googleapis.com/v1/userinfo') return send(200, { sub: 'g1', email: 'analytics@example.com' })
+      if (p === '/analyticsdata.googleapis.com/v1beta/properties/9999999:runReport') return send(403, { error: { message: 'User does not have sufficient permissions for this property.' } })
+      if (p === '/analyticsdata.googleapis.com/v1beta/properties/123456789:runReport') {
+        const mh = { metricHeaders: [{ name: 'x' }] }
+        if (!dim) return send(200, { ...mh, rows: [{ metricValues: [{ value: '42' }, { value: '130' }] }] })
+        if (dim === 'date') return send(200, { ...mh, rows: [{ dimensionValues: [{ value: today.replace(/-/g, '') }], metricValues: [{ value: '5' }, { value: '9' }] }] })
+        if (dim === 'pagePath') return send(200, { ...mh, rows: [{ dimensionValues: [{ value: '/' }], metricValues: [{ value: '80' }] }] })
+        if (dim === 'sessionSource') return send(200, { ...mh, rows: [{ dimensionValues: [{ value: 'google' }], metricValues: [{ value: '20' }] }, { dimensionValues: [{ value: 'facebook.com' }], metricValues: [{ value: '7' }] }] })
+      }
+      if (p === '/www.googleapis.com/webmasters/v3/sites/https://shop.example.com/') return send(200, { siteUrl: 'https://shop.example.com/', permissionLevel: 'siteOwner' })
+      if (p === '/www.googleapis.com/webmasters/v3/sites/https://other.example.com/') return send(200, { siteUrl: 'https://other.example.com/', permissionLevel: 'siteUnverifiedUser' })
+      if (p === '/www.googleapis.com/webmasters/v3/sites/https://shop.example.com//searchAnalytics/query' || p === '/www.googleapis.com/webmasters/v3/sites/https://shop.example.com/searchAnalytics/query') {
+        if (dim === 'date') return send(200, { rows: [{ keys: [today], clicks: 3, impressions: 50 }] })
+        if (dim === 'page') return send(200, { rows: [{ keys: ['https://shop.example.com/'], clicks: 3 }] })
+        if (dim === 'query') return send(200, { rows: [{ keys: ['cake shop'], clicks: 2 }] })
+      }
+      send(404, { error: { message: `not found ${p}` } })
+    })
+  })
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()))
+  setSocialTestBase(`http://127.0.0.1:${(server.address() as { port: number }).port}`)
+  try {
+    await call('auth:logout')
+    await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
+    const g = (await call('social:addToken', { platform: 'GOOGLE', token: TOKEN })).data
+    expect(g?.ok === true && g.account?.accountName === 'analytics@example.com', `Google account not connected: ${JSON.stringify(g)}`)
+    const gid = g?.account?.id
+    const np = (await call('posts:save', { text: 'Hello', targets: [{ accountId: gid }] })).data
+    expect(np?.ok === false && /cannot post/.test(np.error), 'a post could target the Google account')
+    expect((await call('boosts:save', { platform: 'GOOGLE', what: 'x', budget: '5', currency: 'USD', days: 1 })).data?.ok === false, 'a boost could use Google')
+
+    const secretsBefore = await prisma.secret.count({ where: { scope: 'marketing' } })
+    expect((await call('traffic:add', { kind: 'GA4', siteRef: '123456789', googleAccountId: 'nope' })).data?.ok === false, 'GA4 added without a Google account')
+    expect((await call('traffic:add', { kind: 'GA4', siteRef: 'G-ABC123', googleAccountId: gid })).data?.ok === false, 'measurement ID accepted as property ID')
+    const denied = (await call('traffic:add', { kind: 'GA4', siteRef: '9999999', googleAccountId: gid })).data
+    expect(denied?.ok === false && /Nothing was saved/.test(denied.error), `property without access saved: ${JSON.stringify(denied)}`)
+    const ga = (await call('traffic:add', { kind: 'GA4', siteRef: '123456789', googleAccountId: gid })).data
+    expect(ga?.ok === true && ga.source.googleAccountId === gid && ga.source.tokenHint === null, `GA4 not added: ${JSON.stringify(ga)}`)
+    const gr = (await call('traffic:report', { id: ga?.source?.id, days: 7 })).data?.report
+    expect(gr?.totals?.visitors === 42 && gr.totals.pageviews === 130 && gr.series.find((d: any) => d.date === today)?.visitors === 5 && gr.topPages[0]?.name === '/' && gr.referrers.some((r: any) => r.name === 'facebook.com' && r.count === 7), `GA4 report wrong: ${JSON.stringify(gr)}`)
+    const mr = (await call('mreports:report', { days: 7, sourceId: ga?.source?.id })).data?.report
+    expect(mr?.visitors?.fromSocial?.some((s: any) => s.name === 'Facebook' && s.count === 7), `social visitors from GA4 wrong: ${JSON.stringify(mr?.visitors)}`)
+
+    expect((await call('traffic:add', { kind: 'SEARCH_CONSOLE', siteRef: 'shop.example.com', googleAccountId: gid })).data?.ok === false, 'bad Search Console property accepted')
+    expect(/not a verified user/.test((await call('traffic:add', { kind: 'SEARCH_CONSOLE', siteRef: 'https://other.example.com/', googleAccountId: gid })).data?.error ?? ''), 'unverified Search Console property accepted')
+    const scs = (await call('traffic:add', { kind: 'SEARCH_CONSOLE', siteRef: 'https://shop.example.com/', googleAccountId: gid })).data
+    expect(scs?.ok === true, `Search Console not added: ${JSON.stringify(scs)}`)
+    const sr = (await call('traffic:report', { id: scs?.source?.id, days: 7 })).data
+    const rep = sr?.report
+    expect(rep?.totals?.visitors === 3 && rep.totals.pageviews === null && /cake shop/.test(rep.notes.join(' ')) && /50 time/.test(rep.notes.join(' ')) && /Clicks from Google Search/.test(rep.visitorsMeaning), `Search Console report wrong: ${JSON.stringify(sr)}`)
+    expect((await prisma.secret.count({ where: { scope: 'marketing' } })) === secretsBefore, 'Google sources stored their own key copies')
+    const leak = JSON.stringify([ga, gr, scs, sr, (await call('traffic:sources')).data])
+    expect(!leak.includes(TOKEN), 'the Google token leaked')
+  } catch (e) {
+    failures.push(`threw: ${(e as Error).message}`)
+  } finally {
+    setSocialTestBase(null)
+    server.close()
+    await call('auth:logout').catch(() => undefined)
+  }
+  console.log(`SMOKE_GOOGLESRC ${failures.length ? 'issues' : 'ok'}`)
   return failures
 }
 
@@ -10907,6 +11094,8 @@ async function smokeTestDatabase(win: BrowserWindow): Promise<string[]> {
   if (restarted.state === 'running' && want('Posts')) failures.push(...(await smokeTestPosts(win)).map((f) => `posts: ${f}`))
   if (restarted.state === 'running' && want('Campaigns')) failures.push(...(await smokeTestCampaigns(win)).map((f) => `campaigns: ${f}`))
   if (restarted.state === 'running' && want('MarketingReports')) failures.push(...(await smokeTestMarketingReports(win)).map((f) => `marketing reports: ${f}`))
+  if (restarted.state === 'running' && want('MarketingCheck')) failures.push(...(await smokeTestMarketingCheck(win)).map((f) => `marketing check: ${f}`))
+  if (restarted.state === 'running' && want('GoogleSources')) failures.push(...(await smokeTestGoogleSources(win)).map((f) => `google sources: ${f}`))
   if (restarted.state === 'running' && want('Computer')) failures.push(...(await smokeTestComputer(win)).map((f) => `computer: ${f}`))
   if (restarted.state === 'running' && want('OneClick')) failures.push(...(await smokeTestOneClick(win)).map((f) => `one-click setup: ${f}`))
   if (restarted.state === 'running' && want('Readiness')) failures.push(...(await smokeTestReadiness(win)).map((f) => `readiness: ${f}`))
@@ -11065,6 +11254,8 @@ function registerHandlers(): void {
   handle('mreports:report', (req) => marketingReport(req))
   handle('mreports:refresh', (req, { actor }) => refreshResults(actor!, req))
   handle('mreports:export', (req, { actor, event }) => exportResultsCsv(actor!, event.sender, req))
+  handle('seo:check', (req, { actor }) => marketingCheck(actor!, req))
+  handle('seo:history', (req) => marketingCheckHistory(req))
   handle('campaigns:list', () => listCampaigns())
   handle('campaigns:save', (req, { actor }) => saveCampaign(actor!, req))
   handle('campaigns:setStatus', (req, { actor }) => setCampaignStatus(actor!, req))

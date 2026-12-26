@@ -13,7 +13,8 @@ export const POST_SUPPORT: Record<SocialPlatform, { mode: 'direct' | 'copy'; max
   PINTEREST: { mode: 'direct', maxChars: 500, needsImage: true, needsTarget: 'board' },
   TIKTOK: { mode: 'copy', maxChars: 2200, why: 'TikTok only takes videos and photos through its API; video posting comes later.' },
   YOUTUBE: { mode: 'copy', maxChars: 5000, why: 'YouTube takes videos only; video upload comes later.' },
-  WHATSAPP: { mode: 'copy', maxChars: 4096, why: 'WhatsApp is for messages to customers, not posts; messaging comes with campaigns.' }
+  WHATSAPP: { mode: 'copy', maxChars: 4096, why: 'WhatsApp is for messages to customers, not posts; messaging comes with campaigns.' },
+  GOOGLE: { mode: 'copy', maxChars: 0, why: 'Connected only to read visitor numbers; it cannot post.' }
 }
 
 /** A scheduled post more than this late (DDCC was closed) is not published by itself; it waits for you. */

@@ -20,6 +20,11 @@ export function setSiteCheckTestRoutes(routes: Record<string, string> | null): v
   if (process.env['DDCC_SMOKE_TEST'] !== '1') return
   testRoutes = routes
 }
+/** The address actually fetched (smoke tests map test origins to local servers). */
+export function siteTestTarget(url: string): string {
+  const u = new URL(url)
+  return testRoutes?.[u.origin] ? testRoutes[u.origin] + u.pathname + u.search : url
+}
 
 interface Answer {
   status: number

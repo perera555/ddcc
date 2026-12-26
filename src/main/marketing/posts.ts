@@ -131,6 +131,7 @@ export async function savePost(actor: Actor, raw: SavePostInput | undefined): Pr
   for (const t of targetsIn) {
     const a = accounts.find((x) => x.id === String(t?.accountId ?? ''))
     if (!a) return { ok: false, error: 'One of the chosen accounts no longer exists.' }
+    if (a.platform === 'GOOGLE') return { ok: false, error: 'The Google account is connected only to read visitor numbers; it cannot post.' }
     const ref = String(t?.targetRef ?? '').trim()
     if (ref && !/^[\w.-]{1,100}$/.test(ref)) return { ok: false, error: 'A page or board choice is not valid.' }
     const key = `${a.id}|${ref}`

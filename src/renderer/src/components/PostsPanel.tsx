@@ -175,7 +175,7 @@ export function PostsPanel(): React.JSX.Element {
   const load = useCallback(async () => {
     const [p, a] = await Promise.all([callBackend('posts:list'), callBackend('social:accounts')])
     if (p.ok) setPosts(p.data)
-    if (a.ok) setAccounts(a.data)
+    if (a.ok) setAccounts(a.data.filter((x) => x.platform !== 'GOOGLE'))
   }, [])
   useEffect(() => void load(), [load])
 

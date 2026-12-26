@@ -114,7 +114,7 @@ function Boosts(props: { campaigns: CampaignRow[]; setMsg: (m: Msg) => void }): 
       {f && (
         <div className="flex flex-wrap gap-2 rounded-md border border-slate-600 bg-slate-900/60 p-2 text-xs" data-testid="boost-form">
           <select className={input} value={f.platform} onChange={(e) => setF({ ...f, platform: e.target.value })}>
-            {SOCIAL_PLATFORMS.map((p) => (
+            {SOCIAL_PLATFORMS.filter((p) => p.key !== 'GOOGLE').map((p) => (
               <option key={p.key} value={p.key}>
                 {p.label}
               </option>

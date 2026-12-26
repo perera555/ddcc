@@ -302,6 +302,8 @@ export interface IpcContract {
   'mreports:report': { request: { days: number; sourceId?: string }; response: import('./marketing-reports').MarketingReportResult }
   'mreports:refresh': { request: { days: number }; response: { ok: true; updated: number; failed: number; errors: string[] } | { ok: false; error: string } }
   'mreports:export': { request: { days: number }; response: { ok: true; path: string; rows: number } | { ok: false; error: string; cancelled?: boolean } }
+  'seo:check': { request: { websiteId: string }; response: import('./seo').SeoCheckResult }
+  'seo:history': { request: { websiteId: string }; response: import('./seo').SeoCheckRow[] }
   'market:summary': { request: void; response: import('./marketplace').MarketSummary | null }
   'market:orders': { request: { productId?: string; status?: string }; response: import('./marketplace').OrderRow[] | null }
   'market:createOrder': { request: import('./marketplace').OrderInput; response: { ok: true; id: string; number: string } | { ok: false; error: string } }
@@ -595,6 +597,8 @@ export const IPC_ACCESS: Readonly<Record<IpcChannel, Access>> = {
   'mreports:report': 'admin',
   'mreports:refresh': 'admin',
   'mreports:export': 'admin',
+  'seo:check': 'admin',
+  'seo:history': 'admin',
   'market:summary': 'admin',
   'market:orders': 'admin',
   'market:createOrder': 'admin',

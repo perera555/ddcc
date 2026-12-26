@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react'
 import { TRAFFIC_DAYS, TRAFFIC_KINDS, type TrafficKind, type TrafficReport, type TrafficSourceRow } from '../../../shared/marketing'
 import { callBackend } from '../lib/backend'
 import { CampaignsPanel, PromotionAdmin } from './CampaignsPanel'
+import { MarketingCheck } from './MarketingCheck'
 import { MarketingReports } from './MarketingReports'
 import { PostsPanel } from './PostsPanel'
 import { SocialAccounts } from './SocialAccounts'
@@ -12,10 +13,8 @@ import { SocialAccounts } from './SocialAccounts'
  */
 const PLANNED: string[] = [
   'Content help: captions, hashtags, emails, video scripts, launch and offer texts, several languages; video posting for TikTok and YouTube',
-  'Google Analytics and Search Console as visitor sources (Google sign-in)',
   'Products to promote: name, description, features, logo and screenshots from your projects and websites',
   'Graphics: posters, banners and social images from templates, made with local tools',
-  'Website marketing checks: titles and descriptions (SEO), sitemap, robots.txt, social sharing previews',
   'Product launch workflow: project \u2192 selling points \u2192 content \u2192 graphics \u2192 campaigns \u2192 approve \u2192 monitor'
 ]
 
@@ -35,6 +34,18 @@ function AddSource(props: { onAdded: () => void; onCancel: () => void }): React.
   const [f, setF] = useState({ label: '', baseUrl: '', siteRef: '', token: '', logPath: '' })
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState<string | null>(null)
+  const [google, setGoogle] = useState<Array<{ id: string; name: string }>>([])
+  const [gAcc, setGAcc] = useState('')
+  const isGoogle = kind === 'GA4' || kind === 'SEARCH_CONSOLE'
+  useEffect(() => {
+    if (!isGoogle) return
+    void callBackend('social:accounts').then((r) => {
+      if (!r.ok) return
+      const g = r.data.filter((a) => a.platform === 'GOOGLE').map((a) => ({ id: a.id, name: a.accountName }))
+      setGoogle(g)
+      setGAcc((v) => v || g[0]?.id || '')
+    })
+  }, [isGoogle])
   const set = (k: keyof typeof f) => (e: React.ChangeEvent<HTMLInputElement>) => setF({ ...f, [k]: e.target.value })
   const pick = async (): Promise<void> => {
     const r = await callBackend('traffic:pickLog')
@@ -43,7 +54,7 @@ function AddSource(props: { onAdded: () => void; onCancel: () => void }): React.
   const save = async (): Promise<void> => {
     setBusy(true)
     setErr(null)
-    const r = await callBackend('traffic:add', kind === 'ACCESS_LOG' ? { kind, label: f.label, logPath: f.logPath } : { kind, label: f.label, baseUrl: f.baseUrl || (kind === 'PLAUSIBLE' ? 'https://plausible.io' : ''), siteRef: f.siteRef, token: f.token })
+    const r = await callBackend('traffic:add', kind === 'ACCESS_LOG' ? { kind, label: f.label, logPath: f.logPath } : isGoogle ? { kind, label: f.label, siteRef: f.siteRef, googleAccountId: gAcc } : { kind, label: f.label, baseUrl: f.baseUrl || (kind === 'PLAUSIBLE' ? 'https://plausible.io' : ''), siteRef: f.siteRef, token: f.token })
     setBusy(false)
     if (!r.ok) return setErr(r.error)
     if (!r.data.ok) return setErr(r.data.error)
@@ -64,7 +75,22 @@ function AddSource(props: { onAdded: () => void; onCancel: () => void }): React.
         <input className={input} placeholder="Name (optional)" value={f.label} onChange={set('label')} data-testid="traffic-label" />
       </div>
       <p className="text-xs text-slate-400">{k.needs}</p>
-      {kind === 'ACCESS_LOG' ? (
+      {isGoogle ? (
+        <div className="flex flex-wrap items-center gap-2">
+          {google.length === 0 ? (
+            <span className="text-xs text-amber-300">No Google account yet: connect one in Social media accounts › Google (Analytics & Search Console).</span>
+          ) : (
+            <select className={input} value={gAcc} onChange={(e) => setGAcc(e.target.value)} data-testid="traffic-google-account">
+              {google.map((g) => (
+                <option key={g.id} value={g.id}>
+                  {g.name}
+                </option>
+              ))}
+            </select>
+          )}
+          <input className={`${input} min-w-64`} placeholder={kind === 'GA4' ? 'GA4 property ID, e.g. 123456789' : 'https://example.com/ or sc-domain:example.com'} value={f.siteRef} onChange={set('siteRef')} data-testid="traffic-siteref" />
+        </div>
+      ) : kind === 'ACCESS_LOG' ? (
         <div className="flex flex-wrap items-center gap-2">
           <input className={`${input} min-w-80 flex-1`} placeholder="C:\\path\\to\\access.log" value={f.logPath} onChange={set('logPath')} data-testid="traffic-logpath" />
           <button className="btn-secondary text-xs" onClick={() => void pick()}>
@@ -318,7 +344,7 @@ export default function MarketingPanel() {
       <div className="rounded-lg border border-sky-800/60 bg-sky-950/30 p-4">
         <h2 className="text-lg font-semibold">Marketing &amp; promotion centre</h2>
         <p className="mt-1 text-sm text-sky-200" data-testid="marketing-status">
-          Steps 1 to 5 are ready: visitor numbers, social media accounts, posts published only after your approval, campaigns, free promotion for customers you choose, paid boosts you approve and run yourself, and reports with real numbers. Graphics, website marketing checks and Google Analytics are not built yet.
+          Steps 1 to 5 are ready: visitor numbers, social media accounts, posts published only after your approval, campaigns, free promotion for customers you choose, paid boosts you approve and run yourself, reports with real numbers, the website marketing check, and Google Analytics / Search Console as visitor sources. Graphics, products to promote and the launch checklist are not built yet.
         </p>
       </div>
       <Traffic />
@@ -327,6 +353,7 @@ export default function MarketingPanel() {
       <CampaignsPanel />
       <PromotionAdmin />
       <MarketingReports />
+      <MarketingCheck />
       <div className="grid gap-4 md:grid-cols-2">
         <div className="rounded-lg border border-slate-700 bg-slate-800/50 p-4">
           <h3 className="mb-2 text-sm font-semibold">Coming next (not built yet)</h3>

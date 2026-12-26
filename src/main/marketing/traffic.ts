@@ -7,6 +7,7 @@ import type { ActionResult } from '../../shared/ipc'
 import { TRAFFIC_DAYS, TRAFFIC_KINDS, type AddTrafficSourceInput, type TrafficDay, type TrafficKind, type TrafficReport, type TrafficResult, type TrafficSourceResult, type TrafficSourceRow } from '../../shared/marketing'
 import type { Actor } from '../auth/auth-service'
 import { getPrisma } from '../database/client'
+import { accountToken, socialRequest } from './social'
 
 /**
  * Phase 18 step 1: real visitor numbers for your websites, read from
@@ -21,7 +22,7 @@ const kindLabel = (k: TrafficKind): string => TRAFFIC_KINDS.find((x) => x.key ==
 const LOG_READ_MAX = 256 * 1024 * 1024
 const DAY = 86400000
 
-type Rec = { id: string; kind: string; label: string; baseUrl: string | null; siteRef: string | null; logPath: string | null; tokenHint: string | null; lastCheckedAt: Date | null; lastError: string | null; createdAt: Date; secret: { encryptedValue: Uint8Array } | null }
+type Rec = { id: string; kind: string; label: string; baseUrl: string | null; siteRef: string | null; logPath: string | null; googleAccountId: string | null; tokenHint: string | null; lastCheckedAt: Date | null; lastError: string | null; createdAt: Date; secret: { encryptedValue: Uint8Array } | null }
 const include = { secret: { select: { encryptedValue: true } } } as const
 
 function decrypt(v: Uint8Array): string | null {
@@ -40,6 +41,7 @@ function row(r: Rec): TrafficSourceRow {
     baseUrl: r.baseUrl,
     siteRef: r.siteRef,
     logPath: r.logPath,
+    googleAccountId: r.googleAccountId,
     tokenHint: r.tokenHint,
     usableHere: r.secret ? decrypt(r.secret.encryptedValue) !== null : true,
     lastCheckedAt: r.lastCheckedAt?.toISOString() ?? null,
@@ -102,6 +104,16 @@ async function matomo(base: string, token: string, params: Record<string, string
   if (data && typeof data === 'object' && !Array.isArray(data) && data.result === 'error') throw new Error(`Matomo: ${String(data.message ?? 'error').slice(0, 200)}`)
   return data
 }
+
+// ---------- Google Analytics 4 (Data API) and Search Console (read-only, with a connected Google account) ----------
+
+const isGoogle = (k: TrafficKind): boolean => k === 'GA4' || k === 'SEARCH_CONSOLE'
+const GA = 'https://analyticsdata.googleapis.com/v1beta/properties'
+const SC = 'https://www.googleapis.com/webmasters/v3/sites'
+const post = (token: string, body: unknown): RequestInit => ({ method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+const ga4 = (prop: string, token: string, body: unknown): Promise<any> => socialRequest(`${GA}/${encodeURIComponent(prop)}:runReport`, post(token, body))
+const sc = (site: string, token: string, body: unknown): Promise<any> => socialRequest(`${SC}/${encodeURIComponent(site)}/searchAnalytics/query`, post(token, body))
+const gaDate = (d: string): string => (/^\d{8}$/.test(d) ? `${d.slice(0, 4)}-${d.slice(4, 6)}-${d.slice(6)}` : d)
 
 // ---------- Access log ----------
 
@@ -199,6 +211,16 @@ async function verify(kind: TrafficKind, s: { baseUrl: string | null; siteRef: s
     if (typeof r?.results?.visitors?.value !== 'number') throw new Error('Plausible did not return visitor numbers for that site.')
     return
   }
+  if (kind === 'GA4') {
+    const r = await ga4(s.siteRef!, token!, { dateRanges: [{ startDate: '7daysAgo', endDate: 'today' }], metrics: [{ name: 'activeUsers' }] })
+    if (!Array.isArray(r?.metricHeaders)) throw new Error('Google Analytics did not return numbers for that property (check the property ID and that the account can read it).')
+    return
+  }
+  if (kind === 'SEARCH_CONSOLE') {
+    const r = await socialRequest(`${SC}/${encodeURIComponent(s.siteRef!)}`, { headers: { Authorization: `Bearer ${token}` } })
+    if (!r?.permissionLevel || r.permissionLevel === 'siteUnverifiedUser') throw new Error('This Google account is not a verified user of that Search Console property.')
+    return
+  }
   const site = await matomo(s.baseUrl!, token!, { method: 'SitesManager.getSiteFromId', idSite: s.siteRef! })
   const name = Array.isArray(site) ? site[0]?.name : site?.name
   if (!name) throw new Error('Matomo did not return that site (check the site ID).')
@@ -220,13 +242,25 @@ export async function pickTrafficLog(sender: WebContents): Promise<string | null
 
 /** Adds a source only after it answered with real data. */
 export async function addTrafficSource(actor: Actor, raw: AddTrafficSourceInput | undefined): Promise<TrafficSourceResult> {
-  if (!isKind(raw?.kind)) return { ok: false, error: 'Choose an access log, Plausible or Matomo.' }
+  if (!isKind(raw?.kind)) return { ok: false, error: 'Choose an access log, Plausible, Matomo, Google Analytics or Search Console.' }
   const kind = raw.kind
   let baseUrl: string | null = null
   let siteRef: string | null = null
   let logPath: string | null = null
   let token: string | null = null
-  if (kind === 'ACCESS_LOG') {
+  let googleAccountId: string | null = null
+  let googleToken: string | null = null
+  if (isGoogle(kind)) {
+    const acc = await getPrisma().socialAccount.findUnique({ where: { id: String(raw.googleAccountId ?? '') } })
+    if (!acc || acc.platform !== 'GOOGLE') return { ok: false, error: 'Choose a Google account (connect one first in Social media accounts › Google).' }
+    googleAccountId = acc.id
+    siteRef = String(raw.siteRef ?? '').trim()
+    if (kind === 'GA4' && !/^\d{4,15}$/.test(siteRef)) return { ok: false, error: 'Enter the GA4 property ID (numbers only, from GA4 Admin › Property details).' }
+    if (kind === 'SEARCH_CONSOLE' && !/^(https?:\/\/[^\s/]+\/\S*|sc-domain:[a-z0-9.-]{3,253})$/i.test(siteRef)) return { ok: false, error: 'Enter the property exactly as in Search Console, for example https://example.com/ or sc-domain:example.com.' }
+    const tk = await accountToken(acc.id)
+    if ('error' in tk) return { ok: false, error: tk.error }
+    googleToken = tk.token
+  } else if (kind === 'ACCESS_LOG') {
     const c = checkLogPath(raw.logPath)
     if (!c.ok) return c
     logPath = c.path
@@ -241,7 +275,7 @@ export async function addTrafficSource(actor: Actor, raw: AddTrafficSourceInput 
     if (!safeStorage.isEncryptionAvailable()) return { ok: false, error: 'Windows secure storage is not available, so DDCC will not store the key.' }
   }
   try {
-    await verify(kind, { baseUrl, siteRef, logPath }, token)
+    await verify(kind, { baseUrl, siteRef, logPath }, googleToken ?? token)
   } catch (e) {
     return { ok: false, error: `${kindLabel(kind)}: ${e instanceof Error ? e.message : String(e)} Nothing was saved.` }
   }
@@ -251,7 +285,7 @@ export async function addTrafficSource(actor: Actor, raw: AddTrafficSourceInput 
       ? await tx.secret.create({ data: { scope: 'marketing', name: `${kind.toLowerCase()}:${randomBytes(6).toString('hex')}`, encryptedValue: new Uint8Array(safeStorage.encryptString(token)) } })
       : null
     const s = await tx.trafficSource.create({
-      data: { kind, label, baseUrl, siteRef, logPath, tokenHint: token ? `…${token.slice(-4)}` : null, secretId: secret?.id ?? null, lastCheckedAt: new Date(), createdById: actor.id },
+      data: { kind, label, baseUrl, siteRef, logPath, googleAccountId, tokenHint: token ? `…${token.slice(-4)}` : null, secretId: secret?.id ?? null, lastCheckedAt: new Date(), createdById: actor.id },
       include
     })
     await tx.auditLog.create({ data: { actorId: actor.id, action: 'marketing.sourceAdded', targetType: 'TrafficSource', targetId: s.id, details: { kind, label } } })
@@ -263,6 +297,10 @@ export async function addTrafficSource(actor: Actor, raw: AddTrafficSourceInput 
 async function load(id: unknown): Promise<{ r: Rec; token: string | null } | { error: string }> {
   const r = (await getPrisma().trafficSource.findUnique({ where: { id: String(id ?? '') }, include })) as Rec | null
   if (!r) return { error: 'Source not found.' }
+  if (isGoogle(r.kind as TrafficKind)) {
+    const tk = await accountToken(r.googleAccountId ?? '')
+    return 'error' in tk ? { error: `Google account: ${tk.error}` } : { r, token: tk.token }
+  }
   if (!r.secret) return { r, token: null }
   const token = decrypt(r.secret.encryptedValue)
   if (!token) return { error: 'The key was saved on another computer and cannot be read here. Remove this source and add it again on this computer.' }
@@ -375,6 +413,59 @@ export async function trafficReport(req: { id?: unknown; days?: unknown } | unde
           series: dates.map((d) => ({ date: d, visitors: byDay.get(d)?.visitors ?? null, pageviews: byDay.get(d)?.pageviews ?? null })),
           topPages: (Array.isArray(pg?.results) ? pg.results : []).map((x: any) => ({ name: String(x.page ?? ''), count: num(x.visitors) ?? 0 })),
           referrers: (Array.isArray(src?.results) ? src.results : []).map((x: any) => ({ name: String(x.source ?? ''), count: num(x.visitors) ?? 0 })),
+          notes
+        }
+      }
+    }
+    if (kind === 'GA4') {
+      const range = { dateRanges: [{ startDate: from, endDate: to }] }
+      const [tot, ts, pg, src] = await Promise.all([
+        ga4(r.siteRef!, token!, { ...range, metrics: [{ name: 'activeUsers' }, { name: 'screenPageViews' }] }),
+        ga4(r.siteRef!, token!, { ...range, dimensions: [{ name: 'date' }], metrics: [{ name: 'activeUsers' }, { name: 'screenPageViews' }] }),
+        ga4(r.siteRef!, token!, { ...range, dimensions: [{ name: 'pagePath' }], metrics: [{ name: 'screenPageViews' }], orderBys: [{ metric: { metricName: 'screenPageViews' }, desc: true }], limit: 10 }),
+        ga4(r.siteRef!, token!, { ...range, dimensions: [{ name: 'sessionSource' }], metrics: [{ name: 'sessions' }], orderBys: [{ metric: { metricName: 'sessions' }, desc: true }], limit: 10 })
+      ])
+      const mv = (row: any, i: number): number | null => num(row?.metricValues?.[i]?.value)
+      const byDay = new Map<string, any>()
+      for (const x of Array.isArray(ts?.rows) ? ts.rows : []) byDay.set(gaDate(String(x.dimensionValues?.[0]?.value ?? '')), x)
+      const t0 = Array.isArray(tot?.rows) ? tot.rows[0] : null
+      return {
+        ok: true,
+        report: {
+          ...base,
+          visitorsMeaning: 'Active users as Google Analytics counts them.',
+          totals: { visitors: t0 ? mv(t0, 0) : 0, pageviews: t0 ? mv(t0, 1) : 0 },
+          series: dates.map((d) => ({ date: d, visitors: byDay.has(d) ? mv(byDay.get(d), 0) : 0, pageviews: byDay.has(d) ? mv(byDay.get(d), 1) : 0 })),
+          topPages: (Array.isArray(pg?.rows) ? pg.rows : []).map((x: any) => ({ name: String(x.dimensionValues?.[0]?.value ?? ''), count: mv(x, 0) ?? 0 })),
+          referrers: (Array.isArray(src?.rows) ? src.rows : []).map((x: any) => ({ name: String(x.dimensionValues?.[0]?.value ?? ''), count: mv(x, 0) ?? 0 })),
+          notes
+        }
+      }
+    }
+    if (kind === 'SEARCH_CONSOLE') {
+      const q = { startDate: from, endDate: to }
+      const [ts, pg, qs] = await Promise.all([
+        sc(r.siteRef!, token!, { ...q, dimensions: ['date'], rowLimit: 100 }),
+        sc(r.siteRef!, token!, { ...q, dimensions: ['page'], rowLimit: 10 }),
+        sc(r.siteRef!, token!, { ...q, dimensions: ['query'], rowLimit: 5 })
+      ])
+      const byDay = new Map<string, any>()
+      for (const x of Array.isArray(ts?.rows) ? ts.rows : []) byDay.set(String(x.keys?.[0] ?? ''), x)
+      const series: TrafficDay[] = dates.map((d) => ({ date: d, visitors: num(byDay.get(d)?.clicks) ?? 0, pageviews: null }))
+      const clicks = series.reduce((a, d) => a + (d.visitors ?? 0), 0)
+      const impressions = [...byDay.values()].reduce((a, x) => a + (num(x.impressions) ?? 0), 0)
+      notes.push(`Shown in Google Search ${impressions} time(s). Page views are not part of Search Console. The last 2 to 3 days are usually not complete yet.`)
+      const queries = (Array.isArray(qs?.rows) ? qs.rows : []).map((x: any) => `"${String(x.keys?.[0] ?? '')}" (${num(x.clicks) ?? 0})`)
+      if (queries.length) notes.push(`Top searches: ${queries.join(', ')}.`)
+      return {
+        ok: true,
+        report: {
+          ...base,
+          visitorsMeaning: 'Clicks from Google Search results (Search Console), not all visitors.',
+          totals: { visitors: clicks, pageviews: null },
+          series,
+          topPages: (Array.isArray(pg?.rows) ? pg.rows : []).map((x: any) => ({ name: String(x.keys?.[0] ?? ''), count: num(x.clicks) ?? 0 })),
+          referrers: clicks ? [{ name: 'Google Search', count: clicks }] : [],
           notes
         }
       }

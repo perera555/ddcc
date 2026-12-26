@@ -92,7 +92,8 @@ export async function getActor(windowId: number): Promise<Actor | null> {
     user.status === 'ACTIVE' &&
     (user.role === 'OWNER' || !user.accessExpiresAt || user.accessExpiresAt > now)
   if (!valid) {
-    sessionsByWindow.delete(windowId)
+    // Only forget the session this check looked at: a sign-in may have happened while it was reading.
+    if (sessionsByWindow.get(windowId) === sessionId) sessionsByWindow.delete(windowId)
     if (session && !session.revokedAt) {
       await getPrisma().session.update({ where: { id: session.id }, data: { revokedAt: now } })
     }

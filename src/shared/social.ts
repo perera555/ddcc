@@ -15,6 +15,8 @@ export interface SocialPlatformInfo {
   note: string
   /** The platform charges for API access or limits it heavily. */
   paidOrLimited: boolean
+  /** Connected only to read visitor numbers (Google Analytics / Search Console); never posts. */
+  statsOnly?: boolean
 }
 
 export const SOCIAL_PLATFORMS = [
@@ -26,7 +28,8 @@ export const SOCIAL_PLATFORMS = [
   { key: 'YOUTUBE', label: 'YouTube', signIn: true, developerUrl: 'https://console.cloud.google.com/apis/credentials', paidOrLimited: false, note: 'Free API with a daily quota. Until Google verifies the app, uploads stay private.' },
   { key: 'X', label: 'X (Twitter)', signIn: true, developerUrl: 'https://developer.x.com/en/portal/dashboard', paidOrLimited: true, note: 'Posting through the API needs an X developer plan; the free level is very limited and higher levels cost money.' },
   { key: 'TIKTOK', label: 'TikTok', signIn: false, developerUrl: 'https://developers.tiktok.com/apps', paidOrLimited: false, note: 'Free API. Until TikTok audits the app, posts are private. Sign-in needs an https web address, so paste a token.' },
-  { key: 'PINTEREST', label: 'Pinterest', signIn: true, developerUrl: 'https://developers.pinterest.com/apps', paidOrLimited: false, note: 'Free API. New apps start with limited (trial) access until Pinterest approves them.' }
+  { key: 'PINTEREST', label: 'Pinterest', signIn: true, developerUrl: 'https://developers.pinterest.com/apps', paidOrLimited: false, note: 'Free API. New apps start with limited (trial) access until Pinterest approves them.' },
+  { key: 'GOOGLE', label: 'Google (Analytics & Search Console)', signIn: true, statsOnly: true, developerUrl: 'https://console.cloud.google.com/apis/credentials', paidOrLimited: false, note: 'Free APIs. In your Google Cloud project enable “Google Analytics Data API” and “Google Search Console API”. DDCC asks for read-only access and never posts with this account. Then add it as a visitor source.' }
 ] as const
 
 export const platformInfo = (k: SocialPlatform): SocialPlatformInfo => SOCIAL_PLATFORMS.find((p) => p.key === k) as SocialPlatformInfo

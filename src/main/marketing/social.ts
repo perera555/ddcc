@@ -82,6 +82,11 @@ const ENDPOINTS: Record<SocialPlatform, Endpoints> = {
     whoami: () => 'https://open.tiktokapis.com/v2/user/info/?fields=open_id,display_name',
     parse: (j) => (j?.data?.user?.open_id ? { id: String(j.data.user.open_id), name: String(j.data.user.display_name ?? j.data.user.open_id) } : null)
   },
+  GOOGLE: {
+    whoami: () => 'https://openidconnect.googleapis.com/v1/userinfo',
+    parse: (j) => (j?.sub ? { id: String(j.sub), name: String(j.email ?? j.name ?? j.sub) } : null),
+    oauth: { authorize: 'https://accounts.google.com/o/oauth2/v2/auth', token: 'https://oauth2.googleapis.com/token', scopes: 'openid email https://www.googleapis.com/auth/analytics.readonly https://www.googleapis.com/auth/webmasters.readonly', pkce: true, auth: 'body', extra: { access_type: 'offline', prompt: 'consent' } }
+  },
   PINTEREST: {
     whoami: () => 'https://api.pinterest.com/v5/user_account',
     parse: (j) => (j?.username || j?.id ? { id: String(j.id ?? j.username), name: String(j.username ?? j.id) } : null),

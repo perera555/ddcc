@@ -931,12 +931,13 @@ model SupportTicket {
 /// Phase 18 step 1: where real visitor numbers come from. Keys are stored encrypted in Secret; a log file is only read.
 model TrafficSource {
   id            String    @id @default(cuid())
-  /// ACCESS_LOG, PLAUSIBLE, MATOMO
+  /// ACCESS_LOG, PLAUSIBLE, MATOMO, GA4, SEARCH_CONSOLE
   kind          String
   label         String
   baseUrl       String?
   siteRef       String?
   logPath       String?
+  googleAccountId String?
   tokenHint     String?
   secretId      String?   @unique
   secret        Secret?   @relation(fields: [secretId], references: [id])
@@ -1102,4 +1103,21 @@ model AdBoost {
   createdById  String?
   createdAt    DateTime  @default(now())
   updatedAt    DateTime  @updatedAt
+}
+
+/// Phase 18 step 6a: one website marketing check (search engines, sharing previews). History, newest first.
+model MarketingCheck {
+  id          String   @id @default(cuid())
+  websiteId   String
+  url         String
+  passed      Int
+  warnings    Int
+  problems    Int
+  items       Json
+  preview     Json?
+  error       String?
+  createdById String?
+  createdAt   DateTime @default(now())
+
+  @@index([websiteId, createdAt])
 }

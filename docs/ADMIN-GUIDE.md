@@ -213,6 +213,8 @@ Online payment gateways are not built in (optional).
    - **Web server access log (file):** click **Browse…** and pick the access log your Apache or nginx server writes. DDCC only reads it. Free, nothing leaves this computer.
    - **Plausible Analytics:** your Plausible address (https://plausible.io or your own), the site domain, and a **Stats API key** (Plausible › Account settings › API keys).
    - **Matomo:** your Matomo address, the site ID number, and an **auth token** (Matomo › Personal › Security › Auth tokens; read access is enough).
+   - **Google Analytics 4:** first connect your Google account in **Social media accounts › Google (Analytics & Search Console)** (see 3.2; in your Google Cloud project enable "Google Analytics Data API" and "Google Search Console API"). Then choose the account and enter the **property ID** (numbers, from GA4 Admin › Property details; not the G-… measurement ID).
+   - **Google Search Console:** same Google account; enter the property exactly as Search Console shows it (`https://example.com/` or `sc-domain:example.com`). It shows **clicks from Google Search** and how often you were shown, plus top searches, not all visitors.
 2. Click **Check and save**. DDCC asks the source for real data first; if it does not answer correctly, nothing is saved and the reason is shown.
 3. Pick a source and **Last 7 / 30 / 90 days**: visitors, page views, visitors per day (hover a bar, or **Show as table**), top pages and where visitors came from.
 4. **Check** tests a source again; **Remove** deletes it and its stored key from DDCC (the log file and your analytics account are not touched).
@@ -224,7 +226,9 @@ Good to know: "visitors" means slightly different things per tool, and the page 
 
 There are two official ways to connect an account:
 
-**A. Sign in (Facebook, LinkedIn, YouTube, X, Pinterest)**
+**A. Sign in (Facebook, LinkedIn, YouTube, X, Pinterest, Google)**
+
+The **Google (Analytics & Search Console)** card is only for reading visitor numbers: DDCC asks Google for read-only access and never posts with it.
 1. Create a free developer app on the platform (the card shows the address, for example developers.facebook.com/apps).
 2. In that app, add this redirect / callback address exactly: `http://127.0.0.1:47811/callback`
 3. In DDCC click **Developer app** on the platform's card, paste the **Client ID** (App ID) and, if the app has one, the **Client secret**, then **Save app**.
@@ -296,8 +300,19 @@ An approved boost cannot be changed; plan a new one instead.
 
 Results are read only when you click Refresh, so the page shows when they were read.
 
-### 3.8 Coming next (not built yet)
-Google Analytics and Search Console as visitor sources, graphics from templates, website marketing checks (SEO, sitemap, sharing previews) and a product launch checklist.
+### 3.8 Website marketing check (ready)
+**Marketing › Website marketing check** looks at a website you added in **Websites** the way a search engine and a social media platform would. It only reads the site and never changes it.
+1. Choose the website and click **Check now**.
+2. Each line says **OK**, **Improve**, **Problem** or **Optional**, and what to change:
+   - search engines: page title, description, "noindex", robots.txt (for example a leftover "Disallow: /"), sitemap, main address (canonical), structured data;
+   - sharing previews: og:title, og:description, og:image (DDCC checks that the picture really loads), the X card;
+   - page basics: https, one main heading, language, phone view, picture descriptions, site icon.
+3. The box at the top shows roughly what people see when your link is shared.
+
+Earlier checks are kept, so you can compare after you fix something.
+
+### 3.9 Coming next (not built yet)
+Products to promote, graphics from templates and a product launch checklist.
 
 ---
 

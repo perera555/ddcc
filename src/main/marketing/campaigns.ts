@@ -288,7 +288,7 @@ export async function listBoosts(): Promise<BoostRow[]> {
 
 /** Plans a boost (or changes a planned one). Changing an approved boost is not possible: plan a new one. */
 export async function saveBoost(actor: Actor, raw: SaveBoostInput | undefined): Promise<BoostResult> {
-  if (!SOCIAL_PLATFORMS.some((p) => p.key === raw?.platform)) return { ok: false, error: 'Choose the platform.' }
+  if (!SOCIAL_PLATFORMS.some((p) => p.key === raw?.platform && p.key !== 'GOOGLE')) return { ok: false, error: 'Choose the platform.' }
   const what = String(raw?.what ?? '').trim()
   if (what.length < 3 || what.length > 300) return { ok: false, error: 'Say what to boost (for example the post or page).' }
   const budget = String(raw?.budget ?? '').trim()
