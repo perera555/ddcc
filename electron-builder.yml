@@ -17,6 +17,10 @@ files:
 # Use the Electron already installed for development (same version) instead of downloading it again.
 electronDist: node_modules/electron/dist
 
+# No native add-on needs rebuilding: the only one, cpu-features (optional, used by ssh2 to pick a faster cipher),
+# cannot be compiled here and ssh2 works without it.
+npmRebuild: false
+
 asar: true
 # PostgreSQL programs cannot run from inside the app.asar archive.
 asarUnpack:
