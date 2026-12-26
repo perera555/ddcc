@@ -144,6 +144,16 @@ Every result must come from a real check; external tools are reported as working
 | 11 | Hosting connections (Vercel, Cloudflare, VPS) with tokens stored encrypted – overlaps Phase 13 | ✅ Built (read-only: Vercel, Netlify, Cloudflare, GitHub) – smoke test pass against stand-in APIs, not yet with real accounts. VPS (SSH) and applying fixes after approval belong to Phase 13 |
 | 12 | File-integrity monitoring and backup verification – overlaps Phase 16 | ✅ Built – checked live on test folders; smoke test pass. Backup *making* and restore belong to Phase 16 |
 
+### Phase 19 steps (planned) – Mac and Linux versions
+Requested 2026-12-26 ("any platform"). Windows stays the main platform. A Mac installer cannot be properly built or signed on Windows: Mac and Linux installers are built on GitHub's free Mac/Linux build machines. Without an Apple Developer account (US$99/year) the Mac app is unsigned (right-click › Open). Phones and tablets cannot run DDCC itself (own database, starting projects); a phone companion app would be a separate later phase.
+| # | Step | Status |
+|---|---|---|
+| 1 | Make Windows-only parts work on Mac and Linux: bundled PostgreSQL per platform, running apps and stopping process trees, leftover-process search, resource monitor, builds, integrity scan, safe command allowlist, paths | ⬜ |
+| 2 | GitHub Actions: build Windows (.exe), Mac (.dmg) and Linux (AppImage/.deb) on each version tag and attach them to the release; core smoke tests run on each platform | ⬜ |
+| 3 | Test on a real Mac and a real Linux computer (needs the user) | ⬜ |
+
+Release: draft GitHub release DDCC 0.1.0 with DDCC-Setup.exe, latest.yml and blockmap created 2026-12-26 (not published; the user publishes it). Download link for a website: https://github.com/perera555/ddcc/releases/latest/download/DDCC-Setup.exe
+
 ### Phase 18 steps – Digital Marketing & Promotion Centre (built 2026-12-25/26)
 
 Full smoke suite 2026-12-26: 79 groups passed in one run; the 2 that failed there (Orphans – test launcher quit before a slow start was reported; Marketing reports – an earlier test had filled X to its 10-account limit) were test-only problems, fixed and passed again together with Social. MariaDB groups are skipped unless DDCC_MARIADB_ZIP is set.
