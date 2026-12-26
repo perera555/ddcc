@@ -64,7 +64,7 @@ import { checkComputer } from './system/computer-check'
 import { mariaInstallPlan, mariaStartStop, mariaStatus, startMaria, startMariaInstall, stopMaria } from './database/mariadb-manager'
 import { autoFillRunSettings, projectReadiness, saveProjectRunSettings } from './projects/readiness'
 import { appOutput, appStatus, installApp, installPlan, openApp, projectRunStatus, runningOverview, saveRunSettings, startApp, startProject, stopAllApps, stopApp, stopEverything, stopProject } from './runner/app-runner'
-import { detectRuntimes, getFixPlan, listInstallJobs, openDownloadPage, setupPlan, setupStatus, startInstall, startSetup } from './system/runtimes'
+import { assertMayInstall, detectRuntimes, getFixPlan, listInstallJobs, openDownloadPage, setUserInstallPolicy, setupPlan, setupStatus, startInstall, startSetup, userInstallPolicy } from './system/runtimes'
 import { inspectDatabases } from './database/inspector'
 import {
   addExternalDatabase,
@@ -4738,7 +4738,7 @@ async function smokeTestOneClick(win: BrowserWindow): Promise<string[]> {
 
     const plan = (await call('computerSetup:plan')).data
     const items = (plan?.items ?? []).map((i: any) => `${i.key}:${i.required}`).join(',')
-    expect(items === 'node:true,git:true,python:false' && /npm/.test(plan.items[0].label) && plan.manual.length === 0 && !!plan.confirmToken, `plan wrong: ${items} ${JSON.stringify(plan?.manual)}`)
+    expect(items === 'node:true,git:true,python:false,php:false' && /npm/.test(plan.items[0].label) && plan.manual.length === 0 && !!plan.confirmToken, `plan wrong: ${items} ${JSON.stringify(plan?.manual)}`)
     expect(/winget install --id OpenJS\.NodeJS\.LTS --exact --source winget/.test(plan?.commands?.node ?? ''), 'command not shown')
     const start = async (req: any): Promise<any> => (await call('computerSetup:start', req)).data
     expect(!(await start({ confirmToken: 'wrong', keys: ['node'], acceptLicence: true })).ok, 'wrong code accepted')
@@ -9034,6 +9034,81 @@ async function smokeTestLaunch(win: BrowserWindow): Promise<string[]> {
   return failures
 }
 
+/** The Owner's switch "Let users install the programs DDCC needs" (enforced in the backend). Nothing is installed. */
+async function smokeTestUserInstall(win: BrowserWindow): Promise<string[]> {
+  const failures: string[] = []
+  const call = (channel: string, req?: unknown): Promise<any> =>
+    win.webContents.executeJavaScript(`window.ddcc.invoke(${JSON.stringify(channel)}, ${JSON.stringify(req ?? null)})`)
+  const expect = (cond: boolean, msg: string): void => {
+    if (!cond) failures.push(msg)
+  }
+  const { getPrisma } = await import('./database/client')
+  const owner = { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' }
+  const user = { mode: 'user', login: 'expiring', password: 'Us3r-Passw0rd!' }
+  const blocked = async (): Promise<string[]> => {
+    const out: string[] = []
+    for (const [ch, req] of [['system:runtimes'], ['runtimes:fixPlan', { key: 'git' }], ['runtimes:jobs'], ['computerSetup:plan'], ['computerSetup:status'], ['runtimes:install', { key: 'git', confirmToken: 'x', acceptLicence: true }]] as const) {
+      const r = await call(ch, req)
+      if (r.ok || !/Only administrators/.test(r.error ?? '')) out.push(`${ch}: ${JSON.stringify(r).slice(0, 120)}`)
+    }
+    return out
+  }
+  try {
+    await call('auth:logout')
+    await call('auth:login', user)
+    expect((await call('runtimes:installPolicy')).data?.usersMayInstall === false, 'users may install by default')
+    const b0 = await blocked()
+    expect(b0.length === 0, `user reached installs while the switch is off: ${b0.join(' | ')}`)
+    expect(!(await call('runtimes:setInstallPolicy', { allow: true })).ok, 'a user changed the install switch')
+
+    await call('auth:logout')
+    await call('auth:login', owner)
+    expect((await call('system:runtimes')).ok === true, 'owner lost access to the runtime report')
+    const on = (await call('runtimes:setInstallPolicy', { allow: true })).data
+    expect(on?.ok === true && on.usersMayInstall === true, `owner could not switch it on: ${JSON.stringify(on)}`)
+
+    await call('auth:logout')
+    await call('auth:login', user)
+    const rep = await call('system:runtimes')
+    const plan = (await call('runtimes:fixPlan', { key: 'git' })).data
+    expect(rep.ok === true && Array.isArray(rep.data?.runtimes) && plan?.ok === true && (await call('computerSetup:plan')).ok === true, `user blocked although the switch is on: ${JSON.stringify(rep).slice(0, 200)}`)
+    const bad = (await call('runtimes:install', { key: 'git', confirmToken: 'forged', acceptLicence: true })).data
+    expect(bad?.ok === false && /confirm/.test(bad.error), 'install started without a real confirmation')
+
+    // UI: the user's own page shows the card.
+    await win.webContents.reload()
+    let shown = false
+    for (let i = 0; i < 240 && !shown; i++) {
+      await new Promise((r) => setTimeout(r, 250))
+      shown = await win.webContents.executeJavaScript(`!!document.querySelector('[data-testid=user-computer]')`)
+    }
+    expect(shown, 'This computer card not shown to the user')
+    await screenshot(win, 'user-computer-setup')
+
+    await call('auth:logout')
+    await call('auth:login', owner)
+    await call('runtimes:setInstallPolicy', { allow: false })
+    await call('auth:logout')
+    await call('auth:login', user)
+    const b1 = await blocked()
+    expect(b1.length === 0, `user still reached installs after the switch was turned off: ${b1.join(' | ')}`)
+    await win.webContents.reload()
+    let gone = false
+    for (let i = 0; i < 120 && !gone; i++) {
+      await new Promise((r) => setTimeout(r, 250))
+      gone = await win.webContents.executeJavaScript(`!!document.querySelector('[data-testid=my-access], [data-testid=projects-panel], main') && !document.querySelector('[data-testid=user-computer]')`)
+    }
+    expect(gone, 'This computer card still shown after the switch was turned off')
+    expect((await getPrisma().auditLog.count({ where: { action: 'runtimes.userInstallPolicy' } })) >= 2, 'switch changes not in the activity log')
+  } catch (e) {
+    failures.push(`threw: ${(e as Error).message}`)
+  } finally {
+    await call('auth:logout').catch(() => undefined)
+  }
+  console.log(`SMOKE_USERINSTALL ${failures.length ? 'issues' : 'ok'}`)
+  return failures
+}
+
 /** Phase 4 step 4: loading project data (SQL files, Prisma migrations) with preview and approval. */
 async function smokeTestProjectData(win: BrowserWindow): Promise<string[]> {
   const failures: string[] = []
@@ -11262,6 +11337,7 @@ async function smokeTestDatabase(win: BrowserWindow): Promise<string[]> {
   if (restarted.state === 'running' && want('GoogleSources')) failures.push(...(await smokeTestGoogleSources(win)).map((f) => `google sources: ${f}`))
   if (restarted.state === 'running' && want('Graphics')) failures.push(...(await smokeTestGraphics(win)).map((f) => `graphics: ${f}`))
   if (restarted.state === 'running' && want('Launch')) failures.push(...(await smokeTestLaunch(win)).map((f) => `launch: ${f}`))
+  if (restarted.state === 'running' && want('UserInstall')) failures.push(...(await smokeTestUserInstall(win)).map((f) => `user install: ${f}`))
   if (restarted.state === 'running' && want('Computer')) failures.push(...(await smokeTestComputer(win)).map((f) => `computer: ${f}`))
   if (restarted.state === 'running' && want('OneClick')) failures.push(...(await smokeTestOneClick(win)).map((f) => `one-click setup: ${f}`))
   if (restarted.state === 'running' && want('Readiness')) failures.push(...(await smokeTestReadiness(win)).map((f) => `readiness: ${f}`))
@@ -11381,7 +11457,7 @@ function registerHandlers(): void {
   handle('overview:markRead', (_req, { actor }) => markNotificationsRead(actor!, true))
   handle('me:overview', (_req, { actor }) => userOverview(actor!))
   handle('me:markRead', (_req, { actor }) => markNotificationsRead(actor!, false))
-  handle('system:runtimes', () => detectRuntimes())
+  handle('system:runtimes', async (_req, { actor }) => (await assertMayInstall(actor!), detectRuntimes()))
   handle('system:computer', () => checkComputer())
   handle('mariadb:status', () => mariaStatus())
   handle('mariadb:plan', (_req, { actor }) => mariaInstallPlan(actor!))
@@ -11612,13 +11688,15 @@ function registerHandlers(): void {
   handle('alerts:markRead', (req) => markAlertsRead(req))
   handle('reports:export', (req, { actor }) => exportReport(actor!, req))
   handle('reports:show', (req) => showReport(req))
-  handle('runtimes:fixPlan', (req, { actor }) => getFixPlan(actor!, req))
-  handle('runtimes:install', (req, { actor }) => startInstall(actor!, req))
-  handle('runtimes:jobs', () => listInstallJobs())
-  handle('computerSetup:plan', (_req, { actor }) => setupPlan(actor!))
-  handle('computerSetup:start', (req, { actor }) => startSetup(actor!, req))
-  handle('computerSetup:status', () => setupStatus())
-  handle('runtimes:openDownload', (req) => openDownloadPage(req))
+  handle('runtimes:fixPlan', async (req, { actor }) => (await assertMayInstall(actor!), getFixPlan(actor!, req)))
+  handle('runtimes:install', async (req, { actor }) => (await assertMayInstall(actor!), startInstall(actor!, req)))
+  handle('runtimes:jobs', async (_req, { actor }) => (await assertMayInstall(actor!), listInstallJobs()))
+  handle('computerSetup:plan', async (_req, { actor }) => (await assertMayInstall(actor!), setupPlan(actor!)))
+  handle('computerSetup:start', async (req, { actor }) => (await assertMayInstall(actor!), startSetup(actor!, req)))
+  handle('computerSetup:status', async (_req, { actor }) => (await assertMayInstall(actor!), setupStatus()))
+  handle('runtimes:openDownload', async (req, { actor }) => (await assertMayInstall(actor!), openDownloadPage(req)))
+  handle('runtimes:installPolicy', () => userInstallPolicy())
+  handle('runtimes:setInstallPolicy', (req, { actor }) => setUserInstallPolicy(actor!, req))
   handle('db:centre', () => inspectDatabases())
   handle('dbs:list', () => listProjectDatabases())
   handle('dbs:create', (req, { actor }) => createLocalDatabase(actor!, req))

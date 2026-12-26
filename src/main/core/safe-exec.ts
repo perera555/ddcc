@@ -40,6 +40,8 @@ export const INSTALLS = {
   'install.java': 'EclipseAdoptium.Temurin.21.JDK',
   'install.dotnet': 'Microsoft.DotNet.SDK.10',
   'install.pnpm': 'pnpm.pnpm',
+  'install.yarn': 'Yarn.Yarn',
+  'install.php': 'PHP.PHP.NTS.8.4',
   'install.docker': 'Docker.DockerDesktop',
   'install.gitleaks': 'Gitleaks.Gitleaks',
   'install.trivy': 'AquaSecurity.Trivy',
@@ -246,6 +248,10 @@ const TAIL_CHARS = 4000
 export function runInstall(id: AllowedInstall): Promise<InstallResult> {
   const packageId = Object.hasOwn(INSTALLS, id) ? INSTALLS[id] : undefined
   if (!packageId) return Promise.resolve({ ok: false, exitCode: null, outputTail: '', error: 'Install not allowed.' })
+  if (process.platform !== 'win32') {
+    const how = process.platform === 'darwin' ? 'with Homebrew (brew.sh) or the maker’s installer' : 'with your system’s package manager (for example apt or dnf) or the maker’s installer'
+    return Promise.resolve({ ok: false, exitCode: null, outputTail: '', error: `Automatic installs use Windows Package Manager and are only available on Windows. Install it ${how}, then click Check again.` })
+  }
   const winget = findOnPath('winget')
   if (!winget) return Promise.resolve({ ok: false, exitCode: null, outputTail: '', error: 'Windows Package Manager (winget) is not available.' })
 
@@ -312,16 +318,17 @@ export interface ToolParams {
   config?: string
 }
 
+// Windows programs end in .exe; on Mac and Linux the same programs have no ending.
 const TOOL_PROGRAM: Record<ToolCommand, RegExp> = {
-  'gitleaks.version': /^gitleaks\.exe$/i,
-  'gitleaks.dir': /^gitleaks\.exe$/i,
-  'trivy.version': /^trivy\.exe$/i,
-  'trivy.config': /^trivy\.exe$/i,
-  'clamscan.version': /^clamscan\.exe$/i,
-  'clamscan.stdin': /^clamscan\.exe$/i,
-  'clamscan.dir': /^clamscan\.exe$/i,
-  'zap.version': /^java\.exe$/i,
-  'zap.autorun': /^java\.exe$/i
+  'gitleaks.version': /^gitleaks(\.exe)?$/i,
+  'gitleaks.dir': /^gitleaks(\.exe)?$/i,
+  'trivy.version': /^trivy(\.exe)?$/i,
+  'trivy.config': /^trivy(\.exe)?$/i,
+  'clamscan.version': /^clamscan(\.exe)?$/i,
+  'clamscan.stdin': /^clamscan(\.exe)?$/i,
+  'clamscan.dir': /^clamscan(\.exe)?$/i,
+  'zap.version': /^java(\.exe)?$/i,
+  'zap.autorun': /^java(\.exe)?$/i
 }
 
 const need = (p: ToolParams, k: keyof ToolParams): string => {

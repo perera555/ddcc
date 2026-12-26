@@ -24,7 +24,7 @@ npmRebuild: false
 asar: true
 # PostgreSQL programs cannot run from inside the app.asar archive.
 asarUnpack:
-  - node_modules/@embedded-postgres/windows-x64/**
+  - node_modules/@embedded-postgres/**
 
 extraResources:
   # Database migrations, applied by DDCC itself on start-up.

@@ -459,6 +459,8 @@ export interface IpcContract {
   'runtimes:install': { request: InstallRequest; response: StartInstallResult }
   'runtimes:jobs': { request: void; response: InstallJob[] }
   'runtimes:openDownload': { request: { key: string }; response: { ok: true; url: string } | { ok: false; error: string } }
+  'runtimes:installPolicy': { request: void; response: { usersMayInstall: boolean } }
+  'runtimes:setInstallPolicy': { request: { allow: boolean }; response: { ok: true; usersMayInstall: boolean } | { ok: false; error: string } }
   'db:centre': { request: void; response: DatabaseCentreResult }
   'dbs:list': { request: void; response: ProjectDatabaseRow[] }
   'dbs:create': { request: CreateDatabaseInput; response: CreateDatabaseResult }
@@ -518,15 +520,16 @@ export const IPC_ACCESS: Readonly<Record<IpcChannel, Access>> = {
   'overview:markRead': 'admin',
   'me:overview': 'signedIn',
   'me:markRead': 'signedIn',
-  'system:runtimes': 'admin',
+  // Installs: administrators always; users only when the Owner allowed it (checked in the handler).
+  'system:runtimes': 'signedIn',
   'system:computer': 'admin',
   'mariadb:status': 'admin',
   'mariadb:plan': 'admin',
   'mariadb:install': 'admin',
   'mariadb:startStop': 'admin',
-  'computerSetup:plan': 'admin',
-  'computerSetup:start': 'admin',
-  'computerSetup:status': 'admin',
+  'computerSetup:plan': 'signedIn',
+  'computerSetup:start': 'signedIn',
+  'computerSetup:status': 'signedIn',
   'projects:pickFolder': { module: 'projects' },
   'projects:pickZip': 'admin',
   'projects:extractZip': 'admin',
@@ -752,10 +755,12 @@ export const IPC_ACCESS: Readonly<Record<IpcChannel, Access>> = {
   'alerts:markRead': 'admin',
   'reports:export': 'admin',
   'reports:show': 'admin',
-  'runtimes:fixPlan': 'admin',
-  'runtimes:install': 'admin',
-  'runtimes:jobs': 'admin',
-  'runtimes:openDownload': 'admin',
+  'runtimes:fixPlan': 'signedIn',
+  'runtimes:install': 'signedIn',
+  'runtimes:jobs': 'signedIn',
+  'runtimes:openDownload': 'signedIn',
+  'runtimes:installPolicy': 'signedIn',
+  'runtimes:setInstallPolicy': 'admin',
   'db:centre': 'admin',
   'dbs:list': 'admin',
   'dbs:create': 'admin',

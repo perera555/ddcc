@@ -76,7 +76,7 @@ function ComputerCard(props: { refreshKey: number }) {
 }
 
 /** Setup assistant step 2: one confirmation installs every chosen program, one after another. */
-function SetupCard(props: { refreshKey: number; onFinished: () => void }) {
+export function SetupCard(props: { refreshKey: number; onFinished: () => void }) {
   const [plan, setPlan] = useState<SetupPlan | null>(null)
   const [run, setRun] = useState<SetupRun | null>(null)
   const [open, setOpen] = useState(false)
@@ -210,6 +210,41 @@ function SetupCard(props: { refreshKey: number; onFinished: () => void }) {
   )
 }
 
+/** The Owner's switch: may normal users install the programs DDCC needs on this computer? */
+function InstallPolicyCard() {
+  const [allowed, setAllowed] = useState<boolean | null>(null)
+  const [owner, setOwner] = useState(false)
+  const [msg, setMsg] = useState<string | null>(null)
+  useEffect(() => {
+    void callBackend('runtimes:installPolicy').then((r) => r.ok && setAllowed(r.data.usersMayInstall))
+    void callBackend('auth:me').then((r) => r.ok && setOwner(r.data?.role === 'OWNER'))
+  }, [])
+  const change = async (allow: boolean): Promise<void> => {
+    const r = await callBackend('runtimes:setInstallPolicy', { allow })
+    if (!r.ok) return setMsg(r.error)
+    if (!r.data.ok) return setMsg(r.data.error)
+    setAllowed(r.data.usersMayInstall)
+    setMsg(null)
+  }
+  if (allowed === null) return null
+  return (
+    <div className="rounded-lg border border-slate-700 bg-slate-800/50 p-3 text-sm" data-testid="install-policy">
+      <label className="flex items-start gap-2">
+        <input type="checkbox" checked={allowed} disabled={!owner} onChange={(e) => void change(e.target.checked)} data-testid="install-policy-switch" />
+        <span>
+          <span className="font-medium">Let users install the programs DDCC needs on this computer</span>
+          <span className="block text-xs text-slate-400">
+            {allowed ? 'On: ' : 'Off: '}
+            signed-in users {allowed ? 'see' : 'do not see'} Install / Fix on their own page. They can only install from DDCC&apos;s fixed list of official packages, each one after their own confirmation, and every install is in the activity log.
+            {!owner && ' Only the Owner can change this.'}
+          </span>
+        </span>
+      </label>
+      {msg && <p className="mt-1 text-xs text-rose-300">{msg}</p>}
+    </div>
+  )
+}
+
 /** Tools on this computer, their health, and guided fixes that always ask first. */
 export default function SystemPanel() {
   const [report, setReport] = useState<RuntimeReport | null>(null)
@@ -257,10 +292,11 @@ export default function SystemPanel() {
         </button>
       </div>
       <p className="text-sm text-slate-400">
-        DDCC reads version numbers with a fixed list of safe commands. It never installs or changes anything unless you confirm it (in "Set up this computer" or "How to fix").
+        DDCC reads version numbers with a fixed list of safe commands. It never installs or changes anything unless you confirm it (in "Set up this computer", or with Install / Fix).
         {report && ` Checked ${new Date(report.checkedAt).toLocaleTimeString()}: ${found} of ${report.runtimes.length} working.`}
       </p>
       <ComputerCard refreshKey={refreshKey} />
+      <InstallPolicyCard />
       <SetupCard refreshKey={refreshKey} onFinished={onSetupFinished} />
       {error && (
         <p className="text-sm text-red-400" role="alert">
@@ -325,7 +361,7 @@ export default function SystemPanel() {
                     <td className="px-3 py-2 text-right">
                       {r.fixable && (
                         <button className="btn-secondary text-xs whitespace-nowrap" onClick={() => setFixing(r.key)} data-testid={`fix-${r.key}`}>
-                          {r.status === 'missing' ? 'How to install' : 'How to fix'}
+                          {r.status === 'missing' ? 'Install' : 'Fix'}
                         </button>
                       )}
                     </td>
@@ -413,7 +449,7 @@ export function FixDialog(props: { runtimeKey: string; installRunning: boolean; 
     <div className="fixed inset-0 flex items-center justify-center overflow-y-auto bg-black/60 p-6" role="dialog" aria-modal="true">
       <div className="w-full max-w-xl rounded-xl border border-slate-600 bg-slate-800 p-6" data-testid="fix-dialog">
         <h3 className="mb-1 text-lg font-semibold">
-          {plan?.status === 'missing' ? 'How to install' : 'How to fix'} {plan?.label ?? '…'}
+          {plan?.status === 'missing' ? 'Install' : 'Fix'} {plan?.label ?? '…'}
         </h3>
         {!plan && !message && <p className="text-sm text-slate-400">Checking again…</p>}
         {plan && (
@@ -421,21 +457,14 @@ export function FixDialog(props: { runtimeKey: string; installRunning: boolean; 
             <p className="mb-3 text-sm text-slate-300" data-testid="fix-problem">
               {plan.problem}
             </p>
-            {plan.steps.length > 0 && (
-              <ol className="mb-4 list-decimal space-y-1 pl-5 text-sm text-slate-300">
-                {plan.steps.map((s) => (
-                  <li key={s}>{s}</li>
-                ))}
-              </ol>
-            )}
             {plan.install && plan.status !== 'ok' && (
               <div className="mb-4 rounded-lg border border-slate-600 bg-slate-900/60 p-3" data-testid="fix-install">
-                <div className="mb-1 text-sm font-medium">Install for me (Windows Package Manager)</div>
+                <div className="mb-1 text-sm font-medium">DDCC installs it for you</div>
                 {plan.install.unavailableReason ? (
                   <p className="text-xs text-amber-300">! {plan.install.unavailableReason}</p>
                 ) : (
                   <>
-                    <p className="mb-2 text-xs text-slate-400">DDCC will run exactly this command. Windows may ask for permission. It can take several minutes.</p>
+                    <p className="mb-2 text-xs text-slate-400">Tick the box and click {plan.status === 'missing' ? 'Install' : 'Fix'}: DDCC downloads it from the official source, installs it and checks it again. Windows may ask for permission. It can take several minutes.</p>
                     <pre className="mb-2 overflow-x-auto rounded bg-black/40 p-2 text-xs whitespace-pre-wrap text-slate-200" data-testid="fix-command">
                       {plan.install.command}
                     </pre>
@@ -448,6 +477,16 @@ export function FixDialog(props: { runtimeKey: string; installRunning: boolean; 
                   </>
                 )}
               </div>
+            )}
+            {plan.steps.length > 0 && (
+              <details className="mb-4 text-sm text-slate-300" open={!plan.install || !!plan.install.unavailableReason}>
+                <summary className="cursor-pointer text-xs text-slate-400">{plan.install && !plan.install.unavailableReason ? 'Do it yourself instead' : 'How to do it'}</summary>
+                <ol className="mt-2 list-decimal space-y-1 pl-5">
+                  {plan.steps.map((s) => (
+                    <li key={s}>{s}</li>
+                  ))}
+                </ol>
+              </details>
             )}
           </>
         )}
@@ -467,7 +506,7 @@ export function FixDialog(props: { runtimeKey: string; installRunning: boolean; 
           )}
           {plan?.install?.confirmToken && (
             <button className="btn-primary" onClick={() => void install()} disabled={busy || !accept || props.installRunning} data-testid="fix-run">
-              {busy ? 'Starting…' : props.installRunning ? 'Another install is running' : 'Install for me'}
+              {busy ? 'Starting…' : props.installRunning ? 'Another install is running' : plan.status === 'missing' ? 'Install' : 'Fix'}
             </button>
           )}
         </div>

@@ -1,4 +1,6 @@
+import { readdirSync, readFileSync } from 'node:fs'
 import { statfs } from 'node:fs/promises'
+import { join } from 'node:path'
 import { totalmem } from 'node:os'
 import { formatBytes } from '../../shared/overview'
 import type { ActionResult } from '../../shared/ipc'
@@ -115,7 +117,48 @@ export async function evaluateResources(points: ResourcePoint[], limits: Resourc
   return raised
 }
 
-/** Drive letters DDCC uses: its data folder, project folders and apps, the backup folder. */
+const REAL_FS = new Set(['ext2', 'ext3', 'ext4', 'xfs', 'btrfs', 'zfs', 'f2fs', 'jfs', 'reiserfs', 'vfat', 'exfat', 'ntfs', 'ntfs3', 'fuseblk', 'hfsplus', 'apfs'])
+
+/** Pure: /proc/mounts → mount points of real (disk) file systems. Also used by the tests. */
+export function parseProcMounts(text: string): string[] {
+  const out = new Set<string>()
+  for (const line of text.split(/\r?\n/)) {
+    const [dev, mnt, type] = line.split(/\s+/)
+    if (!dev || !mnt || !type || !REAL_FS.has(type)) continue
+    if (/^\/(proc|sys|dev|run\/user\/\d+\/doc|snap)(\/|$)/.test(mnt)) continue
+    out.add(mnt.replace(/\\040/g, ' '))
+  }
+  return [...out].sort()
+}
+
+/** Mac / Linux: the mount points that hold disks ("/" always). Windows uses drive letters instead. */
+export function unixMounts(): string[] {
+  const list = new Set<string>(['/'])
+  try {
+    if (process.platform === 'linux') for (const m of parseProcMounts(readFileSync('/proc/mounts', 'utf8'))) list.add(m)
+    if (process.platform === 'darwin') for (const v of readdirSync('/Volumes')) list.add(join('/Volumes', v))
+  } catch {
+    // not readable: "/" only
+  }
+  return [...list].sort()
+}
+
+/** The drive a path is on: "C:" on Windows, the longest matching mount point on Mac / Linux. */
+export function driveOf(path: string, mounts: string[] = process.platform === 'win32' ? [] : unixMounts()): string | null {
+  if (process.platform === 'win32') {
+    const m = /^([a-zA-Z]):/.exec(path)
+    return m ? `${m[1]!.toUpperCase()}:` : null
+  }
+  if (!path.startsWith('/')) return null
+  let best = '/'
+  for (const m of mounts) if ((path === m || path.startsWith(m.endsWith('/') ? m : `${m}/`)) && m.length > best.length) best = m
+  return best
+}
+
+/** The folder statfs reads for a drive. */
+export const driveRoot = (drive: string): string => (process.platform === 'win32' ? `${drive}\\` : drive)
+
+/** Drives DDCC uses (letters on Windows, mount points on Mac / Linux): its data folder, project folders and apps, the backup folder. */
 export async function watchedDrives(): Promise<string[]> {
   const prisma = getPrisma()
   const places: string[] = [paths.root]
@@ -127,10 +170,11 @@ export async function watchedDrives(): Promise<string[]> {
   const backup = await prisma.setting.findUnique({ where: { key: 'backup.ddcc' } })
   const folder = (backup?.value as { folder?: unknown } | null)?.folder
   if (typeof folder === 'string' && folder) places.push(folder)
+  const mounts = process.platform === 'win32' ? [] : unixMounts()
   const drives = new Set<string>()
   for (const p of places) {
-    const m = /^([a-zA-Z]):/.exec(p)
-    if (m) drives.add(`${m[1]!.toUpperCase()}:`)
+    const d = driveOf(p, mounts)
+    if (d) drives.add(d)
   }
   return [...drives].sort()
 }
@@ -144,7 +188,7 @@ export async function checkDiskSpace(limits: ResourceLimits, today = new Date().
   for (const drive of await watchedDrives()) {
     let s
     try {
-      s = await Promise.race([statfs(`${drive}\\`), new Promise<null>((r) => setTimeout(() => r(null), 3000))])
+      s = await Promise.race([statfs(driveRoot(drive)), new Promise<null>((r) => setTimeout(() => r(null), 3000))])
     } catch {
       continue
     }
@@ -156,7 +200,7 @@ export async function checkDiskSpace(limits: ResourceLimits, today = new Date().
     const ok = await raiseAlert({
       level: free < 1024 ** 3 || pct < 2 ? 'ERROR' : 'WARNING',
       title: `Low disk space on ${drive}`,
-      message: `${drive} has ${formatBytes(free)} free of ${formatBytes(total)} (${pct.toFixed(1)}%). DDCC uses this drive for ${drive === paths.root.slice(0, 2).toUpperCase() ? 'its own data' : 'projects or backups'}. Databases, backups and installs fail when it is full; the storage report (Resources) helps find what can go.`,
+      message: `${drive} has ${formatBytes(free)} free of ${formatBytes(total)} (${pct.toFixed(1)}%). DDCC uses this drive for ${drive === driveOf(paths.root) ? 'its own data' : 'projects or backups'}. Databases, backups and installs fail when it is full; the storage report (Resources) helps find what can go.`,
       source: `resources:disk:${drive}`,
       dedupeKey: `disk-low:${drive}:${today}`,
       rule: 'diskLow'

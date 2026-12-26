@@ -1,3 +1,4 @@
+import { homedir } from 'node:os'
 import { existsSync, readFileSync, readdirSync } from 'node:fs'
 import { delimiter, join } from 'node:path'
 import { BUILD_TARGETS, type AppBuildPlan, type BuildTargetFit, type BuildTargetKey, type ProjectBuildPlan } from '../../shared/build'
@@ -42,8 +43,11 @@ export function buildTools(): ProjectBuildPlan['tools'] {
   if (toolCache && Date.now() - toolCache.at < 60000) return toolCache.tools
   const env = process.env
   const local = env['LOCALAPPDATA'] ?? ''
-  const sdk = [env['ANDROID_HOME'], env['ANDROID_SDK_ROOT'], local && join(local, 'Android', 'Sdk')].find((p) => p && existsSync(join(p, 'platform-tools'))) ?? null
-  const javaHome = env['JAVA_HOME'] && existsSync(join(env['JAVA_HOME'], 'bin', 'java.exe')) ? join(env['JAVA_HOME'], 'bin', 'java.exe') : null
+  const home = homedir()
+  const exe = (n: string): string => (process.platform === 'win32' ? `${n}.exe` : n)
+  // Android Studio's default SDK folder: Windows %LOCALAPPDATA%\Android\Sdk, Mac ~/Library/Android/sdk, Linux ~/Android/Sdk.
+  const sdk = [env['ANDROID_HOME'], env['ANDROID_SDK_ROOT'], local && join(local, 'Android', 'Sdk'), join(home, 'Library', 'Android', 'sdk'), join(home, 'Android', 'Sdk')].find((p) => p && existsSync(join(p, 'platform-tools'))) ?? null
+  const javaHome = env['JAVA_HOME'] && existsSync(join(env['JAVA_HOME'], 'bin', exe('java'))) ? join(env['JAVA_HOME'], 'bin', exe('java')) : null
   const wixDirs = ['C:\\Program Files (x86)', 'C:\\Program Files'].flatMap((p) => {
     try {
       return readdirSync(p).filter((d) => /^WiX Toolset/i.test(d)).map((d) => join(p, d))
@@ -55,7 +59,7 @@ export function buildTools(): ProjectBuildPlan['tools'] {
     node: process.execPath ? 'bundled with DDCC' : null,
     java: javaHome ?? inPath(['java.exe', 'java']),
     androidSdk: sdk,
-    rust: inPath(['cargo.exe', 'cargo']) ?? (env['USERPROFILE'] && existsSync(join(env['USERPROFILE'], '.cargo', 'bin', 'cargo.exe')) ? join(env['USERPROFILE'], '.cargo', 'bin', 'cargo.exe') : null),
+    rust: inPath(['cargo.exe', 'cargo']) ?? (existsSync(join(home, '.cargo', 'bin', exe('cargo'))) ? join(home, '.cargo', 'bin', exe('cargo')) : null),
     flutter: inPath(['flutter.bat', 'flutter']),
     wix: inPath(['candle.exe', 'wix.exe']) ?? wixDirs[0] ?? null
   }

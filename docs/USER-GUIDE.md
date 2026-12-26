@@ -92,6 +92,14 @@ If the administrator gave your account free promotion, your dashboard shows a **
 
 Free promotion is free: you are never charged for it. The administrator decides what is posted and where.
 
+## 7b. Install programs on this computer (only if the Owner allowed it)
+If the Owner of this computer allowed it, your dashboard shows a **This computer** card listing programs your projects may need (Node.js, Git, Python, PHP…).
+1. Click **Install** next to a missing program, or **Fix** next to one that is not working. **Install what is missing** installs several at once.
+2. Tick the box to accept the program's licence and click **Install**. Windows may ask for permission.
+3. Wait: the card shows the progress and checks the program again when it is done.
+
+If you installed DDCC on your own computer, you are its Owner: use **Setup › Computers › System** instead.
+
 ## 8. Sign out
 
 Click **Sign out** at the top right. Always sign out on a shared computer.

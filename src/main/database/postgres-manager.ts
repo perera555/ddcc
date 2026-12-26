@@ -36,14 +36,23 @@ export function getDbStatus(): DbStatus {
   return { ...status }
 }
 
+/** The bundled PostgreSQL package for this computer (only the matching one is installed). */
+export function postgresPackage(platform: string = process.platform, arch: string = process.arch): string | null {
+  const os = platform === 'win32' ? 'windows' : platform === 'darwin' ? 'darwin' : platform === 'linux' ? 'linux' : null
+  if (!os || (arch !== 'x64' && arch !== 'arm64') || (os === 'windows' && arch !== 'x64')) return null
+  return `${os}-${arch}`
+}
+
 function binDir(): string {
   // In the installed app the binaries sit outside the asar archive (app.asar.unpacked).
   const base = app.getAppPath().replace(/app\.asar$/, 'app.asar.unpacked')
-  return join(base, 'node_modules', '@embedded-postgres', 'windows-x64', 'native', 'bin')
+  const pkg = postgresPackage()
+  if (!pkg) throw new Error(`DDCC has no bundled PostgreSQL for ${process.platform} (${process.arch}).`)
+  return join(base, 'node_modules', '@embedded-postgres', pkg, 'native', 'bin')
 }
 
 function exe(name: string): string {
-  return join(binDir(), `${name}.exe`)
+  return join(binDir(), process.platform === 'win32' ? `${name}.exe` : name)
 }
 
 /** Runs a PostgreSQL tool. stdio is ignored for pg_ctl start, because the server it launches would hold pipes open. */
@@ -197,7 +206,8 @@ async function doStart(): Promise<DbStatus> {
         exe('pg_ctl'),
         [
           'start', '-D', paths.postgresData, '-l', paths.postgresLog, '-w', '-t', '90',
-          '-o', `-p ${port} -c listen_addresses=${LISTEN_ADDRESS}`
+          // Mac / Linux: no socket file in a system folder; DDCC connects only over 127.0.0.1.
+          '-o', `-p ${port} -c listen_addresses=${LISTEN_ADDRESS}${process.platform === 'win32' ? '' : " -c unix_socket_directories=''"}`
         ],
         false
       )

@@ -148,7 +148,7 @@ Every result must come from a real check; external tools are reported as working
 Requested 2026-12-26 ("any platform"). Windows stays the main platform. A Mac installer cannot be properly built or signed on Windows: Mac and Linux installers are built on GitHub's free Mac/Linux build machines. Without an Apple Developer account (US$99/year) the Mac app is unsigned (right-click › Open). Phones and tablets cannot run DDCC itself (own database, starting projects); a phone companion app would be a separate later phase.
 | # | Step | Status |
 |---|---|---|
-| 1 | Make Windows-only parts work on Mac and Linux: bundled PostgreSQL per platform, running apps and stopping process trees, leftover-process search, resource monitor, builds, integrity scan, safe command allowlist, paths | ⬜ |
+| 1 | Make Windows-only parts work on Mac and Linux. Done 2026-12-26: bundled PostgreSQL per platform (optional packages, no socket file), program search folders (Homebrew etc.), security tool names, process list via ps, port owners via lsof/ss, stopping with SIGTERM then SIGKILL, leftover tracking, network counters (/proc/net/dev, netstat -ib), drives as mount points, build tool folders; installs say how to install there. Still to do: integrity scan, security tool search folders, MariaDB | ◐ |
 | 2 | GitHub Actions: build Windows (.exe), Mac (.dmg) and Linux (AppImage/.deb) on each version tag and attach them to the release; core smoke tests run on each platform | ⬜ |
 | 3 | Test on a real Mac and a real Linux computer (needs the user) | ⬜ |
 

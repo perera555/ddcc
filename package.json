@@ -18,8 +18,14 @@
     "test:smoke": "electron-vite build && node scripts/smoke-test.mjs",
     "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json"
   },
+  "optionalDependencies": {
+    "@embedded-postgres/darwin-arm64": "18.7.0-beta.19",
+    "@embedded-postgres/darwin-x64": "18.7.0-beta.19",
+    "@embedded-postgres/linux-arm64": "18.7.0-beta.19",
+    "@embedded-postgres/linux-x64": "18.7.0-beta.19",
+    "@embedded-postgres/windows-x64": "18.7.0-beta.19"
+  },
   "dependencies": {
-    "@embedded-postgres/windows-x64": "18.7.0-beta.19",
     "@prisma/adapter-pg": "7.10.1",
     "@prisma/client": "7.10.1",
     "hash-wasm": "4.13.0",

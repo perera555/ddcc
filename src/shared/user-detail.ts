@@ -113,6 +113,7 @@ export const ACTION_LABELS: Record<string, string> = {
   'report.exported': 'Saved post results as CSV',
   'marketing.checked': 'Ran a website marketing check',
   'graphic.saved': 'Saved a marketing picture',
+  'runtimes.userInstallPolicy': 'Changed whether users may install programs',
   'campaign.created': 'Created a campaign',
   'campaign.edited': 'Edited a campaign',
   'campaign.status': 'Changed a campaign status',

@@ -98,7 +98,7 @@ function newerRunOwns(run: Run, pid: number): boolean {
 
 let trackTimer: NodeJS.Timeout | null = null
 function startTracking(): void {
-  if (trackTimer || process.platform !== 'win32') return
+  if (trackTimer) return
   trackTimer = setInterval(() => {
     const active = [...runs.values()].filter((r) => r.status === 'running' || r.status === 'starting')
     if (!active.length) {
@@ -113,7 +113,6 @@ function startTracking(): void {
 
 /** Ends what is left of an app: every remembered process still alive (same pid and start time) and its tree. */
 async function endLeftovers(run: Run): Promise<number> {
-  if (process.platform !== 'win32') return 0
   let ended = 0
   for (let round = 0; round < 3; round++) {
     const [sample, owners] = await Promise.all([freshProcesses(), run.port ? portOwners(run.port) : Promise.resolve([])])
@@ -169,8 +168,57 @@ const portAnswers = (port: number, host = '127.0.0.1'): Promise<boolean> =>
     s.once('error', () => done(false))
   })
 
-/** The addresses a TCP port listens on, from Windows' own netstat (fixed program, fixed arguments). */
+// ── Mac / Linux: lsof (Mac, most Linux) or ss (Linux), fixed programs and arguments, read-only ──
+const firstExisting = (list: string[]): string | null => list.find((p) => existsSync(p)) ?? null
+const LSOF = (): string | null => firstExisting(['/usr/sbin/lsof', '/usr/bin/lsof', '/bin/lsof'])
+const SS = (): string | null => firstExisting(['/usr/bin/ss', '/usr/sbin/ss', '/bin/ss', '/sbin/ss'])
+
+/** Pure: lsof -F pn output → listening addresses and owner pids. Also used by the tests. */
+export function parseLsof(out: string): { addresses: string[]; pids: number[] } {
+  const addresses = new Set<string>()
+  const pids = new Set<number>()
+  for (const line of out.split(/\r?\n/)) {
+    if (line.startsWith('p') && /^p\d+$/.test(line)) pids.add(Number(line.slice(1)))
+    else if (line.startsWith('n')) {
+      const m = /^n(.*):(\d+)$/.exec(line)
+      if (m) addresses.add(m[1] === '*' ? '0.0.0.0' : m[1]!)
+    }
+  }
+  return { addresses: [...addresses], pids: [...pids] }
+}
+
+/** Pure: ss -Hltnp output for one port → listening addresses and owner pids. Also used by the tests. */
+export function parseSs(out: string, port: number): { addresses: string[]; pids: number[] } {
+  const addresses = new Set<string>()
+  const pids = new Set<number>()
+  for (const line of out.split(/\r?\n/)) {
+    const cols = line.trim().split(/\s+/)
+    const local = cols[3] ?? ''
+    const m = /^(.*):(\d+)$/.exec(local)
+    if (!m || Number(m[2]) !== port) continue
+    addresses.add(m[1] === '*' ? '0.0.0.0' : m[1]!.replace(/%.*$/, ''))
+    for (const p of line.matchAll(/pid=(\d+)/g)) pids.add(Number(p[1]))
+  }
+  return { addresses: [...addresses], pids: [...pids] }
+}
+
+function unixListeners(port: number): Promise<{ addresses: string[]; pids: number[] }> {
+  return new Promise((resolve) => {
+    const lsof = LSOF()
+    if (lsof) {
+      // lsof exits 1 when nothing listens: that is an empty answer, not an error.
+      execFile(lsof, ['-nP', `-iTCP:${port}`, '-sTCP:LISTEN', '-F', 'pn'], { timeout: 15000, maxBuffer: 4 * 1024 * 1024 }, (_err, out) => resolve(parseLsof(String(out ?? ''))))
+      return
+    }
+    const ss = SS()
+    if (!ss) return resolve({ addresses: [], pids: [] })
+    execFile(ss, ['-H', '-l', '-t', '-n', '-p'], { timeout: 15000, maxBuffer: 4 * 1024 * 1024 }, (_err, out) => resolve(parseSs(String(out ?? ''), port)))
+  })
+}
+
+/** The addresses a TCP port listens on: Windows' own netstat, or lsof / ss on Mac and Linux (fixed programs, fixed arguments). */
 export function listeningAddresses(port: number): Promise<string[]> {
+  if (process.platform !== 'win32') return unixListeners(port).then((r) => r.addresses)
   const exe = join(process.env['SystemRoot'] ?? 'C:\\Windows', 'System32', 'NETSTAT.EXE')
   return new Promise((resolve) => {
     execFile(exe, ['-a', '-n', '-p', 'TCP'], { windowsHide: true, timeout: 15000, maxBuffer: 8 * 1024 * 1024 }, (err, out) => {
@@ -196,7 +244,7 @@ export function listeningAddresses(port: number): Promise<string[]> {
 
 /** The processes listening on a TCP port (netstat -o: fixed program, fixed arguments). */
 function portOwners(port: number): Promise<number[]> {
-  if (process.platform !== 'win32') return Promise.resolve([])
+  if (process.platform !== 'win32') return unixListeners(port).then((r) => r.pids)
   const exe = join(process.env['SystemRoot'] ?? 'C:\\Windows', 'System32', 'NETSTAT.EXE')
   return new Promise((resolve) => {
     execFile(exe, ['-a', '-n', '-o', '-p', 'TCP'], { windowsHide: true, timeout: 15000, maxBuffer: 8 * 1024 * 1024 }, (err, out) => {
@@ -222,17 +270,54 @@ function exposureOf(addresses: string[]): RunningApp['exposure'] {
   return addresses.every((a) => LOCAL_ADDRESSES.has(a) || a.startsWith('127.')) ? 'local' : 'network'
 }
 
-/** Ends a process and everything it started (Windows: taskkill /T /F). */
+/** Mac / Linux: is the process group (or, for a single process, the process) still there? (signal 0 only checks) */
+const stillThere = (pid: number, group: boolean): boolean => {
+  try {
+    process.kill(group ? -pid : pid, 0)
+    return true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Ends a process and everything it started. Windows: taskkill /T /F. Mac / Linux: the app runs in its own
+ * process group; it is asked to stop (SIGTERM) and forced (SIGKILL) if it is still there after 5 seconds.
+ */
 function killTree(pid: number): Promise<void> {
   const exe = join(process.env['SystemRoot'] ?? 'C:\\Windows', 'System32', 'taskkill.exe')
   return new Promise((resolve) => {
     if (process.platform !== 'win32') {
+      // The app's main process leads its own group; a leftover found later may be a single process.
+      let group = true
       try {
         process.kill(-pid, 'SIGTERM')
       } catch {
-        // already gone
+        group = false
+        try {
+          process.kill(pid, 'SIGTERM')
+        } catch {
+          return resolve() // already gone
+        }
       }
-      return resolve()
+      let waited = 0
+      const tick = setInterval(() => {
+        waited += 250
+        if (!stillThere(pid, group)) {
+          clearInterval(tick)
+          return resolve()
+        }
+        if (waited >= 5000) {
+          clearInterval(tick)
+          try {
+            process.kill(group ? -pid : pid, 'SIGKILL')
+          } catch {
+            // gone in the meantime
+          }
+          resolve()
+        }
+      }, 250)
+      return
     }
     execFile(exe, ['/PID', String(pid), '/T', '/F'], { windowsHide: true, timeout: 20000 }, () => resolve())
   })

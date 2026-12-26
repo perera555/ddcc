@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { statfs } from 'node:fs/promises'
 import { cpus, freemem, totalmem } from 'node:os'
 import { join } from 'node:path'
@@ -10,7 +10,7 @@ import { getPrisma } from '../database/client'
 import { APP_DATABASE, getDbStatus } from '../database/postgres-manager'
 import { runningOverview } from '../runner/app-runner'
 import { sampleProcesses, type Sample } from '../runner/resources'
-import { afterReading, getResourceLimits, watchedDrives } from './resource-alerts'
+import { afterReading, driveOf, driveRoot, getResourceLimits, unixMounts, watchedDrives } from './resource-alerts'
 
 /**
  * Capacity and resource manager, step 1 (Phase 11): read-only figures about this computer.
@@ -39,10 +39,66 @@ function cpuTimes(): { idle: number; total: number } {
   return { idle, total }
 }
 
-/** Total bytes received and sent by all network adapters (netstat -e: the first line with two numbers). */
+/** Pure: Linux /proc/net/dev → bytes received and sent by all adapters except loopback. Also used by the tests. */
+export function parseProcNetDev(text: string): { rx: number; tx: number } | null {
+  let rx = 0
+  let tx = 0
+  let found = false
+  for (const line of text.split(/\r?\n/)) {
+    const m = /^\s*([^:\s]+):\s*(.*)$/.exec(line)
+    if (!m || m[1] === 'lo') continue
+    const n = m[2]!.trim().split(/\s+/).map(Number)
+    if (n.length < 9 || !Number.isFinite(n[0]) || !Number.isFinite(n[8])) continue
+    rx += n[0]!
+    tx += n[8]!
+    found = true
+  }
+  return found ? { rx, tx } : null
+}
+
+/** Pure: Mac `netstat -ib` → bytes of all adapters except loopback (one <Link#> line per adapter). Also used by the tests. */
+export function parseNetstatIb(text: string): { rx: number; tx: number } | null {
+  const lines = text.split(/\r?\n/)
+  const head = (lines[0] ?? '').trim().split(/\s+/)
+  const ib = head.indexOf('Ibytes')
+  const ob = head.indexOf('Obytes')
+  if (ib < 0 || ob < 0) return null
+  let rx = 0
+  let tx = 0
+  let found = false
+  const seen = new Set<string>()
+  for (const line of lines.slice(1)) {
+    const c = line.trim().split(/\s+/)
+    if (!c[0] || c[0].startsWith('lo') || !/^<Link#/.test(c[2] ?? '') || seen.has(c[0])) continue
+    // Adapters without a hardware address have one column fewer.
+    const shift = c.length === head.length ? 0 : c.length === head.length - 1 ? -1 : null
+    if (shift === null) continue
+    const r = Number(c[ib + shift])
+    const t = Number(c[ob + shift])
+    if (!Number.isFinite(r) || !Number.isFinite(t)) continue
+    seen.add(c[0])
+    rx += r
+    tx += t
+    found = true
+  }
+  return found ? { rx, tx } : null
+}
+
+/** Total bytes received and sent by all network adapters (Windows: netstat -e; Linux: /proc/net/dev; Mac: netstat -ib). */
 export function readNetwork(): Promise<{ rx: number; tx: number } | null> {
   const exe = join(process.env['SystemRoot'] ?? 'C:\\Windows', 'System32', 'NETSTAT.EXE')
   return new Promise((resolve) => {
+    if (process.platform === 'linux') {
+      try {
+        return resolve(parseProcNetDev(readFileSync('/proc/net/dev', 'utf8')))
+      } catch {
+        return resolve(null)
+      }
+    }
+    if (process.platform === 'darwin') {
+      execFile('/usr/sbin/netstat', ['-ib'], { timeout: 10000, maxBuffer: 4 * 1024 * 1024 }, (err, out) => resolve(err ? null : parseNetstatIb(String(out))))
+      return
+    }
     if (process.platform !== 'win32') return resolve(null)
     execFile(exe, ['-e'], { windowsHide: true, timeout: 10000 }, (err, out) => {
       if (err) return resolve(null)
@@ -103,15 +159,16 @@ export function stopResourceMonitor(): void {
 
 async function drives(): Promise<DriveUse[]> {
   const out: DriveUse[] = []
-  const dataDrive = paths.root.slice(0, 2).toUpperCase()
-  for (const letter of 'CDEFGHIJKLMNOPQRSTUVWXYZ') {
-    const root = `${letter}:\\`
+  const dataDrive = driveOf(paths.root)
+  const list = process.platform === 'win32' ? [...'CDEFGHIJKLMNOPQRSTUVWXYZ'].map((l) => `${l}:`) : unixMounts()
+  for (const drive of list) {
+    const root = driveRoot(drive)
     if (!existsSync(root)) continue
     try {
       // A drive that hangs (disconnected network or USB drive) must not hold up the page.
       const s = await Promise.race([statfs(root), new Promise<null>((r) => setTimeout(() => r(null), 3000))])
       if (!s || !s.blocks) continue
-      out.push({ drive: `${letter}:`, total: s.blocks * s.bsize, free: s.bavail * s.bsize, ddccData: dataDrive === `${letter}:` })
+      out.push({ drive, total: s.blocks * s.bsize, free: s.bavail * s.bsize, ddccData: dataDrive === drive })
     } catch {
       // not ready (empty card reader, …)
     }

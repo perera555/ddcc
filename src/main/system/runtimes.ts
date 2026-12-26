@@ -15,7 +15,9 @@ import type {
   StartSetupResult,
   WingetInfo
 } from '../../shared/runtimes'
-import { delimiter } from 'node:path'
+import { existsSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { delimiter, join } from 'node:path'
 import type { Actor } from '../auth/auth-service'
 import { installCommandLine, INSTALLS, runAllowed, runInstall, type AllowedCommand, type AllowedInstall, type InstallResult } from '../core/safe-exec'
 import { getPrisma } from '../database/client'
@@ -66,15 +68,15 @@ const FIXES: Record<string, { url: string; install: AllowedInstall | null; extra
   pnpm: { url: 'https://pnpm.io/installation', install: 'install.pnpm', extra: [] },
   yarn: {
     url: 'https://yarnpkg.com/getting-started/install',
-    install: null,
-    extra: ['Yarn is switched on through Node.js: open a terminal as administrator and run "corepack enable". Node.js must be installed first.']
+    install: 'install.yarn',
+    extra: ['Node.js must be installed first. Without the installer: open a terminal as administrator and run "corepack enable".']
   },
   git: { url: 'https://git-scm.com/downloads/win', install: 'install.git', extra: ['The default options in the installer are fine.'] },
   python: { url: 'https://www.python.org/downloads/windows/', install: 'install.python', extra: ['If you install by hand, tick "Add python.exe to PATH" in the first installer screen.'] },
   php: {
     url: 'https://windows.php.net/download/',
-    install: null,
-    extra: ['Download the "VS17 x64 Non Thread Safe" zip, unzip it to C:\\php, and add C:\\php to PATH (Settings → System → About → Advanced system settings → Environment Variables).']
+    install: 'install.php',
+    extra: ['Without the installer: download the "VS17 x64 Non Thread Safe" zip, unzip it to C:\\php, and add C:\\php to PATH (Settings → System → About → Advanced system settings → Environment Variables).']
   },
   java: { url: 'https://adoptium.net/temurin/releases/', install: 'install.java', extra: ['Temurin 21 (LTS) is a free, open-source Java build.'] },
   dotnet: { url: 'https://dotnet.microsoft.com/download', install: 'install.dotnet', extra: ['Install the SDK (not only the runtime).'] },
@@ -376,11 +378,25 @@ export function mergePath(current: string, machine: string | null, user: string 
   return out.join(delimiter)
 }
 
-/** Adds program folders that installers saved for Windows to DDCC's own PATH (nothing is removed). */
+/**
+ * Mac / Linux: an app started from the Finder or a desktop menu gets a short PATH, so programs installed with
+ * Homebrew, Volta, pnpm, Cargo etc. would not be found. These are the usual folders; only existing ones are added.
+ */
+function unixProgramFolders(): { machine: string; user: string } {
+  const home = homedir()
+  const machine = ['/opt/homebrew/bin', '/opt/homebrew/sbin', '/usr/local/bin', '/usr/local/sbin', '/usr/bin', '/bin', '/usr/sbin', '/sbin', '/snap/bin']
+  const user = ['.local/bin', '.volta/bin', '.bun/bin', '.cargo/bin', '.dotnet/tools', 'Library/pnpm', '.local/share/pnpm', '.npm-global/bin'].map((d) => join(home, d))
+  const keep = (l: string[]): string => l.filter((d) => existsSync(d)).join(delimiter)
+  return { machine: keep(machine), user: keep(user) }
+}
+
+/** Adds program folders that installers saved (Windows registry; usual folders on Mac / Linux) to DDCC's own PATH (nothing is removed). */
 export async function refreshPath(): Promise<{ added: number }> {
   const saved = hooks.savedPath
     ? hooks.savedPath()
-    : { machine: regValue((await runAllowed('reg.pathMachine')).output), user: regValue((await runAllowed('reg.pathUser')).output) }
+    : process.platform === 'win32'
+      ? { machine: regValue((await runAllowed('reg.pathMachine')).output), user: regValue((await runAllowed('reg.pathUser')).output) }
+      : unixProgramFolders()
   const key = Object.keys(process.env).find((k) => k.toLowerCase() === 'path') ?? 'PATH'
   const before = process.env[key] ?? ''
   const next = mergePath(before, saved.machine, saved.user)
@@ -507,4 +523,36 @@ export async function openDownloadPage(req: { key?: unknown } | undefined): Prom
   if (!fix) return { ok: false, error: 'Unknown runtime.' }
   await (hooks.openUrl ?? ((u: string) => shell.openExternal(u)))(fix.url)
   return { ok: true, url: fix.url }
+}
+
+// ── Who may install programs (the Owner's switch) ────────────────────────────
+
+const USER_INSTALL_KEY = 'runtimes.usersMayInstall'
+const isAdminRole = (role: string): boolean => role === 'OWNER' || role === 'ADMIN'
+
+/** Whether the Owner allowed normal users to install the programs DDCC needs on this computer (off unless switched on). */
+export async function userInstallPolicy(): Promise<{ usersMayInstall: boolean }> {
+  const s = await getPrisma().setting.findUnique({ where: { key: USER_INSTALL_KEY } })
+  return { usersMayInstall: s?.value === true }
+}
+
+/** Only the Owner changes the switch. */
+export async function setUserInstallPolicy(actor: Actor, req: { allow?: unknown } | undefined): Promise<{ ok: true; usersMayInstall: boolean } | { ok: false; error: string }> {
+  if (actor.role !== 'OWNER') return { ok: false, error: 'Only the Owner can change who may install programs on this computer.' }
+  const allow = req?.allow === true
+  const prisma = getPrisma()
+  await prisma.setting.upsert({ where: { key: USER_INSTALL_KEY }, create: { key: USER_INSTALL_KEY, value: allow }, update: { value: allow } })
+  await prisma.auditLog.create({ data: { actorId: actor.id, action: 'runtimes.userInstallPolicy', details: { usersMayInstall: allow } } })
+  return { ok: true, usersMayInstall: allow }
+}
+
+/**
+ * Administrators may always install; a normal user only when the Owner switched it on. Checked here, in the
+ * backend, for every install-related request. Installs still come only from DDCC's fixed list and still need
+ * the person's own confirmation and licence acceptance.
+ */
+export async function assertMayInstall(actor: Actor): Promise<void> {
+  if (isAdminRole(actor.role)) return
+  if ((await userInstallPolicy()).usersMayInstall) return
+  throw new Error('Only administrators can install programs on this computer. The Owner can allow users in System › “Let users install”.')
 }

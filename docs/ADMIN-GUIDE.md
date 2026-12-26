@@ -41,8 +41,9 @@ Automatic setup accepts those programs' licence terms for you, and the screen sa
 
 ### 1.2 System (this computer)
 **Setup › Computers › System**
-- **Runtime health:** each tool with its version and status. Use **Fix** for a tool that is missing or not working.
+- **Runtime health:** each tool with its version and status. Click **Install** (missing) or **Fix** (not working): tick the licence box and click Install / Fix. DDCC downloads it from the official source (Windows Package Manager), installs it and checks it again. Node.js, Git, Python, Java, .NET SDK, pnpm, Yarn, PHP and Docker can be installed this way. On a Mac or Linux computer, automatic installs are not available yet; DDCC says how to install there.
 - **One-click setup:** installs several programs after one confirmation, the same way as the automatic check.
+- **Let users install the programs DDCC needs on this computer** (Owner only, **off** by default): when on, signed-in users see a **This computer** card on their own page with the same Install / Fix buttons. They can only install from DDCC's fixed list of official packages, each after their own confirmation, and every install is in the activity log. Turn it off again at any time; DDCC checks the switch in the backend for every request.
 - **Updates and repair:** DDCC's version, optional update check, database checks.
 
 ### 1.3 Computers (up to 5)
