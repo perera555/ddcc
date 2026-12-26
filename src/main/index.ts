@@ -4652,7 +4652,9 @@ async function smokeTestComputer(win: BrowserWindow): Promise<string[]> {
   await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
   const real = (await call('system:computer')).data
   const keys = (real?.items ?? []).map((i: any) => i.key).join(',')
-  expect(/^windows,arch,memory,cpu,disk,winget,tool-/.test(keys) && /tool-git/.test(keys) && /tool-nodejs/.test(keys), `items wrong: ${keys}`)
+  // Windows lists its version and winget; Mac and Linux name their system and have no winget row.
+  const expectedStart = process.platform === 'win32' ? /^windows,arch,memory,cpu,disk,winget,tool-/ : /^os,arch,memory,cpu,disk,tool-/
+  expect(expectedStart.test(keys) && /tool-git/.test(keys) && /tool-nodejs/.test(keys), `items wrong: ${keys}`)
   const mem = real?.items.find((i: any) => i.key === 'memory')
   expect(mem && Math.abs(parseFloat(mem.value) - totalmem() / 1024 ** 3) < 1, `memory wrong: ${mem?.value}`)
   expect(['ready', 'limited', 'setup', 'notReady'].includes(real?.overall) && !!real?.computerName, `overall wrong: ${real?.overall}`)
