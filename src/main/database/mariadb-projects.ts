@@ -5,6 +5,7 @@ import { validateDatabase, type CreateDatabaseInput, type CreateDatabaseResult, 
 import type { Actor } from '../auth/auth-service'
 import { getPrisma } from './client'
 import { mariaAdmin, mariaStatus } from './mariadb-manager'
+import { secureStorageReady, secureStorageName, secureStorageHelp } from '../core/secure-storage'
 
 /**
  * Project databases on DDCC's MariaDB (for MySQL projects). Same rules as the PostgreSQL ones:
@@ -16,7 +17,7 @@ import { mariaAdmin, mariaStatus } from './mariadb-manager'
 const HOSTS = ['127.0.0.1', '::1']
 
 function encrypt(value: string): Buffer {
-  if (!safeStorage.isEncryptionAvailable()) throw new Error('Windows secure storage is not available; refusing to store a password.')
+  if (!secureStorageReady()) throw new Error(`${secureStorageName()} is not available; refusing to store a password.${secureStorageHelp()}`)
   return safeStorage.encryptString(value)
 }
 

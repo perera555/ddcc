@@ -8,6 +8,7 @@ import { TRAFFIC_DAYS, TRAFFIC_KINDS, type AddTrafficSourceInput, type TrafficDa
 import type { Actor } from '../auth/auth-service'
 import { getPrisma } from '../database/client'
 import { accountToken, socialRequest } from './social'
+import { secureStorageReady, secureStorageName, secureStorageHelp } from '../core/secure-storage'
 
 /**
  * Phase 18 step 1: real visitor numbers for your websites, read from
@@ -272,7 +273,7 @@ export async function addTrafficSource(actor: Actor, raw: AddTrafficSourceInput 
     if (kind === 'MATOMO' && !/^\d{1,9}$/.test(siteRef)) return { ok: false, error: 'Enter the Matomo site ID (a number).' }
     token = cleanToken(raw.token)
     if (!token) return { ok: false, error: 'Paste the whole key (no spaces).' }
-    if (!safeStorage.isEncryptionAvailable()) return { ok: false, error: 'Windows secure storage is not available, so DDCC will not store the key.' }
+    if (!secureStorageReady()) return { ok: false, error: `${secureStorageName()} is not available, so DDCC will not store the key.${secureStorageHelp()}` }
   }
   try {
     await verify(kind, { baseUrl, siteRef, logPath }, googleToken ?? token)

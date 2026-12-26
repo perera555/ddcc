@@ -16,6 +16,7 @@ import { thisComputer } from '../computers/identity'
 import { fileSha256, keyFor, newKey, openWriter, readHeader, readRecords, type BackupHeader } from './backup-file'
 import { dumpDatabase, dumpRows, insertRows, RESTORE_SETTINGS, restoreDatabase } from './pg-dump'
 import { checkRoom, fileChecker, planFiles, projectRoots, restoreFilesInto, writeFiles } from './file-backup'
+import { secureStorageReady, secureStorageName, secureStorageHelp } from '../core/secure-storage'
 
 /**
  * Backups of DDCC's own data (Phase 16 step 1).
@@ -188,7 +189,7 @@ export async function verifyFile(path: string, secret: { password?: string }): P
 
 /** Called before migrations run on an EXISTING database. Throws if no safety backup could be made. */
 export async function safetyBackupBeforeUpdate(config: pg.ClientConfig, pending: string[]): Promise<string> {
-  if (!safeStorage.isEncryptionAvailable()) throw new Error('Windows protection is not available, so no safety backup could be encrypted.')
+  if (!secureStorageReady()) throw new Error(`${secureStorageName()} is not available, so no safety backup could be encrypted.${secureStorageHelp()}`)
   const r = await writeDdccBackup(config, { folder: safetyFolder(), mode: 'windows', reason: 'before-update' })
   console.log(`[backup] safety backup before ${pending.length} database update(s): ${r.path}`)
   pendingHistory.push({ path: r.path, size: r.size, sha256: r.sha256, tables: r.tables, files: r.files, pending })
@@ -300,7 +301,7 @@ export async function saveBackupSettings(actor: Actor, req: BackupSettingsInput 
     if (pw || !savedPassword()) {
       if (pw.length < 12) return { ok: false, error: 'The backup password must be at least 12 characters.' }
       if (pw !== req?.confirmPassword) return { ok: false, error: 'The two passwords are not the same.' }
-      if (!safeStorage.isEncryptionAvailable()) return { ok: false, error: 'Windows secure storage is not available; the password cannot be kept safely.' }
+      if (!secureStorageReady()) return { ok: false, error: `${secureStorageName()} is not available; the password cannot be kept safely.${secureStorageHelp()}` }
       mkdirSync(paths.config, { recursive: true })
       writeFileSync(passwordFile(), safeStorage.encryptString(pw))
     }
@@ -710,7 +711,7 @@ export async function restoreBackup(actor: Actor, req: RestoreInput | undefined)
     // 1. Safety backup of what is there now (this computer, Windows-protected).
     let safety: string
     try {
-      if (!safeStorage.isEncryptionAvailable()) throw new Error('Windows protection is not available.')
+      if (!secureStorageReady()) throw new Error(`${secureStorageName()} is not available.${secureStorageHelp()}`)
       safety = (await writeProjectBackup(db, { folder: safetyFolder(), mode: 'windows', reason: 'before-restore' })).path
     } catch (err) {
       await audit('backup.restoreFailed', { kind: 'project-db', target: db.database, error: `safety backup failed: ${(err as Error).message}` }, 'ProjectDatabase', db.id)
@@ -824,7 +825,7 @@ export async function restoreDdccData(actor: Actor, path: string, password: stri
   // 1. Safety backup of DDCC's current data.
   let safety: Awaited<ReturnType<typeof writeDdccBackup>>
   try {
-    if (!safeStorage.isEncryptionAvailable()) throw new Error('Windows protection is not available.')
+    if (!secureStorageReady()) throw new Error(`${secureStorageName()} is not available.${secureStorageHelp()}`)
     safety = await writeDdccBackup(connectionConfig(), { folder: safetyFolder(), mode: 'windows', reason: 'before-restore' })
   } catch (err) {
     return fail(`Nothing was changed: the safety backup of DDCC's current data failed (${(err as Error).message}).`)

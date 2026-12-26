@@ -19,6 +19,7 @@ import { getPrisma } from './client'
 import { APP_DATABASE, connectionConfig, getDbStatus } from './postgres-manager'
 import { createMariaDatabase, mariaSizes, testMariaDatabase } from './mariadb-projects'
 import { mariaStatus } from './mariadb-manager'
+import { secureStorageReady, secureStorageName, secureStorageHelp } from '../core/secure-storage'
 
 /**
  * Databases for projects on the PostgreSQL inside DDCC.
@@ -32,7 +33,7 @@ import { mariaStatus } from './mariadb-manager'
 const { escapeIdentifier: ident, escapeLiteral: literal } = pg
 
 function encrypt(value: string): Buffer {
-  if (!safeStorage.isEncryptionAvailable()) throw new Error('Windows secure storage is not available; refusing to store a password.')
+  if (!secureStorageReady()) throw new Error(`${secureStorageName()} is not available; refusing to store a password.${secureStorageHelp()}`)
   return safeStorage.encryptString(value)
 }
 

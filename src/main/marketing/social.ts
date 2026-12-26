@@ -5,6 +5,7 @@ import type { ActionResult } from '../../shared/ipc'
 import { platformInfo, SOCIAL_MAX_PER_PLATFORM, SOCIAL_PLATFORMS, SOCIAL_REDIRECT_PORT, SOCIAL_REDIRECT_URI, type SignInStatus, type SocialAccountResult, type SocialAccountRow, type SocialAppRow, type SocialPlatform } from '../../shared/social'
 import type { Actor } from '../auth/auth-service'
 import { getPrisma } from '../database/client'
+import { secureStorageReady, secureStorageName, secureStorageHelp } from '../core/secure-storage'
 
 /**
  * Phase 18 step 2: social media accounts.
@@ -183,7 +184,7 @@ export async function saveSocialApp(actor: Actor, req: { platform?: unknown; cli
   if (!/^[\x21-\x7e]{4,200}$/.test(clientId)) return { ok: false, error: 'Enter the client ID (app ID) from your developer app.' }
   const secretRaw = String(req.clientSecret ?? '').trim()
   if (secretRaw && !/^[\x21-\x7e]{8,400}$/.test(secretRaw)) return { ok: false, error: 'The client secret looks wrong (no spaces).' }
-  if (secretRaw && !safeStorage.isEncryptionAvailable()) return { ok: false, error: 'Windows secure storage is not available, so DDCC will not store the secret.' }
+  if (secretRaw && !secureStorageReady()) return { ok: false, error: `${secureStorageName()} is not available, so DDCC will not store the secret.${secureStorageHelp()}` }
   const prisma = getPrisma()
   await prisma.$transaction(async (tx) => {
     const old = await tx.socialApp.findUnique({ where: { platform } })
@@ -286,7 +287,7 @@ export async function addSocialToken(actor: Actor, req: { platform?: unknown; to
     extraRef = String(req.extraRef ?? '').trim()
     if (!/^\d{5,30}$/.test(extraRef)) return { ok: false, error: `Enter the ${platformInfo(p).extraRef} (numbers only).` }
   }
-  if (!safeStorage.isEncryptionAvailable()) return { ok: false, error: 'Windows secure storage is not available, so DDCC will not store the token.' }
+  if (!secureStorageReady()) return { ok: false, error: `${secureStorageName()} is not available, so DDCC will not store the token.${secureStorageHelp()}` }
   let who: Who
   try {
     who = await whoami(p, token, extraRef)
@@ -346,7 +347,7 @@ export async function startSocialSignIn(actor: Actor, req: { platform?: unknown;
   if (!o) return { ok: false, error: `${label(p)} sign-in needs an https web address, which DDCC on your computer does not have. Paste a token from ${label(p)}'s developer tools instead.` }
   const creds = await appCredentials(p)
   if ('error' in creds) return { ok: false, error: creds.error }
-  if (!safeStorage.isEncryptionAvailable()) return { ok: false, error: 'Windows secure storage is not available, so DDCC will not store tokens.' }
+  if (!secureStorageReady()) return { ok: false, error: `${secureStorageName()} is not available, so DDCC will not store tokens.${secureStorageHelp()}` }
   if (activeJob) finishJob(activeJob, { state: 'failed', error: 'A newer sign-in was started.' })
   const jobId = randomBytes(12).toString('hex')
   const state = randomBytes(16).toString('hex')

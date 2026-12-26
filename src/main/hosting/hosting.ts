@@ -5,6 +5,7 @@ import { HOSTING_PROVIDERS, type HostingConnectionRow, type HostingFacts, type H
 import type { Actor } from '../auth/auth-service'
 import { getPrisma } from '../database/client'
 import { listResources, resourceFacts, verifyToken, type ProviderHit } from './hosting-api'
+import { secureStorageReady, secureStorageName, secureStorageHelp } from '../core/secure-storage'
 
 /**
  * Hosting connections: tokens are checked with the provider, then stored encrypted with Windows DPAPI
@@ -60,7 +61,7 @@ export async function addConnection(actor: Actor, req: { provider?: unknown; tok
   const provider = req.provider
   const token = cleanToken(req.token)
   if (!token) return { ok: false, error: 'Paste the whole token (no spaces).' }
-  if (!safeStorage.isEncryptionAvailable()) return { ok: false, error: 'Windows secure storage is not available, so DDCC will not store the token.' }
+  if (!secureStorageReady()) return { ok: false, error: `${secureStorageName()} is not available, so DDCC will not store the token.${secureStorageHelp()}` }
   let accountName: string
   try {
     accountName = await verifyToken(provider, token)

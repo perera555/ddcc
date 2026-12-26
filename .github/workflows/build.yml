@@ -26,11 +26,11 @@ jobs:
               release/*.exe
               release/latest.yml
           - name: Mac (Apple chip)
-            os: macos-14
+            os: macos-latest
             target: --mac dmg --arm64
             files: release/*.dmg
           - name: Mac (Intel)
-            os: macos-13
+            os: macos-15-intel
             target: --mac dmg --x64
             files: release/*.dmg
           - name: Linux (x64)
@@ -42,9 +42,9 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v5
         with:
           node-version: 24
           cache: npm
@@ -63,7 +63,14 @@ jobs:
           DDCC_SMOKE_ONLY: Portable,Runtimes,Computer,Layout,Graphics
           DDCC_SCREENSHOT_DIR: ${{ runner.temp }}/ddcc-shots
         run: |
-          if [ "$RUNNER_OS" = "Linux" ]; then xvfb-run -a npm run test:smoke; else npm run test:smoke; fi
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            # DDCC keeps secrets only in a real keyring (never plain text): start GNOME Keyring for the tests.
+            sudo apt-get update -qq && sudo apt-get install -y -qq gnome-keyring dbus-x11 >/dev/null
+            export XDG_CURRENT_DESKTOP=GNOME
+            dbus-run-session -- bash -c 'printf "ci" | gnome-keyring-daemon --unlock --components=secrets >/dev/null && xvfb-run -a npm run test:smoke'
+          else
+            npm run test:smoke
+          fi
 
       - name: Screenshots from the tests
         if: always()

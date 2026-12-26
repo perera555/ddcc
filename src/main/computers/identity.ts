@@ -5,6 +5,7 @@ import { safeStorage } from 'electron'
 import { paths } from '../core/paths'
 import { newIdentityKey } from './pair-protocol'
 import { newExchangeKey } from './sync-protocol'
+import { secureStorageReady } from '../core/secure-storage'
 
 /**
  * This computer's permanent DDCC identity (a random id, created once).
@@ -27,7 +28,7 @@ let cached: ComputerIdentity | null = null
 
 /** Reads or creates the identity stored in `file` (exported for the tests). */
 export function loadIdentity(file: string): ComputerIdentity {
-  const protect = safeStorage.isEncryptionAvailable()
+  const protect = secureStorageReady()
   let replacedCopy = false
   if (existsSync(file)) {
     try {
@@ -65,7 +66,7 @@ let cachedKey: ComputerKey | null = null
  * which is the point: they must pair with the new computer again).
  */
 export function loadKey(file: string): ComputerKey & { created: boolean } {
-  const protect = safeStorage.isEncryptionAvailable()
+  const protect = secureStorageReady()
   if (existsSync(file)) {
     try {
       const raw = readFileSync(file)

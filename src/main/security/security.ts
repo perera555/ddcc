@@ -1,4 +1,3 @@
-import { safeStorage } from 'electron'
 import { redact, type AuditPage, type AuditQuery, type SecurityCheck, type SecurityReport, type SessionRow } from '../../shared/security'
 import { ACTION_LABELS } from '../../shared/user-detail'
 import type { ActionResult } from '../../shared/ipc'
@@ -8,6 +7,7 @@ import { getPrisma } from '../database/client'
 import { getDbStatus } from '../database/postgres-manager'
 import { scanStatus } from './scans'
 import { websiteStatus } from '../websites/websites'
+import { secureStorageHelp, secureStorageName, secureStorageReady } from '../core/secure-storage'
 
 const LOCAL = new Set(['127.0.0.1', 'localhost', '::1'])
 
@@ -97,10 +97,10 @@ export async function securityReport(actor: Actor): Promise<SecurityReport> {
     {
       key: 'secrets',
       label: 'Stored secrets',
-      status: safeStorage.isEncryptionAvailable() ? 'ok' : 'problem',
-      detail: safeStorage.isEncryptionAvailable()
-        ? `${secrets} secret(s) (database logins and similar) are encrypted with Windows data protection for this Windows account and are never shown in the app.`
-        : 'Windows data protection is not available, so secrets cannot be stored safely.'
+      status: secureStorageReady() ? 'ok' : 'problem',
+      detail: secureStorageReady()
+        ? `${secrets} secret(s) (database logins and similar) are encrypted with ${secureStorageName().replace(/^The /, 'the ')} for this user account and are never shown in the app.`
+        : `${secureStorageName()} is not available, so secrets cannot be stored safely.${secureStorageHelp()}`
     },
     {
       key: 'window',

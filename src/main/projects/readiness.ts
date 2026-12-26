@@ -9,6 +9,7 @@ import { getPrisma } from '../database/client'
 import { getDbStatus } from '../database/postgres-manager'
 import { mariaStatus } from '../database/mariadb-manager'
 import { checkRuntimeKeys } from '../system/runtimes'
+import { secureStorageReady, secureStorageName, secureStorageHelp } from '../core/secure-storage'
 
 /**
  * Setup assistant step 3. Read-only checks of what a project needs on this computer, plus the settings DDCC hands
@@ -221,7 +222,7 @@ export async function projectReadiness(actor: Actor, req: { projectId?: unknown 
 }
 
 function encrypt(value: string): Buffer {
-  if (!safeStorage.isEncryptionAvailable()) throw new Error('Windows secure storage is not available; refusing to store a secret.')
+  if (!secureStorageReady()) throw new Error(`${secureStorageName()} is not available; refusing to store a secret.${secureStorageHelp()}`)
   return safeStorage.encryptString(value)
 }
 
