@@ -5996,11 +5996,11 @@ async function smokeTestOrphans(win: BrowserWindow): Promise<string[]> {
     })
   const appIds: string[] = []
   try {
-    // A: launcher starts a worker that serves the port, then ends after 10 s (the worker is left without its parent).
+    // A: launcher starts a worker that serves the port, then ends after 30 s (the worker is left without its parent).
     const a = join(base, 'leaves-worker')
     fs.mkdirSync(a, { recursive: true })
     fs.writeFileSync(join(a, 'package.json'), JSON.stringify({ name: 'leaves-worker', scripts: { start: `node launcher-${tag}.js` } }))
-    fs.writeFileSync(join(a, `launcher-${tag}.js`), `const { spawn } = require('child_process')\nspawn(process.execPath, [__dirname + '/worker-${tag}.js'], { stdio: 'ignore', env: process.env, detached: true }).unref()\nsetTimeout(() => process.exit(0), 10000)\n`)
+    fs.writeFileSync(join(a, `launcher-${tag}.js`), `const { spawn } = require('child_process')\nspawn(process.execPath, [__dirname + '/worker-${tag}.js'], { stdio: 'ignore', env: process.env, detached: true }).unref()\nsetTimeout(() => process.exit(0), 30000)\n`)
     fs.writeFileSync(join(a, `worker-${tag}.js`), "require('http').createServer((q, s) => s.end('ok')).listen(Number(process.env.PORT), '127.0.0.1')\n")
     // B: a worker tree that stays; stopped right after starting (the moment a starting program could slip through).
     const b = join(base, 'quick-stop')
@@ -6031,7 +6031,7 @@ async function smokeTestOrphans(win: BrowserWindow): Promise<string[]> {
     }
     expect(alive().length >= 2, `A: launcher and worker not both running: ${alive().length}`)
     // The launcher ends by itself; the worker it left must be ended too.
-    for (let i = 0; i < 60 && alive().some(Boolean); i++) await sleep(500)
+    for (let i = 0; i < 120 && alive().some(Boolean); i++) await sleep(500)
     const leftA = alive()
     expect(leftA.length === 0, `A: ${leftA.length} program(s) left running after the app ended (${leftA.join(', ')})`)
 
@@ -8615,6 +8615,13 @@ async function smokeTestMarketingReports(win: BrowserWindow): Promise<string[]> 
     await call('auth:login', { mode: 'admin', login: 'owner', password: 'Str0ng-Passw0rd!' })
     expect((await call('mreports:report', { days: 5 })).data?.ok === false, 'unsupported period accepted')
 
+    // Earlier tests may have filled a platform to its 10-account limit: remove spare test accounts no post uses.
+    for (const platform of ['FACEBOOK', 'X', 'LINKEDIN']) {
+      const list = await prisma.socialAccount.findMany({ where: { platform }, orderBy: { createdAt: 'asc' } })
+      for (const a of list.slice(0, Math.max(0, list.length - 9))) {
+        if ((await prisma.socialPostTarget.count({ where: { accountId: a.id } })) === 0) await call('social:remove', { id: a.id, confirm: true })
+      }
+    }
     // Before anything is read, the numbers are empty – never guessed.
     const acc: Record<string, string> = {}
     for (const [k, platform] of [['fb', 'FACEBOOK'], ['x', 'X'], ['li', 'LINKEDIN']] as const) {

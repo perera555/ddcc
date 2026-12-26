@@ -144,7 +144,10 @@ Every result must come from a real check; external tools are reported as working
 | 11 | Hosting connections (Vercel, Cloudflare, VPS) with tokens stored encrypted – overlaps Phase 13 | ✅ Built (read-only: Vercel, Netlify, Cloudflare, GitHub) – smoke test pass against stand-in APIs, not yet with real accounts. VPS (SSH) and applying fixes after approval belong to Phase 13 |
 | 12 | File-integrity monitoring and backup verification – overlaps Phase 16 | ✅ Built – checked live on test folders; smoke test pass. Backup *making* and restore belong to Phase 16 |
 
-### Phase 18 steps (planned, small pieces) – Digital Marketing & Promotion Centre
+### Phase 18 steps – Digital Marketing & Promotion Centre (built 2026-12-25/26)
+
+Full smoke suite 2026-12-26: 79 groups passed in one run; the 2 that failed there (Orphans – test launcher quit before a slow start was reported; Marketing reports – an earlier test had filled X to its 10-account limit) were test-only problems, fixed and passed again together with Social. MariaDB groups are skipped unless DDCC_MARIADB_ZIP is set.
+
 Rules from the user's plan: official platform APIs only, following each platform's policies; nothing is published, no bulk message sent, no advert launched and no money spent without administrator approval, with the cost shown first; no promise of free boosting; social logins via official OAuth with tokens encrypted (never passwords); only real data from connected platforms or configured tracking; paid or external services (AI, advert platforms, API subscriptions) clearly marked; free/local tools preferred.
 | # | Step | Status |
 |---|---|---|
